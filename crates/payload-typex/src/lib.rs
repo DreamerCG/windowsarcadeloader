@@ -14,6 +14,9 @@
 //! * Steering (wheel motor) board of driving games on a serial port (`WAL_TYPEX_WHEEL_PORT`,
 //!   `wheel.rs`).
 //! * Force feedback computed from the game's memory (`WAL_TYPEX_FFB`, `ffb.rs`).
+//! * Cabinets linked across PCs (`WAL_LINK`, payload-common `link.rs`): Battle Gear 4's
+//!   (`bg4link.rs`), Chase H.Q. 2's (`chq2link.rs`), D1GP's (`d1gplink.rs`), Valve Limit R's
+//!   (`vlrlink.rs`), Wacky Races' (`wackylink.rs`).
 //! * Mahjong panel read as a keyboard (`WAL_TYPEX_MAHJONG`, `mahjong.rs`).
 //! * Elevator Action Death Parade's attraction doors drawn over the picture (`WAL_TYPEX_DOORS`,
 //!   `doors.rs`).
@@ -24,14 +27,21 @@
 //! * Sonic Blast Heroes' punching pad from a gamepad trigger (`WAL_TYPEX_PUNCH`, `punch.rs`).
 //! * Video for Windows codecs shipped with the game (`WAL_VFW_CODECS`).
 //! * Servers the cabinet starts beside the game (`WAL_TYPEX_SERVERS`, `servers.rs`).
+//! * Taito's Half-Life 2 arcade framework's settings, free play, controls (`WAL_TYPEX_HL2AC`,
+//!   `hl2ac.rs`), NESYS card play with the launcher's NESiCA card (`hl2nesys.rs`).
 //! * The cabinet's program switcher (`WAL_TYPEX_SWITCHER`, `switcher.rs`): game <-> test menu
 //!   through the launcher.
 
 #![allow(non_snake_case)]
 
+mod bg4link;
+mod chq2link;
+mod d1gplink;
 mod doors;
 mod ffb;
 mod guns;
+mod hl2ac;
+mod hl2nesys;
 mod immersion;
 mod kon_cards;
 mod mahjong;
@@ -41,6 +51,8 @@ mod servers;
 mod sram;
 mod switcher;
 mod touch;
+mod vlrlink;
+mod wackylink;
 mod wheel;
 mod wontertainment;
 mod wontertainment_cards;
@@ -75,11 +87,30 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
         guns::init();
         doors::init();
         ffb::init();
+        // Battle Gear 4's cabinets on other PCs (WAL_LINK): the game named by its force feedback
+        if let Ok(game) = std::env::var("WAL_TYPEX_FFB")
+            && game.trim().starts_with("battle-gear-4")
+        {
+            bg4link::init(game.trim());
+        }
+        if std::env::var("WAL_TYPEX_FFB").is_ok_and(|g| g.trim() == "chase-hq-2") {
+            chq2link::init();
+        }
+        if std::env::var("WAL_TYPEX_FFB").is_ok_and(|g| g.trim() == "d1gp") {
+            d1gplink::init();
+        }
+        if vlrlink::is_game() {
+            vlrlink::init();
+        }
+        if std::env::var("WAL_TYPEX_FFB").is_ok_and(|g| g.trim() == "wacky-races") {
+            wackylink::init();
+        }
         touch::init();
         punch::init();
         kon_cards::init();
         wontertainment::init();
         sram::init();
+        hl2ac::init();
         servers::init();
         wal_payload_common::vfw::init();
         // Taito crypto service (KOF XIII Climax): only for a profile naming its key

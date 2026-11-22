@@ -570,13 +570,15 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     let run_exe_dir = run_dir.join(exe_subdir);
 
     wine.set_env(env::PORT, &profile.port.to_string());
+    wine.set_env(env::GAME_ID, profile.id.rsplit('/').next().unwrap_or(&profile.id));
     wine.set_env(env::LOG, &wine.windows_path(&run_dir.join(format!("wal-{}.log", system.name()))));
     if !profile.native_map.is_empty() {
         let map: Vec<String> = profile.native_map.iter().map(|(k, v)| format!("{k}={v}")).collect();
         wine.set_env(env::MAP, &map.join(","));
     }
-    // the player's NESiCA card (GUI), before the profile's own values
-    if matches!(system.name(), "nesica" | "nesica2") {
+    // the player's NESiCA card (GUI), before the profile's own values; a game of another
+    // system opts in (`WAL_NESICA_CARD: "1"`: Half-Life 2: Survivor's NESYS card)
+    if matches!(system.name(), "nesica" | "nesica2") || profile.env.get("WAL_NESICA_CARD").is_some_and(|v| v == "1") {
         match nesica_card::load(&profile.root) {
             Ok(Some(card)) => nesica_card::env(&card).into_iter().for_each(|(k, v)| wine.set_env(k, &v)),
             Ok(None) => {}
@@ -744,6 +746,17 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
         std::thread::sleep(Duration::from_millis(profile.background_wait_ms));
         // the payload log the background program created: the game's lines appended to it
         cmd.env("WAL_LOG_APPEND", "1");
+    }
+    // the touch surface's kind (`input.touch`), for games mapping a touchpad differently from a
+    // touchscreen (maimai: the touchpad is the round screen itself)
+    if profile.input.touch && !opts.no_input && let Some(screen) = touch::surface() {
+        cmd.env("WAL_TOUCH_SURFACE", if screen { "touchscreen" } else { "touchpad" });
+    }
+    // the lightguns plugged (`input.guns_enabled`), for games giving a player several guns
+    if profile.input.guns_enabled && !opts.no_input {
+        let count = guns::count();
+        eprintln!("launcher: {count} lightgun(s) (WAL_GUN_COUNT)");
+        cmd.env("WAL_GUN_COUNT", count.to_string());
     }
     let mut child = cmd.spawn().context("starting wine")?;
     // its window to the front (a frontend keeping the focus hid it)

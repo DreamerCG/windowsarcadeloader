@@ -47,6 +47,8 @@ pub mod border;
 mod border_d3d11;
 #[cfg(windows)]
 mod border_d3d8;
+#[cfg(all(windows, target_arch = "x86"))]
+pub mod border_ddraw;
 #[cfg(windows)]
 pub mod crosshair;
 #[cfg(windows)]
@@ -112,6 +114,9 @@ pub mod json;
 pub mod jvs;
 #[cfg(windows)]
 pub mod jvs_board;
+// cabinets linked across PCs (the game's sockets, the master's announcements)
+#[cfg(windows)]
+pub mod link;
 pub mod log;
 pub mod mapping;
 // Unity games' managed code (Mono's embedding API)
@@ -148,6 +153,9 @@ pub mod images_d3d11;
 // a touch screen's pointer over Direct3D 11 pictures
 #[cfg(windows)]
 pub mod pointer_d3d11;
+// a second window's picture (a cabinet's second monitor) in the main one, Direct3D 11
+#[cfg(windows)]
+pub mod subwindow_d3d11;
 // parallel port force feedback boards (inpout32 Out32)
 pub mod port_ffb;
 #[cfg(windows)]

@@ -61,7 +61,8 @@
 //! `comeonbaby.rs` is their parallel port board's reader.
 //!
 //! Xtom 3D (`WAL_ARCADEPC_BOARD=dosbox`, x86 build, a Glide DOSBox): `dosbox.rs` is DOSBox's
-//! SDL keyboard (the virtual sticks' keys) and gives the guest's Glide a window of its own.
+//! SDL keyboard (the virtual sticks' keys) and gives the guest's Glide a window of its own;
+//! `music.rs` plays the dump's soundtrack (its sound board is not emulated).
 //!
 //! Robin Hood (`WAL_ARCADEPC_BOARD=robinhood`, x86 build): `robinhood.rs` emulates its serial
 //! board (keys, coins, tickets); its crossbow is the common DirectInput joystick.
@@ -190,6 +191,9 @@
 //!
 //! Family Guy Bowling Arcade (`WAL_ARCADEPC_BOARD=teamplay`): `teamplay.rs` is the Linux
 //! cabinet's Team Play I/O library (`teamplayio`, `serialio`) for its DllImports.
+//!
+//! Red Gun (`WAL_ARCADEPC_BOARD=redgun`, x86 build): `redgun.rs` answers its PC repack's mouse
+//! and arrow polls (`RGDesktopInput`'s `DllImport`s) with the gun.
 //! 32-bit games get the x86 build (`wal_arcadepc32.dll`). Both: the common crosshair option
 //! (`WAL_CROSSHAIR`) draws player 1's crosshair (`pointer_d3d11`;
 //! the JX boards' other players' too).
@@ -251,6 +255,8 @@ mod marssortie;
 #[cfg(target_arch = "x86")]
 mod monsterous;
 #[cfg(target_arch = "x86")]
+mod music;
+#[cfg(target_arch = "x86")]
 mod ngun;
 #[cfg(target_arch = "x86")]
 mod omatsuri;
@@ -270,6 +276,8 @@ mod pvz;
 mod quakearcade;
 #[cfg(target_arch = "x86")]
 mod radikalbikers;
+#[cfg(target_arch = "x86")]
+mod redgun;
 #[cfg(target_arch = "x86")]
 mod rerave;
 #[cfg(target_arch = "x86")]
@@ -536,6 +544,7 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
             _ if board.trim() == "dosbox" => {
                 pads::disconnect();
                 dosbox::init();
+                music::init();
             }
             #[cfg(target_arch = "x86_64")]
             _ if board.trim() == "hotd2" => {
@@ -580,6 +589,11 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
             _ if board.trim() == "pvz" => {
                 pads::disconnect();
                 pvz::init();
+            }
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "redgun" => {
+                pads::disconnect();
+                redgun::init();
             }
             #[cfg(target_arch = "x86")]
             _ if board.trim() == "rerave" => {
