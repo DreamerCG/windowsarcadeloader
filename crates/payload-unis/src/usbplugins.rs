@@ -52,6 +52,16 @@
 //!   full force per level.
 //! - **Coins.** `BIND_GetInternalCoins()`: the credits; `BIND_DecCoins(count)`,
 //!   `BIND_AddKeyboardCoins(count)`. The dump's pay setting is free play.
+//! - **Lights** (network outputs on, `WAL_OUTPUTS`): the DLL's `BIND_Set*Light` functions
+//!   wrapped, their values sent by name first (`crazy_ride_light`).
+//!
+//! - **Cabinets on other PCs** (`WAL_LINK`, payload-common `link.rs`): the matching screen
+//!   (Matching2, shown only when `Setting_System`'s `bEnableOnline` is true: false when the file
+//!   is missing, as in the dump) opens `Plugins\McastUDP.dll`'s sockets: UDP 8888 and its group
+//!   234.2.2.1, then TCP. Linked, `IniFile.dll`'s `BIND_ReadInI_WChar` reads `bEnableOnline`
+//!   true, `BIND_ICMPPing` (the start's ping of the network's .1, which the game waits for)
+//!   answers 1 ms, and McastUDP.dll's sockets are the link's (its multicast to each cabinet's PC),
+//!   from the game's first lookup of one of its functions. Alone, all three are the game's.
 //!
 //! Natives: `start pause coin` (player 1), `test down enter` (the operator's); the wheel `lx`, the
 //! gas `accel`, the brake `brake`.
@@ -64,6 +74,8 @@
 //!   the triggers (bit 1 1P, 0 2P).
 //! - **Guns.** `BIND_GetGunData(player, FPACKET*)`: the gun's place on the 1080x1920 picture,
 //!   its trigger and buttons, `iUSB` 1, a calibration. `BIND_SetDoorData`: the doors.
+//! - **Outputs.** The start lamps, the cabinet lights' pattern, the floor shaker, a recoil at
+//!   each trigger pull (the guns' own): the network outputs ([`eai_output`]).
 //!
 //! Natives: `trigger p1start coin gunmiddle gunright gunup gundown gunleft gunright2` (each gun),
 //! `test down enter` (the operator's).
@@ -413,6 +425,13 @@ unsafe extern "C" fn get_gun_data(player: i32, packet: *mut u8) -> i32 {
         Native::GunButton(at) => buttons[at as usize] = true,
         _ => {}
     });
+    // the cabinet's gun recoils at its own trigger pull: the network outputs' recoil
+    static PULLED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    if trigger && !PULLED[p].swap(true, Ordering::Relaxed) {
+        wal_payload_common::outputs::set(["P1_CtmRecoil", "P2_CtmRecoil"][p], 1);
+    } else if !trigger {
+        PULLED[p].store(false, Ordering::Relaxed);
+    }
     let write_i32 = |at: usize, v: i32| unsafe { packet.add(at).cast::<i32>().write_unaligned(v) };
     write_i32(0, player);
     write_i32(4, x);
@@ -569,6 +588,11 @@ static REAL_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "system" fn get_proc_address(module: HMODULE, name: *const u8) -> usize {
     let real: unsafe extern "system" fn(HMODULE, *const u8) -> usize =
         unsafe { std::mem::transmute(REAL_GET_PROC_ADDRESS.load(Ordering::Relaxed)) };
+    if game() == Game::CrazyRide && wal_payload_common::link::linked() && !module.is_null() && name as usize > 0xFFFF {
+        if let Some(f) = unsafe { crazy_ride_link(module, CStr::from_ptr(name.cast()).to_bytes(), real) } {
+            return f;
+        }
+    }
     // by name (not an ordinal), in the game's plugin DLL
     if name as usize > 0xFFFF && module == unsafe { GetModuleHandleW(game().dll()) } {
         let n = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
@@ -583,8 +607,203 @@ unsafe extern "system" fn get_proc_address(module: HMODULE, name: *const u8) -> 
         if let Some(f) = f {
             return f;
         }
+        if game() == Game::CrazyRide && wal_payload_common::outputs::enabled() && let Some(f) = unsafe { crazy_ride_light(module, n, real) } {
+            return f;
+        }
+        if matches!(game(), Game::RaccoonRampage | Game::ElevatorActionInvasion)
+            && wal_payload_common::outputs::enabled()
+            && let Some(f) = unsafe { gun_output(module, n, real) }
+        {
+            return f;
+        }
+        if game() == Game::ElevatorActionInvasion
+            && wal_payload_common::outputs::enabled()
+            && let Some(f) = unsafe { eai_output(module, n, real) }
+        {
+            return f;
+        }
     }
     unsafe { real(module, name) }
+}
+
+/// The guns' outputs of the gun cabinets (`UsbPluginsDll.dll`: Raccoon Rampage, Elevator Action
+/// Invasion), to the network outputs and then the DLL's own function: `BIND_SetGunShock(player,
+/// on)` the recoil (`P1_GunRecoil`, `P1_CtmRecoil`), `BIND_SetGunShakeVal(player, level)` the
+/// gun's shaker (`P1_GunMotor`).
+static REAL_GUN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+unsafe fn gun_output(module: HMODULE, name: &[u8], real: unsafe extern "system" fn(HMODULE, *const u8) -> usize) -> Option<usize> {
+    let i = match name {
+        b"BIND_SetGunShock" => 0,
+        b"BIND_SetGunShakeVal" => 1,
+        _ => return None,
+    };
+    let f = unsafe { real(module, name.iter().copied().chain([0]).collect::<Vec<u8>>().as_ptr()) };
+    if f == 0 {
+        return None;
+    }
+    REAL_GUN[i].store(f, Ordering::Relaxed);
+    unsafe extern "C" fn shock(player: i32, on: i32) -> i32 {
+        if let Some(p) = usize::try_from(player).ok().filter(|p| *p < 4) {
+            wal_payload_common::outputs::set(["P1_GunRecoil", "P2_GunRecoil", "P3_GunRecoil", "P4_GunRecoil"][p], (on != 0) as i32);
+            wal_payload_common::outputs::set(["P1_CtmRecoil", "P2_CtmRecoil", "P3_CtmRecoil", "P4_CtmRecoil"][p], (on != 0) as i32);
+        }
+        let f: unsafe extern "C" fn(i32, i32) -> i32 = unsafe { std::mem::transmute(REAL_GUN[0].load(Ordering::Relaxed)) };
+        unsafe { f(player, on) }
+    }
+    unsafe extern "C" fn shake(player: i32, level: i32) -> i32 {
+        if let Some(p) = usize::try_from(player).ok().filter(|p| *p < 4) {
+            wal_payload_common::outputs::set(["P1_GunMotor", "P2_GunMotor", "P3_GunMotor", "P4_GunMotor"][p], level);
+        }
+        let f: unsafe extern "C" fn(i32, i32) -> i32 = unsafe { std::mem::transmute(REAL_GUN[1].load(Ordering::Relaxed)) };
+        unsafe { f(player, level) }
+    }
+    Some(if i == 0 { shock as *const () as usize } else { shake as *const () as usize })
+}
+
+/// Elevator Action Invasion's cabinet outputs (watched in a game), to the network outputs and
+/// then the DLL's own function: `BIND_SetLightVal(p1, p2)` the start lamps (`P1_LmpStart`: lit
+/// until the player plays), `BIND_SetGameLightVal(pattern, colours)` the cabinet lights'
+/// pattern (`GameLight`: 0, 2, 3, 5 seen), `BIND_SetShakeFloorVal(level)` the floor shaker
+/// (`FloorShake`: 6, 2 in a game, -1 off: 0). Its guns' recoil is theirs (the game never asks:
+/// `BIND_SetGunShakeVal` stays 0): [`get_gun_data`]'s trigger presses.
+static REAL_EAI: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+unsafe fn eai_output(module: HMODULE, name: &[u8], real: unsafe extern "system" fn(HMODULE, *const u8) -> usize) -> Option<usize> {
+    let i = [&b"BIND_SetLightVal"[..], b"BIND_SetGameLightVal", b"BIND_SetShakeFloorVal"].iter().position(|n| *n == name)?;
+    let f = unsafe { real(module, name.iter().copied().chain([0]).collect::<Vec<u8>>().as_ptr()) };
+    if f == 0 {
+        return None;
+    }
+    REAL_EAI[i].store(f, Ordering::Relaxed);
+    type Real = unsafe extern "C" fn(i64, i64, i64, i64) -> i64;
+    fn real_eai(i: usize) -> Real {
+        unsafe { std::mem::transmute(REAL_EAI[i].load(Ordering::Relaxed)) }
+    }
+    unsafe extern "C" fn light(p1: i64, p2: i64, c: i64, d: i64) -> i64 {
+        wal_payload_common::outputs::set("P1_LmpStart", (p1 as i32 != 0) as i32);
+        wal_payload_common::outputs::set("P2_LmpStart", (p2 as i32 != 0) as i32);
+        unsafe { real_eai(0)(p1, p2, c, d) }
+    }
+    unsafe extern "C" fn game_light(pattern: i64, b: i64, c: i64, d: i64) -> i64 {
+        wal_payload_common::outputs::set("GameLight", pattern as i32);
+        unsafe { real_eai(1)(pattern, b, c, d) }
+    }
+    unsafe extern "C" fn floor(level: i64, b: i64, c: i64, d: i64) -> i64 {
+        wal_payload_common::outputs::set("FloorShake", (level as i32).max(0));
+        unsafe { real_eai(2)(level, b, c, d) }
+    }
+    Some([light as *const () as usize, game_light as *const () as usize, floor as *const () as usize][i])
+}
+
+/// Crazy Ride's cabinet lights (`UsbPluginsDll_R.dll`), to the network outputs and then the
+/// DLL's own function: `Set<Box|Edge|Side|MachineSide>Light(r, g, b)` (`BoxLight_r`, `_g`,
+/// `_b`, 0 or 1), `Set<Speed|Stop|Brake>Light(level)` (0 to 3), `SetGameStateLight(state)`,
+/// `SetStartLightState(on)` (`StartLight`).
+const RGB_LIGHTS: [&str; 4] = ["BoxLight", "EdgeLight", "SideLight", "MachineSideLight"];
+const ONE_LIGHTS: [&str; 5] = ["SpeedLight", "StopLight", "BrakeLight", "GameStateLight", "StartLight"];
+static REAL_LIGHTS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+
+unsafe fn crazy_ride_light(module: HMODULE, name: &[u8], real: unsafe extern "system" fn(HMODULE, *const u8) -> usize) -> Option<usize> {
+    let light = std::str::from_utf8(name).ok()?.strip_prefix("BIND_Set")?;
+    let light = light.strip_suffix("State").unwrap_or(light);
+    let i = RGB_LIGHTS.iter().chain(&ONE_LIGHTS).position(|l| *l == light)?;
+    let f = unsafe { real(module, name.iter().copied().chain([0]).collect::<Vec<u8>>().as_ptr()) };
+    if f == 0 {
+        return None;
+    }
+    REAL_LIGHTS[i].store(f, Ordering::Relaxed);
+    macro_rules! rgb {
+        ($i:literal) => {{
+            unsafe extern "C" fn light(r: i32, g: i32, b: i32) -> i32 {
+                for (c, v) in ["r", "g", "b"].iter().zip([r, g, b]) {
+                    wal_payload_common::outputs::set(&format!("{}_{c}", RGB_LIGHTS[$i]), v);
+                }
+                let f: unsafe extern "C" fn(i32, i32, i32) -> i32 = unsafe { std::mem::transmute(REAL_LIGHTS[$i].load(Ordering::Relaxed)) };
+                unsafe { f(r, g, b) }
+            }
+            light as *const () as usize
+        }};
+    }
+    macro_rules! one {
+        ($i:literal) => {{
+            unsafe extern "C" fn light(v: i32) -> i32 {
+                wal_payload_common::outputs::set(ONE_LIGHTS[$i - 4], if $i == 8 { (v & 0xFF != 0) as i32 } else { v });
+                let f: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(REAL_LIGHTS[$i].load(Ordering::Relaxed)) };
+                unsafe { f(v) }
+            }
+            light as *const () as usize
+        }};
+    }
+    Some(match i {
+        0 => rgb!(0),
+        1 => rgb!(1),
+        2 => rgb!(2),
+        3 => rgb!(3),
+        4 => one!(4),
+        5 => one!(5),
+        6 => one!(6),
+        7 => one!(7),
+        _ => one!(8),
+    })
+}
+
+static REAL_READ_INI: AtomicUsize = AtomicUsize::new(0);
+
+/// Crazy Ride linked: McastUDP.dll's sockets the link's (at the game's first lookup in it),
+/// `IniFile.dll`'s settings reader and `BIND_ICMPPing` the payload's.
+unsafe fn crazy_ride_link(module: HMODULE, name: &[u8], real: unsafe extern "system" fn(HMODULE, *const u8) -> usize) -> Option<usize> {
+    if module == unsafe { GetModuleHandleW(windows_sys::w!("McastUDP.dll")) } {
+        static HOOKED: AtomicBool = AtomicBool::new(false);
+        if !HOOKED.swap(true, Ordering::Relaxed) {
+            unsafe { wal_payload_common::link::hook_module(module as usize) };
+            log!("unis: McastUDP.dll's sockets the link's");
+        }
+    } else if name == b"BIND_ReadInI_WChar" && module == unsafe { GetModuleHandleW(windows_sys::w!("IniFile.dll")) } {
+        let f = unsafe { real(module, c"BIND_ReadInI_WChar".as_ptr().cast()) };
+        if f != 0 {
+            REAL_READ_INI.store(f, Ordering::Relaxed);
+            return Some(read_ini as *const () as usize);
+        }
+    } else if name == b"BIND_ICMPPing" && module == unsafe { GetModuleHandleW(game().dll()) } {
+        return Some(icmp_ping as *const () as usize);
+    }
+    None
+}
+
+/// `BIND_ReadInI_WChar(file, section, value[260], key, flag)`: the value's length when found.
+/// `bEnableOnline` (`Setting_System`) reads true: the matching screen opens the network.
+unsafe extern "system" fn read_ini(a: *const u16, b: *const u16, value: *mut u16, c: *const u16, flag: u8) -> i32 {
+    let is_key = |p: *const u16| {
+        !p.is_null() && {
+            let n = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) }).eq_ignore_ascii_case("bEnableOnline")
+        }
+    };
+    if !value.is_null() && (is_key(a) || is_key(b) || is_key(c)) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log!("unis: bEnableOnline read as true (linked): the matching screen opens the network");
+        }
+        for (i, ch) in "true\0".encode_utf16().enumerate() {
+            unsafe { *value.add(i) = ch };
+        }
+        return 4;
+    }
+    let f: unsafe extern "system" fn(*const u16, *const u16, *mut u16, *const u16, u8) -> i32 =
+        unsafe { std::mem::transmute(REAL_READ_INI.load(Ordering::Relaxed)) };
+    unsafe { f(a, b, value, c, flag) }
+}
+
+/// `BIND_ICMPPing(host, &state, &time, &ttl, count, timeout)`: done (state 0), 1 ms, TTL 128
+/// (the game waits while state is 1).
+unsafe extern "system" fn icmp_ping(_host: *const u16, state: *mut i32, time: *mut i32, ttl: *mut i32, _count: i32, _timeout: i32) -> i32 {
+    for (p, v) in [(state, 0), (time, 1), (ttl, 128)] {
+        if !p.is_null() {
+            unsafe { *p = v };
+        }
+    }
+    1
 }
 
 /// Each gun's last place in the game's picture (pixels), kept while it points off it.
@@ -741,7 +960,10 @@ pub fn init() {
             patch_exports();
             one_screen();
         }
-        Game::CrazyRide => {}
+        Game::CrazyRide => {
+            // its cabinets on other PCs (McastUDP.dll's sockets, hooked when the game asks it)
+            wal_payload_common::link::init();
+        }
     }
     log!("unis: usbplugins board, {:?}", game());
 }

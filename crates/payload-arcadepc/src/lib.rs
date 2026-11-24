@@ -46,7 +46,11 @@
 //! (the original library's calls forwarded, its parallel port board emulated).
 //!
 //! Wasteland Racers 2071 (`WAL_ARCADEPC_BOARD=sdc2`, x86 build): `sdc2.rs` is its `SDC2.dll`
-//! (the force feedback wheel board: wheel, pedals, buttons).
+//! (the force feedback wheel board: wheel, pedals, buttons). Its cabinets on other PCs
+//! (`WAL_LINK`): the host elected by UDP broadcasts on 2070 (the lowest address hosts), the race
+//! in DirectPlay 8 (the profile's Microsoft dpnet), joined by the host's PC name: linked, the
+//! election's address is 255.255.255.255 again (alone, the profile's 127.0.0.1), its PC name its
+//! address and DirectPlay's sockets the link's.
 //!
 //! Pigs Might Fly (`WAL_ARCADEPC_BOARD=gamewax`, x86 build): `gamewax.rs` emulates its USB board
 //! and overrides its settings (no Shell).
@@ -194,6 +198,9 @@
 //!
 //! Red Gun (`WAL_ARCADEPC_BOARD=redgun`, x86 build): `redgun.rs` answers its PC repack's mouse
 //! and arrow polls (`RGDesktopInput`'s `DllImport`s) with the gun.
+//!
+//! Tatsunoko vs. Capcom (`WAL_ARCADEPC_BOARD=dolphin`, x64 build, a Dolphin with the RVA arcade
+//! board): `dolphin.rs` is Dolphin's DirectInput keyboard, its GameCube pads' keys.
 //! 32-bit games get the x86 build (`wal_arcadepc32.dll`). Both: the common crosshair option
 //! (`WAL_CROSSHAIR`) draws player 1's crosshair (`pointer_d3d11`;
 //! the JX boards' other players' too).
@@ -202,6 +209,7 @@
 
 #[cfg(target_arch = "x86")]
 mod arcticthunder;
+mod gun_outputs;
 #[cfg(target_arch = "x86")]
 mod ballistics;
 #[cfg(target_arch = "x86")]
@@ -218,6 +226,8 @@ mod comeonbaby;
 mod cuttherope;
 mod dcop;
 mod demul;
+#[cfg(target_arch = "x86_64")]
+mod dolphin;
 #[cfg(target_arch = "x86")]
 mod dreamhunting;
 #[cfg(target_arch = "x86")]
@@ -334,6 +344,7 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
             bugbusters::prepare();
         }
         wal_payload_common::start("arcadepc");
+        gun_outputs::init(board.trim());
         xmlset::init();
         // Mars Sortie: free play (its guns are the DemulShooter plugin's, below)
         if board.trim() == "marssortie" {
@@ -413,6 +424,12 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
             _ if matches!(board.trim(), "interface" | "sdc2") => {
                 pads::disconnect();
                 wal_payload_common::patches::apply();
+                if board.trim() == "sdc2" && wal_payload_common::link::init() != 0 {
+                    // the election's requests to every cabinet (this one too): its broadcast
+                    wal_payload_common::patches::apply_list("0x2FD0B8:3235352E3235352E3235352E32353500");
+                    wal_payload_common::link::name_is_address();
+                    wal_payload_common::link::hook_module_when_loaded("dpnet.dll");
+                }
                 // the game's window messages: the executable's
                 let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
                 wal_payload_common::input_filter::init(exe, |_| false);
@@ -589,6 +606,11 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
             _ if board.trim() == "pvz" => {
                 pads::disconnect();
                 pvz::init();
+            }
+            #[cfg(target_arch = "x86_64")]
+            _ if board.trim() == "dolphin" => {
+                pads::disconnect();
+                dolphin::init();
             }
             #[cfg(target_arch = "x86")]
             _ if board.trim() == "redgun" => {

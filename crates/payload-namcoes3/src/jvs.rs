@@ -585,7 +585,12 @@ fn packet_reply(board: &mut Board, p: &[u8]) -> Vec<u8> {
                 }
                 4
             }
-            0x32 | 0x34 => 2 + arg(1),
+            0x32 => {
+                // the lamps, to the network outputs (RawLamps..., lamp0...)
+                wal_payload_common::outputs::gpo_bytes(cmds.get(i + 2..(i + 2 + arg(1)).min(cmds.len())).unwrap_or(&[]));
+                2 + arg(1)
+            }
+            0x34 => 2 + arg(1),
             0x33 => 2 + 2 * arg(1),
             0x35 | 0x36 => 4,
             0x37 | 0x38 => 3,

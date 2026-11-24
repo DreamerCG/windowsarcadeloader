@@ -119,6 +119,8 @@ pub mod jvs_board;
 pub mod link;
 pub mod log;
 pub mod mapping;
+// cabinet outputs by their MAME names, for the launcher's network outputs
+pub mod outputs;
 // Unity games' managed code (Mono's embedding API)
 #[cfg(windows)]
 pub mod mono;
@@ -236,6 +238,8 @@ pub fn start(name: &'static str) {
             crash::init();
             // this program's own options, before any is read
             exe_env::apply();
+            // the profile's cabinet drives, before the system's own code opens files on them
+            drive::init_drives();
             // before the X11 driver starts (its first window or screen query)
             desktop::unmanaged();
             crash::dump_threads_at();
@@ -279,6 +283,7 @@ fn connection_loop(name: &str, port: u16) {
                     log!("connected to launcher");
                     *WRITER.lock().unwrap() = stream.try_clone().ok();
                     CONNECTED.store(true, Ordering::Release);
+                    outputs::resend();
                     read_loop(&mut stream);
                     CONNECTED.store(false, Ordering::Release);
                     *WRITER.lock().unwrap() = None;
@@ -302,7 +307,7 @@ fn read_loop(stream: &mut TcpStream) {
             }
             Message::Hello { version, name } => log!("launcher hello: {name} v{version}"),
             Message::Touch(points) => *TOUCHES.lock().unwrap() = points,
-            Message::Output(_) | Message::Relaunch { .. } => {}
+            Message::Output(_) | Message::Relaunch { .. } | Message::Named { .. } => {}
         }
     }
 }

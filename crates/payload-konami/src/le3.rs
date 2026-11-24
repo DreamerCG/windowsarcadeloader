@@ -16,6 +16,10 @@
 //!   player's 640x480 screen: replaced by the pointer (`gun_read`), off screen (-1: the player
 //!   takes cover and reloads) outside the screen or with the `cover` control.
 //!
+//! - Network outputs (`WAL_OUTPUTS`): `iob_set_gun_reaction(gun)` (a recoil) pulses
+//!   `P<gun + 1>_GunRecoil`, as each trigger pull does after `iob_auto_gun_reaction_on(gun)`, `iob_put_start_lamp(bits)` the start lamps (`P1_LmpStart` bit 0,
+//!   `P2_LmpStart` bit 1).
+//!
 //! Native inputs for `native_map`: `test service coin start trigger option cover`.
 
 use std::ffi::{c_char, c_void};
@@ -135,7 +139,49 @@ pub extern "C" fn le3_iob_zero() -> i32 {
     0
 }
 
-/// The functions without a result (lamps, LEDs, bass shakers, coin counter, gun reactions).
+/// `iob_put_start_lamp(bits)`: the players' start lamps.
+#[unsafe(no_mangle)]
+pub extern "C" fn le3_iob_start_lamp(bits: u8) {
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_or(1 << (bits & 31), std::sync::atomic::Ordering::Relaxed) & 1 << (bits & 31) == 0 {
+        log!("le3: iob_put_start_lamp({bits:#04x})");
+    }
+    wal_payload_common::outputs::set("P1_LmpStart", (bits >> 1 & 1) as i32);
+    wal_payload_common::outputs::set("P2_LmpStart", (bits & 1) as i32);
+}
+
+/// Guns whose board recoils on each trigger pull (bit n gun n).
+static AUTO_REACTION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `iob_auto_gun_reaction_on(gun)` / `_off(gun)`: the board recoils on each trigger pull.
+#[unsafe(no_mangle)]
+pub extern "C" fn le3_iob_auto_reaction_on(gun: i32) {
+    log!("le3: iob_auto_gun_reaction_on({gun})");
+    AUTO_REACTION.fetch_or(1 << (gun & 31), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn le3_iob_auto_reaction_off(gun: i32) {
+    log!("le3: iob_auto_gun_reaction_off({gun})");
+    AUTO_REACTION.fetch_and(!(1 << (gun & 31)), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `iob_set_gun_reaction(gun)`: a recoil of that gun; 0 done (the game asks again while not).
+#[unsafe(no_mangle)]
+pub extern "C" fn le3_iob_gun_reaction(gun: i32) -> i32 {
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_or(1 << (gun & 31), std::sync::atomic::Ordering::Relaxed) & 1 << (gun & 31) == 0 {
+        log!("le3: iob_set_gun_reaction({gun})");
+    }
+    match gun {
+        0 => wal_payload_common::outputs::pulse("P1_GunRecoil", 50),
+        1 => wal_payload_common::outputs::pulse("P2_GunRecoil", 50),
+        _ => {}
+    }
+    0
+}
+
+/// The functions without a result (LEDs, bass shakers, coin counter, automatic gun reactions).
 #[unsafe(no_mangle)]
 pub extern "C" fn le3_iob_nothing() {}
 
@@ -198,6 +244,10 @@ pub unsafe extern "C" fn le3_iob_get_digital_in(out: *mut DigitalIn) -> i32 {
             for (i, on) in now.into_iter().enumerate() {
                 if on && !io.held[player][i] {
                     io.counts[player][i] = io.counts[player][i].wrapping_add(1);
+                    // the board's automatic recoil on each trigger pull (`iob_auto_gun_reaction_on`)
+                    if i == 1 && AUTO_REACTION.load(std::sync::atomic::Ordering::Relaxed) >> player & 1 != 0 {
+                        le3_iob_gun_reaction(player as i32);
+                    }
                 }
             }
             io.held[player] = now;
@@ -396,6 +446,52 @@ fn patch(at: usize, expected: &[u8], new: &[u8], what: &str) {
     }
 }
 
+/// The outputs read from the game (game.exe 2005-04-15, DemulShooter's addresses): the output
+/// state at [+0x294150] + 0xE4BC (start lamps bits 1 / 0, head lamps, +2 / +3 foot, +12 / +13
+/// front), the scene (+0x294234, 17 in a game), the players playing (+0x2945D0 / D4) and their
+/// records ([+0x29423C + 0x38C / 0x390]: the weapon [+0x40]+0x15C → +0x24, its ammo → +4 ×
+/// weapon → +0xE8, the life +0x6C).
+fn outputs() -> impl FnMut() + Send {
+    use wal_payload_common::outputs::{Falling, mem, set};
+    let mut ammo: [Falling; 2] = Default::default();
+    let mut life: [Falling; 2] = Default::default();
+    let mut weapon = [0u32; 2];
+    move || {
+        let base = mem::base();
+        let out = mem::u32(base + 0x294150) as usize;
+        if out != 0 {
+            let o = out + 0xE4BC;
+            set("P1_LmpHead", (mem::u8(o + 1) >> 1 & 1) as i32);
+            set("P2_LmpHead", (mem::u8(o + 1) & 1) as i32);
+            set("P1_LmpFoot", mem::u8(o + 2) as i32);
+            set("P2_LmpFoot", mem::u8(o + 3) as i32);
+            set("P1_LmpFront", mem::u8(o + 12) as i32);
+            set("P2_LmpFront", mem::u8(o + 13) as i32);
+        }
+        let in_game = mem::u8(base + 0x294234) == 17;
+        for p in 0..2 {
+            let n = p + 1;
+            let playing = in_game && mem::u8(base + 0x2945D0 + 4 * p) == 1;
+            let info = if playing { mem::u32(base + 0x29423C + 0x38C + 4 * p) as usize } else { 0 };
+            let (mut a, mut l) = (None, None);
+            if info != 0 {
+                let w = mem::chain(info + 0x40, &[0x15C, 0x24]);
+                // the ammo of the weapon held since the last read (a change of weapon is no shot)
+                if w == weapon[p] {
+                    a = Some(mem::chain(info + 0x40, &[0x15C, 4 * w as usize, 0xE8]) as i32 as i64);
+                }
+                weapon[p] = w;
+                l = Some(mem::u32(info + 0x6C) as i32 as i64);
+            }
+            ammo[p].update(a, ["P1_CtmRecoil", "P2_CtmRecoil"][p]);
+            life[p].update(l, ["P1_Damaged", "P2_Damaged"][p]);
+            set(&format!("P{n}_Ammo"), a.unwrap_or(0) as i32);
+            set(&format!("P{n}_Clip"), (a.unwrap_or(0) > 0) as i32);
+            set(&format!("P{n}_Life"), l.unwrap_or(0) as i32);
+        }
+    }
+}
+
 /// This payload is the game's iob.dll, beside gunio.dll.
 pub fn detected(module: windows_sys::Win32::Foundation::HINSTANCE) -> bool {
     crate::file_name(module).eq_ignore_ascii_case("iob.dll") && unsafe { !GetModuleHandleA(c"gunio.dll".as_ptr().cast()).is_null() }
@@ -460,5 +556,6 @@ pub fn init() {
         crate::two_screens::init_first_only("le3");
     }
     log!("le3: {players} player(s), {screens} screen(s) shown");
+    wal_payload_common::outputs::poll_build("le3", 0x425F263D, 16, outputs());
     log!("le3: I/O board and gun boards emulated (Lethal Enforcers 3)");
 }

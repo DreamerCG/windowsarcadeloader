@@ -293,4 +293,6 @@ fn patch_game() {
         FRAME_DATA.load(Ordering::Relaxed),
         POINT.load(Ordering::Relaxed)
     );
+    crate::gun_outputs::game_data_players(m, image, "wild west shoot out", false);
 }
+
