@@ -323,9 +323,33 @@ wine builds, e.g. `wine-9.22-amd64` with `dxvk_from: GE-Proton11-7-x86_64`).
 Prefix and tricks: all the games share one prefix, `wine-prefix/full`, with every game's
 winetricks verbs preinstalled (`prefix_tricks` in `defaults.yaml`; a unit test checks it holds
 every system profile's `tricks`). Each profile still lists the verbs it needs in `tricks`
-(installed when missing: the record of each game's needs). Verbs are applied once with the
-runner's wine (`winetricks -q <verb>`, `WINEARCH` removed; winetricks from the runner's `bin/`,
-else the runners directory, else the PATH), recorded in `<prefix>/.wal-tricks`.
+(installed when missing: the record of each game's needs). Verbs are applied once, recorded
+in `<prefix>/.wal-tricks`, by the launcher itself (`wine/tricks.rs`): no winetricks, cabextract,
+7z or unzip on the machine (Batocera ships none of the last three, so winetricks verbs taking
+files out of an installer failed there). Each verb repeats winetricks' `load_<verb>`: the same
+downloads and SHA-256 sums (into winetricks' cache, `~/.cache/winetricks/<package>`, which a
+cache filled by winetricks serves too; a failed download is tried once more from the Internet
+Archive), the same files, `*<dll>` overrides (a `regedit /S` import in both registry views) and
+`regsvr32` registrations. Cabinets are read in Rust (`wine/cabinet.rs`, the `cab` crate: LZX and
+MSZIP), every valid `MSCF` header of a file in turn as cabextract does, so the DirectX
+redistributables, IExpress packages and Burn bundles (vc_redist 2022's `a10`/`a12`) need no
+extraction run; zips through the `zip` crate. A symbolic link in a DLL's place is replaced, never
+written through. Differences: `mfc42` takes `vcredist.exe` out of the VC6 setup's cabinet
+(winetricks runs the setup); `vcrun2003` installs BZEdit's NSIS package silently into a work
+directory, copies its three DLLs and removes BZEdit's keys and Start Menu folder (winetricks
+needs 7z for NSIS); `gmdls`' 64-bit `system32/drivers/gm.dls` is a relative link (winetricks'
+absolute one pointed into the prefix it was built in: dangling in every unpacked prefix
+archive); `vcrun2022` copies `msvcp140.dll_x86` / `_x64` (winetricks' `-F msvcp140.dll` matched
+nothing, its Wine bug 57518 fix never applied; the installer put the same 14.44 copy anyway).
+Checked against the winetricks archives of 2026-11-23 (`full`, `dotnet11`, `dotnet48`, rebuilt
+from scratch and compared file by file and value by value): the same files and registry, apart
+from per-install values (installer temp folders, dates, machine ids, ngen images) and the runner
+updated since. `dotnet48` (Veggie
+Blast's own prefix) is winetricks' too: Wine Mono removed if present, .NET 4.0 as Windows XP
+(`fusion=b`, `mscoree` native, the `NDP\v4\Full` and `OnlyUseLatestCLR` keys), then 4.8 as
+Windows 7, which stays; no ngen run (winetricks' quoted `"${W_NGEN_CMD}"` never ran it). Winetricks
+is not used at all: an unknown verb is an error, and a unit test checks every verb of the
+profiles is known.
 `arcade-launcher prepare <dump|id>` creates the prefix and installs them without running a game.
 A new prefix is unpacked from `<prefix>.tar.gz` (`wine-prefix/full.tar.gz`) when present:
 `tools/prefix-archive.sh` builds it (`prepare` into a fresh prefix, packed), so a machine's
@@ -339,6 +363,17 @@ prefix is created from scratch. The archive is versioned: `prefix-archive.sh` wr
 start, the old prefix's `drive_c/users` (the games' saves) and `drive_c/wal` (run directories)
 moved into it: a new archive reaches a machine that has a prefix already (Batocera), without
 winetricks downloads there.
+The frontend's "🍷 Wine prefixes" window (`gui/prefixes.rs`, opened at start when one is
+missing) sets up the prefixes that have their own verbs (`prefix_tricks` without
+`prefix_archive`: `full`, `dotnet11`, `dotnet48`): unpacked from `<prefix>.tar.gz` when the
+machine has it (a progress bar on the archive's bytes, fed to tar by the launcher, then the
+runner update and the verbs added since), or fully installed (a new prefix, every verb
+downloaded, a progress bar per verb), built in `<prefix>.install` and renamed at the end (an
+interrupted install leaves nothing that looks ready; the archive's `.version` written in, else
+the next start would replace it by the archive). "Set up all missing" queues them, one at a
+time; a game does not launch while one runs. The archives are not downloaded: they hold
+installed Microsoft / NVIDIA / Creative runtimes, which their licences let us redistribute only
+as their installers.
 Verbs whose defaults would affect the other games of the shared prefix get registry settings
 right after their install (`TRICK_SETTINGS` in `wine.rs`, none at the moment: ffdshow, tried for
 Aliens Extermination's DivX movies, registers DirectShow decoders of high merit for every
@@ -2221,11 +2256,23 @@ dispensers' sensor reads answer ready, not empty / low / jammed. Character cards
 shows a Code 128 card to a webcam (OpenCV `VideoCapture`, decoded by ZBar). The per-player
 device lookup returns the player's camera, the capture calls give blank 640x480 frames, and
 while a player's virtual card is on the reader its barcode is drawn into the gray frame handed
-to the real `zbar_scan_image`: the game's own decoding runs. The card (130, from
-[injustice-arcade-cards](https://github.com/CB9001/injustice-arcade-cards)) is chosen on an
-overlay drawn before `SwapBuffers` (fixed-function OpenGL, GDI bitmap font) with the
-directions, put on / off the reader with the card toggle; selections in
-`WindowsLoader\cards.txt`. The first boot checks all its files (9 GB, minutes) once.
+to the real `zbar_scan_image`: the game's own decoding runs. The game knows 130 cards
+(barcodes from [injustice-arcade-cards](https://github.com/CB9001/injustice-arcade-cards)).
+Each player's card binder (`injustice_binder.rs`, payload-common's `card_ui` canvas as for
+Super Dragon Ball Heroes) is drawn before `SwapBuffers` (`injustice_overlay.rs`: the canvas
+in a texture, one fixed-function OpenGL quad, the game's state saved around it). The card
+button opens it (that player's RIO buttons held back meanwhile, `rio::BLOCKED`); its tabs:
+all, characters, teams, bosses, gear; A scans the card (held to the camera 3 s, a badge at the
+player's side), X turns the cards over, Y the next tab. Both binders open take half the screen
+each. The fronts are the game's own card pictures: the script package `InjusticeIOSGame.u`
+gives cards 1-100 as `RawBarcodes` / `RawCharacters` (an `ECharacterSelection`) and 101-130 as
+`RawTeamBarcodes` 0-29 with `RTTeamDesc[i].TeamCharacter` (teams: three characters; 30 and up
+are refused as future cards); a character's `TexturePackageStr` names its package in
+`UDKGame\Content\UI\Characters`, whose texture keeps its source PNG (`CharacterCardFront`,
+512x512, the card squeezed square): the payload reads that PNG (not the `boss_` one a few
+packages also hold) and stretches it back to a card. The backs are drawn with the barcode.
+Each player's last card in `WindowsLoader\cards.txt` (its barcode).
+The first boot checks all its files (9 GB, minutes) once.
 Full screen: a borderless window of the screen's size (the game renders at its window's size).
 
 ### 6.3c Namco ES3 (`crates/payload-namcoes3x`)
@@ -6174,8 +6221,10 @@ the payload is the library instead (`payload_install: [VSIOBOARD.dll]`), board `
   by the game through `vsIOBoard_Calibrate`; buttons 5 the trigger, 2 reload), `[1](mech)` a coin
   (1 / 2 the players' slots, 3 a service credit: one coin), `[2](1)` the service button (the
   operator console: next item; start selects), `[3](player)` a start button.
-  `vsIOBoard_SetUpGun(player, auto, _, frames)`: auto fire, a held trigger reported every
-  `frames` events. The other functions answer as the community library did.
+  Each event with the trigger is a shot: a held trigger is reported at its press only, or with
+  `vsIOBoard_SetUpGun(player, auto, _, frames)`'s auto fire every `frames` events (reported on
+  every event, a held trigger emptied the gun at once). The other functions answer as the
+  community library did.
 - **Game patches.** The community library's `RebootDisable` / `DInputDisable` patches of the
   game: the profile's `WAL_PATCHES` (the reboot skipped, the game's DirectInput mouse and keyboard
   reading skipped); its DirectInput is the common fake one.
@@ -6417,7 +6466,8 @@ retail game (its `Run.exe`, menus, a save): not used.
   0x1ae = 1, on a restart): the seat is home at once (2); at a game's start it is 2 too (the
   race intro's timer only counts while 0x1ae is 2: at 0 the boat stays held at the start line).
   0x1cf holds credits + 1, 0x1d0 the coins; credits
-  per game / continue from `..\OpMenu\GameInfo.db` (`CoinPlay`, `CoinCtu`), free play from
+  per game / continue from the profile (`WAL_POWERBOAT_COINS_GAME` / `_CONTINUE`, 1: the dump's
+  `..\OpMenu\GameInfo.db` says 4 / 2 and "Waiting..." shows no coins), free play from
   `WAL_FREEPLAY` (the game has none of its own: the interface program had it). The motion data
   the game writes (0x0c, 0x1e..0x23) and its lamps (0x1de, 0x1df) are not used.
 - **CPU check.** A unit initialization (0x5f5788, run before the others) brackets `cpuid` with
@@ -6441,9 +6491,10 @@ retail game (its `Run.exe`, menus, a save): not used.
   coefficient with `System.Trunc` (0x403328), which switches the x87 control word to truncation
   around a `fistp` and back (`fldcw` stalls). The payload replaces its body with SSE3 `fisttp`
   (the same truncation without the control word): attract after about 11 s.
-- **Motion seat polling.** The render loop (0x594e54) called the seat update (0x595c8c: its
-  registers through MemAPI, then `Sleep(5)`) on every frame: skipped (`jne` -> `jmp` at
-  0x594e5e).
+- **Motion seat polling.** The render loop (0x594e54) calls the seat update (0x595c8c: its
+  registers through MemAPI, then `Sleep(5)`) on every frame. It is also the race's input
+  update: skipping it (28f41cf) left the boat deaf to the wheel and throttle in races (the
+  menus read them elsewhere), so it runs.
 - **Save.** `Game\Profiles.xml` holds the cabinet's pilots (without one the game asks for a new
   profile with the keyboard). It is signed (`Integrity`): the dump's was edited by hand and ends
   with a second XML declaration (MSXML: EDOMParseError at boot). The payload removes the text
@@ -6532,6 +6583,12 @@ loaded at the entry point (`payload_loader`; `xinput1_4` off, `xinput1_3` the pa
   (SetupAPI's "Ports" devices named `USB ... (COMn)`) and sends it AT commands: its
   `CreateFileA` is hooked when the game resolves its exports, COM ports absent (on Batocera the
   Sinden guns' `/dev/ttyACM*` are such ports, COM33 and COM34).
+- **Network**: `GameData.ini` names its servers (`InsideSeverIP` 192.168.1.1, the operator's
+  network; `OutSideSeverIP` 114.132.221.242, the maker's). The game's `connect` (GameAssembly.dll
+  by ordinal #4, UnityPlayer.dll) only reaches this PC; any other address is refused at once
+  (WSAECONNREFUSED): the game behaves the same on any network or none (a user's boot stalled
+  after "Update Log Success" on their network; not reproduced: here the boot makes no
+  connection, even with `InsideSeverIP` on the PC's own network).
 - **Camera** (`MyWebCamera`, Unity's `WebCamTexture`, the players' photos): the Sinden guns'
   cameras hidden (`webcam::skip_sinden`), their pictures held by the Sinden software. The photo
   screen ("Let's take your picture") times out without a webcam.
@@ -6633,8 +6690,11 @@ StepMania 3.95 fork, OpenGL, 32-bit; the songs of ITG 1, 2 and 3, the `arcade` t
   back): the payload sets `InputDrivers=DirectInput` (the default `DirectInput,Pump,Para`
   took Wine's virtual HID mouse, 845E:0001, for a Pump It Up pad), `CoinMode` (the common
   `WAL_FREEPLAY`, on by default: 2 free play, off 1 pay at the operator's coins per credit, 4
-  in the dump) and, `WAL_ITG_WINDOWED=1`, `Windowed=1` with `DisplayWidth` / `DisplayHeight`
-  the profile's `WAL_GL_SIZE` (640x480).
+  in the dump), `MemoryCards=0` (no player USB cards: the memory card driver's USB storage scan
+  at start-up skipped; a start sometimes stayed on the splash's first text, "Initializing
+  hardware...", not reproduced here), `ForceLogFlush=1` (`log.txt` written as it goes: a stalled
+  start shows where it stopped) and, `WAL_ITG_WINDOWED=1`, `Windowed=1` with `DisplayWidth` /
+  `DisplayHeight` the profile's `WAL_GL_SIZE` (640x480).
 - **Code** (2026-11-22; the image's build, "OpenITG PC beta 3 DEV" of 2010-10-19, its bytes
   checked first, another build left alone):
   - SELF-CHECK (`ScreenArcadeStart`) waited 15 s for the memory card USB hub ("The memory card
@@ -7029,9 +7089,15 @@ is the `.windowsloader`. Board `quakearcade` (`quakearcade.rs`), loaded at the e
 - **Movies.** The attract's movies (`avis\*.avi`, Microsoft Video 1, MCI `avivideo`) play in a
   second full-screen window ("Quake AVI") created visible over the game's: on the cabinet the
   3dfx card drew the game on its own output. The payload creates it hidden, shows it on top
-  from `MCI_PLAY` to `MCI_STOP` / `MCI_CLOSE`, and fits each movie opened to it (`MCI_PUT` of
-  MCIAVI's window, and its destination the window's centered `WAL_D3D9_ASPECT` rectangle: it
-  drew 640x480 in the corner).
+  from `MCI_PLAY` to `MCI_STOP` / `MCI_CLOSE`, and makes each movie opened draw in it
+  (`MCI_WINDOW` with its handle: MCIAVI's own window, a new top-level window each movie, was
+  placed, decorated and given the focus by GNOME), its destination the window's centered
+  `WAL_D3D9_ASPECT` rectangle (`MCI_PUT`: it drew 640x480 in the corner).
+- **Focus.** At each movie the game moves the focus to its movies' window ("Recover AVI focus");
+  its activation handler (0x41e4d0) blocks the sound and frees the mouse when the game window
+  is inactive, and back active unblocks them only when its movie flag (0x82dcf4) is clear: on
+  GNOME, after a few minutes of attract, no sound, and no look in the next game. The payload
+  makes the inactive branch return at once (0x41e5d0: `ret`): a cabinet's game is never left.
 - **Picture.** The 640x480 full-screen mode is not set (`WAL_NO_MODE_CHANGE`): a borderless
   screen-sized window, the lower left 640x480 corner scaled to its centered 4:3 rectangle
   (`WAL_GL_CORNER`, as SiN). A window of the 4:3 rectangle alone (2026-11-23) was pushed under
@@ -8131,7 +8197,23 @@ whole stack under the real amdaemon; here the payload replaces the library inste
   gun (the mouse, or the pointer `lx` / `ly`) the screen and its `touch` input (`b1`) the
   touch, posted as the window's left mouse button (Unity's touch screen is its mouse), the real
   mouse and keyboard filtered (`input_filter`, the Unity player's cursor polls). A red dot where it touches (the game shows no cursor): the common crosshair option (`WAL_CROSSHAIR`, on in the profile), drawn over the Direct3D 11 picture (`pointer_d3d11`). Test mode:
-  `otsdx.exe -t` (`gl::Start` sets its test flag when the command line has an argument). Found
+  `otsdx.exe -t` (`gl::Start` sets its test flag when the command line has an argument).
+  The game also reads the cabinet's lever and three buttons through `Input_isOn` (one poller,
+  `0x1804adcc0`, into statics of class `0x180875d40`: lever `+0x15d8`, buttons `+0x15e4`):
+  push01 the shot (top left of the 8-button panel), push02 and push05 the slow move; the
+  profile maps the pad's left stick and d-pad to the lever, `b1`-`b3` to the buttons, so the
+  ship shoots and moves at once (the touch only drags it while touched). The touch pointer is
+  the mouse (on the pedals) or the right stick, whichever moved last
+  (`WAL_APM3_TOUCH_POINTER=pedals-right-stick`), the touch on `b8`. The rhythm sections (statics
+  `+0xddc` 1) judge Unity's `Input.touches` only (`0x1804e1b30`: a touch beginning below y 280
+  of 720, within 50 of one of the 11 places at `+0x1358`, 250 + 78 n of 1280), never the
+  mouse: `WAL_APM3_WM_TOUCH=1` gives the Unity player a multi-touch screen
+  (`wm_touch.rs`: `SM_DIGITIZER`, its `GetProcAddress` of `RegisterTouchWindow` /
+  `GetTouchInputInfo` answered) and posts the touches as `WM_TOUCH` too. A touch hits every one
+  of the 9 lanes whose span holds it (lane n: x 200 + 78 n to 456 + 78 n of 1280, the lane-hit
+  bools at `+0x1380`): three places at the line cover them all, the pad's X / Y or A / B
+  (`tap1`-`tap3`, `WAL_APM3_TOUCH_TAPS`, only while `+0xddc` is set:
+  `WAL_APM3_TOUCH_TAPS_WHEN`, each its own touch point, held for the long notes). Found
   without a decompiler (Hopper ran out of memory): the IL2CPP metadata (v24.1) types, fields and
   method pointers (`CodeRegistration`'s `methodPointers`, found by its count) read by a script,
   then objdump; `WAL_APM3_TRACE_PINVOKE=1` logs the P/Invoke functions the game resolves,
@@ -8180,7 +8262,10 @@ whole stack under the real amdaemon; here the payload replaces the library inste
   "NO NAME"); a new card agrees to the Aime terms (up for YES, START).
 * **Rolling Gunner** (`game01.exe`, 32-bit SDL2, Senxin Aleste's engine): test mode `-t`; its
   sounds read from `C:\SDGW\sound` (the dump's `game.bat` copies `resource\sound` there): the
-  profile's `c_folders` link it. Full screen with `-f` (the dump's `fullscreen.bat`; windowed
+  profile's `c_folders` link it. Its music (`C:SDGW/sound/music/%s.ogg`, no backslash) is
+  drive-relative: C:'s current directory, `C:\` on the cabinet (`game.bat` starts it from W:),
+  the run directory under Wine (no music, silent intro): `C:\wal\apm3\rolling-gunner\SDGW\sound`
+  is linked too. Full screen with `-f` (the dump's `fullscreen.bat`; windowed
   without), the test mode too (`-t -f`). The Aime prompt's default is "don't use" (left then
   button 1).
 * **Cotton Rock 'n' Roll** (`game.exe`, 32-bit OpenGL, game id SDEM; the ABAAS game server
@@ -8212,6 +8297,12 @@ whole stack under the real amdaemon; here the payload replaces the library inste
   `input_filter::post_wheel`, its mark in `wParam`'s low word, the high word being the delta;
   the launcher's mouse wheel sources `wheel_up` / `wheel_down`, a notch held 64 ms, on them).
   The game zooms the word under the cursor by 15% a notch (its box hit-tested, 0x14015b7e0).
+  Some rounds zoom by a real two finger pinch only: `WAL_APM3_POINTER_PINCH=1` (the profile's)
+  makes `pinch_in` / `pinch_out` two touch screen fingers instead (`WM_POINTERDOWN` / `UPDATE` /
+  `UP` of pointers 2 and 3, 3% to 25% of the picture's height either side of the touch point,
+  closing or opening in 240 ms, again while held; the mouse is pointer 1), the game's
+  `GetPointerInfo` answered for them (`PT_TOUCH`): its window procedure queues each pointer's
+  down / move / up with its id (0x1401a8160 / 0x1401a8220 / 0x1401a81c0).
   The game and its test program `GL_pc_test.exe` never call the switch API: they read the I/O
   board as winmm joystick 0 (`joyGetPosEx` buttons, `WAL_APM3_JOYSTICK=1`, `joystick.rs`: the
   IO4's two button words, test bit 9, service 6, home 28, start 7, up 5 down 4 left 3 right 2,
@@ -8337,6 +8428,11 @@ Mario & Sonic at the Tokyo 2020 Olympic Games Arcade (SDFV, 64-bit, portrait). s
   trace log, billing CA/public key: segatools' dummy PKI in `pki.rs`); `\\.\sghwmonitor`,
   `sghwreset`; the IO4 HID board (`io4.rs`: SetupDi/HidD hooks, overlapped 64-byte input reports
   completed by a thread); `sysfile.rs` sets the DIP switches and free play in `E:\sysfile.dat`.
+  A new install has no `E:\sysfile.dat`: the amdaemon start that writes it sets up no Aime
+  reader. As a cabinet restarting after its first initialization, the payload first runs
+  amdaemon once more (its own command line through `wal-loader`, `wal-loader64.exe` beside a
+  32-bit game, `WAL_ALLS_PRERUN=1`: that run ends itself 2 s after the file is whole, 2-3 s),
+  then goes on with the file there (an empty file, zeros under their sums, was ERROR 0032).
 - Network (`netenv.rs`): one adapter at .205 of the keychip's subnet, router/DNS at .1, pings
   answered; DNS: `tenporouter.loc`, `bbrouter.loc` and the ALL.Net hosts resolve to the router,
   `mobirouter.loc` / `dslrouter.loc` do not (else the DNS check waits over a minute; a
@@ -8406,7 +8502,11 @@ Mario & Sonic at the Tokyo 2020 Olympic Games Arcade (SDFV, 64-bit, portrait). s
     patched (`mov eax,1; ret`).
   - I/O board: wheel adc 0, gas 1, brake 2; player 1 word: up 5, down 4, left 3, right 2,
     start 7, view change 1; player 2 word: the wheel's blue 15, green 14, red 13, yellow 12,
-    paddles left 1 / right 0 (amdaemon's `config.json`).
+    paddles left 1 / right 0 (amdaemon's `config.json`). The game does not read those: on the
+    cabinet the wheel's buttons and paddles are on the indicator board (838-15415, USB), which
+    the game reads as XInput pad 0 (`XINPUT1_3.dll` by ordinal, #2 / #3): `swdcpad.rs` answers
+    it, as segatools' `zinput.c` (paddles LB / RB, blue X, green A, red B, yellow Y; the test
+    menu's input test showed none of them before).
   - The game's boards: COM1 the force feedback board (`ffb.rs`: 4-byte `cmd p1 p2 xor&0x7f`
     commands, never answered; `80` motor on/off, `84` constant force, `85` vibration, `86`
     damper, sent as the launcher's FFB outputs), COM2 the 15093 LED board (`led.rs`), COM20
@@ -8871,9 +8971,10 @@ Mario & Sonic at the Tokyo 2020 Olympic Games Arcade (SDFV, 64-bit, portrait). s
   (`SDHD/202.zip`: both programs, its ICF1 / ICF2 in `amfs`) is laid over them, the packed files
   kept as `.orig`; the 2.02 programs run the dump's 2.00 data and its options A111-A151 (data
   2.00.01-2.00.08). The AMFS folder is `amfs` (lower case: drive `e: amfs`).
-  - DIP switches 07 (store server, 120 Hz port settings, CVT): their first amdaemon start writes
-    `E:\sysfile.dat` without them (no Aime unit: the game's assert `Aime::getUnit` `unitIndex` out
-    of range); from the second start on, `config_cvt.json`'s 837-15286 reader on COM4.
+  - DIP switches 07 (store server, 120 Hz port settings, CVT): the amdaemon start that writes
+    `E:\sysfile.dat` has no Aime unit (the game's assert `Aime::getUnit` `unitIndex` out of range,
+    40 s into a new install's boot: the user's "crash on start"); the payload's first start run
+    (above) writes it first: `config_cvt.json`'s 837-15286 reader on COM4 from the first boot.
   - ALL.Net: this amdaemon authenticates with Auth V2 (`allnet_auth` type `2.0`: HTTPS to
     `at.auth.sys-all.net` / `op.auth.sys-all.net` on the router's 443, a challenge with the A7
     keychip's own AES keys: not emulable), the game then error 8114 (ALL.Net, RTC):
@@ -9978,7 +10079,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `cars` | Cars | rawthrills | in game (user: accel, TEST, calibration) | wal-loader, RIO board emulated behind libusb0, HASP dongle faked, calibration clamp fix, `tricks: [d3dx9_43, d3dcompiler_43]`, force feedback |
 | `nicktoons-nitro-racing` | Nicktoons Nitro Racing | rawthrills | works (user: 100%) | wal-loader, JAMMA board and cabinet feature check emulated, 105 verified 3DNow math blocks replaced by SSE2, calibration and gameplay confirmed, opening movie has no embedded audio track, force feedback from its wheel motor force (untested on a wheel) |
 | `batman` | Batman | rawthrills | works (user-confirmed gameplay and controls; FFB wheel test pending) | wal-loader, RIO board over libusb bulk transfers, wheel and pedals, fire / start / brake switches corrected, numeric keypad, cabinet check emulated to avoid level-loading spin, force feedback from game float (wheel test pending) |
-| `injustice-arcade` | Injustice Arcade | rawthrills | works (user: 100%, virtual card readers) | wal-loader, `-simmobile`, HASP dongle emulated (cards authorized refilled), RIO board over libusb bulk transfers with status reports, card dispensers ready, webcams emulated: virtual barcode cards chosen on an OpenGL overlay, full screen; open: an intermittent crash in the attract movie (Bink) |
+| `injustice-arcade` | Injustice Arcade | rawthrills | works (user: 100%, virtual card readers) | wal-loader, `-simmobile`, HASP dongle emulated (cards authorized refilled), RIO board over libusb bulk transfers with status reports, card dispensers ready, webcams emulated: virtual barcode cards chosen in a card binder per player (OpenGL overlay, the game's own card pictures, barcode backs), full screen; open: an intermittent crash in the attract movie (Bink) |
 | `teenage-mutant-ninja-turtles` | Teenage Mutant Ninja Turtles | rawthrills | works (user: 100%), four-player controls, test menu, variable-height jump, videos | TMNT 1.59 (`TMNT.exe`); run `tools/build-tmnt-direct-input.sh <game directory>` to patch `IOManager.Update` with direct launcher input before `UpdateCombinedInputs` (the bridge `WAL.DirectInput.dll` is also the system's 64-bit payload, built by `build.sh`: installed over the dump's copy, so dumps patched with an older bridge run the current one; on those, Unity's `Input.GetKey*` wrappers are made to return released at run time through the dump's Harmony), including per-frame counter snapshots and hold timers; player N on `GameInput` P0 + N (P0 is the game's combined input); WALInput disabled and TMNTTPPlugin input writer disabled; every `UnityEngine.Input` key / button / mouse button / axis read in `Assembly-CSharp` returns released (input from the launcher only; the level select's W developer key started a level); volume on player 1's b7 / b8 (`native_map` `volup` / `voldown`); `Pawn.UpdateJump` uses a local height/gravity helper instead of the plugin's host call, restoring landing and hold-dependent jump height; the other `UnityNatives` helpers the plugin forwards to its host (absent: each returned its default, so no wave ever completed and the level never scrolled on after the first fight, players took no damage, enemies never attacked) get results through Harmony postfixes from the bridge (`GameNatives`: wave complete once its enemies are dead, enemy attack pacing, player damage modifier rising past the cycle control time, boss hits before invincibility, throw / grab checks, thrown object rest angles, ground circle height, turn speed), on every dump; bundled Windows `OrenVid.dll` playback works; no winhttp override |
 | `super-alpine-racer` | Super Alpine Racer | rawthrills | in progress: boots, a race played from scripted inputs (swing, start) | wal-loader, inputs through the game's `SetControl` without a board (§6.3b), DXVK's d3d8 (dump's d3d8to9 hidden), picture rotated for a vertical monitor (no rotation yet) |
 | `x-games-snowboarder` | X-Games Snowboarder | rawthrills | in progress: boots, a race played from scripted inputs | as Super Alpine Racer, landscape |
@@ -10005,7 +10106,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `cotton-rock-n-roll` | Cotton Rock 'n' Roll | apm3 | user 100% (2026-11-07); headless: Aime cards, story, play, game over saved (ranking), test mode | Sega ALLS APM3 (§6.3k): 32-bit OpenGL, test program `gametest.exe` (.NET) |
 | `dead-or-alive-6` | Dead or Alive 6 | apm3 | user 100% (2026-11-09); headless: Aime cards (player saved at game over, reloaded), solo and in-store versus against the CPU, test mode and back, network icon green; no network versus | Sega ALLS APM3 (§6.3k): 64-bit Direct3D 11, game id SDFM, `WAL_APM3_GS_ONLINE`, test program `gametest.exe` (.NET) |
 | `umihara-kawase-fresh` | Umihara Kawase Fresh! for AC | apm3 | user 100% (2026-11-08), jump on b1 (left Ctrl); headless: Aime cards (player loaded, rankings), Time Attack stage start, test mode | Sega ALLS APM3 (§6.3k): 32-bit OpenGL, game id SDGU, test program `gametest.exe` (.NET) |
-| `tapping-skill-test` | Tapping Skill Test | apm3 | user ok (2026-11-08): touch (mouse / gun), pinch = mouse wheel on the word (b2 / b3); headless: Aime cards (player loaded), minigames, test mode | Sega ALLS APM3 (§6.3k): 64-bit D3D11 touch game, I/O read as a winmm joystick (`WAL_APM3_JOYSTICK`), pinch = mouse wheel |
+| `tapping-skill-test` | Tapping Skill Test | apm3 | user ok (2026-11-08): touch (mouse / gun), pinch = two finger pinch around the touch point (b2 / b3, mouse wheel; 2026-11-29); headless: Aime cards (player loaded), minigames, test mode | Sega ALLS APM3 (§6.3k): 64-bit D3D11 touch game, I/O read as a winmm joystick (`WAL_APM3_JOYSTICK`), pinch = two pointers (`WAL_APM3_POINTER_PINCH`) |
 | `virtua-fighter-3tb-online` | Virtua Fighter 3tb Online | apm3 | user 100% (2026-11-07), network icon green; headless: Aime cards (terms, user data, saved), team battle play, test mode and back | Sega ALLS APM3 (§6.3k): 64-bit Direct3D 11, Model 3 game in `pre3`, same-program test mode |
 | `virtua-fighter-esports` | Virtua Fighter eSports | apm3 | headless (2026-11-07): Aime cards (terms, new player saved), guest and Aime arcade play, test mode (`vf5fs\vfes.exe`) and back, network icon green; no network versus | Sega ALLS APM3 (§6.3k): Dragon Engine front end + VF5FS core DLL (ABAAS client), test program in `vf5fs\` |
 | `dengeki-bunko-fighting-climax-apm3` | Dengeki Bunko: Fighting Climax (APM3) | apm3 | user 100% (2026-11-06); headless: online, Aime cards, CPU fights | Sega ALLS APM3 (§6.3k): 32-bit Direct3D 9, network state patches, `Aime_getConfirm` AimeDB |

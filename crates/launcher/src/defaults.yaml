@@ -68,11 +68,12 @@ prefix_tricks: [
   dmband, dmcompos, dmime, dmloader, dmscript, dmstyle, dmsynth, dmusic, dmusic32, dsound,
   dswave, dsdmo, gmdls, d3dcompiler_42, d3dcompiler_43, d3dcompiler_47, d3dx9_31, d3dx9_33, d3dx9_37, d3dx9_42, d3dx9_43, xact, fakejapanese,
   directplay, physx, vcrun2010, d3dx9_40, d3dx10_43, d3dx11_43, d3dx9_32, wsh57, vcrun2008, d3dx9_41, mfc42,
-  vcrun2003, vcrun2005, vcrun2012, vcrun2013, vcrun2022, d3dx9_36,
+  vcrun2003, vcrun2005, vcrun2012, vcrun2013, vcrun2022, d3dx9_36, openal,
 ]
 # winetricks verbs the game needs (installed when the prefix does not have them yet): the
 # record of each game's needs (its native DLLs), even when prefix_tricks already has them.
-# winetricks: the runner's bin/winetricks, else <runners_dir>/winetricks, else the PATH's.
+# Installed by the launcher (wine/tricks.rs: winetricks' recipes, no winetricks, cabextract or
+# 7z needed), a unit test checks it knows every verb of the profiles.
 tricks: []
 # DLL overrides of this game (WINEDLLOVERRIDES, over the prefix's): <dll>: n | b | n,b | b,n
 # | "" (disabled), over those of the tricks.
@@ -347,6 +348,13 @@ input:
   # A multi-touch touchpad or touchscreen read finger by finger (`touch.rs`), its fingers sent to
   # the game as touch points (CHUNITHM's slider); grabbed: the desktop's cursor stays still.
   touch: false
+  # A pointer for the gamepads (touch screen games): these two virtual axes (the gun's x and
+  # y, `[rx, ry]`) are a position the launcher keeps, the gamepads' and keyboards' sticks mapped
+  # to them move it as a mouse cursor (across the whole axis in pad_pointer_ms at full tilt,
+  # slower when tilted less), the mouse or gun puts it where it points. []: off (the sticks'
+  # deflection is the position).
+  pad_pointer: []
+  pad_pointer_ms: 1500
   # Gun/mouse -> virtual stick of its player. Sources: x y (position, -32768 left/top ..
   # 32767), offscreen (gun pointing off the screen), evdev buttons (BTN_LEFT...).
   # Lightgun buttons as batocera-wine-guns: BTN_LEFT trigger, BTN_RIGHT action, BTN_MIDDLE
