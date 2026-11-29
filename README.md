@@ -49,6 +49,8 @@ frames (`RawDrive`); "not seen": wired, not seen working in a test.
 | `tekken-7-fated-retribution-round-2` | Tekken 7 Fated Retribution Round 2 | namcoes3 | works (user: 100%, online with Banapass cards, insignia rate boost), 1 player per cabinet |  | lamps (JVS) | not in the test |  |
 | `pokken-tournament` | Pokkén Tournament | namcoes3 | user 100% (24.05 with Banapassport cards, 26.02 offline), 1 player per cabinet, English text |  | lamps (JVS) | not in the test |  |
 | `jojos-bizarre-adventure-last-survivor` | JoJo's Bizarre Adventure - Last Survivor | namcoes3 | works offline (headless tests: system check, coins, start, PP purchase, mode select, operator menu), touch with the mouse, English text; no game server: national / store battles off |  | lamps (JVS) | not in the test |  |
+| `sword-art-online-deep-explorer` | Sword Art Online Arcade - Deep Explorer | namcoes3 | works (user: 100%), online with the built-in game server and Aime cards, menus touched with the mouse; Japanese text |  | not yet | not in the test |  |
+| `mobile-suit-gundam-extreme-vs-2` | Mobile Suit Gundam Extreme Vs. 2 | namcoes3 | works (user: 100%), the shop's live monitor started beside the cabinet, built-in game server with Banapassport cards, free play; Japanese text |  | not yet | not in the test |  |
 | `star-wars-battle-pod` | Star Wars Battle Pod - The Force Awakens | namcoes3 | boots (2026-10-06), not user-verified |  | lamps (JVS) | not in the test |  |
 | `wangan-midnight-maximum-tune-5` | Wangan Midnight Maximum Tune 5 | namcoes3 | works (user: game works; headless: cards, new player, car, race, save) | cabinet link | lamps (JVS) | not in the test |  |
 | `wangan-midnight-maximum-tune-5dx` | Wangan Midnight Maximum Tune 5DX | namcoes3 | works (user), full screen; cards and game server | cabinet link | lamps (JVS) | not in the test |  |
@@ -317,7 +319,8 @@ frames (`RawDrive`); "not seen": wired, not seen working in a test.
 | `gti-club-supermini-festa` | GTI Club: Supermini Festa! | konami | works (user: 100%) | cabinet link | lamps, brightness (not seen) | not in the test |  |
 | `winning-eleven-2012` | Winning Eleven 2012 | konami | works (user: 100%); e-Amusement cards (login, new player, match; save at a game's end not verified yet) |  |  | not in the test |  |
 | `bishi-bashi-channel` | Bishi Bashi Channel | konami | works (headless: attract, a 1P game) |  | start lamps | not in the test |  |
-| `the-bishi-bashi` | The Bishi Bashi | konami | works (user: 100%) |  |  | not in the test |  |
+| `the-bishi-bashi` | The Bishi Bashi | konami | works (user: 100%; the 2010 build `BISHIBASHI.exe`: headless, attract, coin, name, character and mode select) |  |  | not in the test |  |
+| `bishi-bashi-champ-online` | Bishi Bashi Champ Online | konami | works (headless: attract, coins, start, a game against the computer), 3 players |  | lamps | not in the test |  |
 | `dance-dance-revolution-2013` | Dance Dance Revolution 2013 | konami | works (user: 100%), e-Amusement cards (loader's server) |  |  | not in the test |  |
 | `yugioh-duel-terminal-6` | Yu-Gi-Oh! 5D's Duel Terminal 6 | konami | works (user: 100%) |  |  | not in the test |  |
 | `hello-popn-music` | Hello! Pop'n Music | konami | works (user: 100%), e-Amusement cards for both players (loader's server) |  |  | not in the test |  |
@@ -414,6 +417,7 @@ frames (`RawDrive`); "not seen": wired, not seen working in a test.
 | `plants-vs-zombies-the-last-stand` | Plants vs. Zombies: The Last Stand | arcadepc | user 100% (2026-11-10), 1 gun |  | lamps, recoil, ticket motor | not in the test |  |
 | `savage-quest` | Savage Quest | arcadepc | user 100% (2026-11-10), 1 player |  |  | not in the test |  |
 | `pop-moto` | Pop Moto | arcadepc | user 100% (2026-11-10), 1 player (handlebar, throttle, item) |  |  | not in the test |  |
+| `powerboat-gt` | Powerboat GT | arcadepc | works (headless 2026-11-24), 1 player (wheel, throttle, nitro) |  | motion seat, lamps | not in the test |  |
 | `senninha-gp` | Senninha GP | arcadepc | user 100% (2026-11-10), 1 player (wheel, pedals, boost, item, camera) |  |  | not in the test |  |
 | `subway-surfers-arcade` | Subway Surfers Arcade | arcadepc | user 100% (2026-11-10), 1 player |  |  | not in the test |  |
 | `extreme-off-road` | Extreme Off Road | arcadepc | user 100% (2026-11-12), 1 player |  |  | not in the test |  |
@@ -450,6 +454,7 @@ frames (`RawDrive`); "not seen": wired, not seen working in a test.
 | `border-break-scramble` | Border Break Scramble | ringedge2 | user (2026-11-15): "working 100% excluding online mode" |  | lamps (JVS) | not in the test |  |
 | `shining-force-cross-raid` | Shining Force Cross Raid | ringedge | headless tests (2026-11-19): IC card in files, free play tickets, a scenario quest to its end (card saved), input test; user: works on the desktop (2026-11-19) |  | lamps (JVS) | not in the test |  |
 | `shining-force-cross-elysion` | Shining Force Cross Elysion | ringedge | headless tests (2026-11-19): IC card in files, free play GP, a scenario quest to its end (card saved); user: works on the desktop (2026-11-19) |  | lamps (JVS) | not in the test |  |
+| `shining-force-cross` | Shining Force Cross | ringedge | headless tests (2026-11-25): boot, free play, new IC card registered, card read and written at a game's start, scenario quest to its end; open: ERROR 8103 after a game's end (ALPB's end credit never finalized), no save at the end |  | lamps (JVS) | not in the test |  |
 | `maimai-green` | maimai GreeN | ringedge | headless tests (2026-11-20): offline, guest play, test menu; user test pending |  | lamps (JVS) | not in the test |  |
 | `maimai-finale` | maimai FiNALE | ringedge | user: perfect (2026-11-22, desktop); online (ARTEMiS), both players' Aime cards |  | lamps (JVS) | not in the test |  |
 | `kancolle-arcade` | KanColle Arcade | seganu | user 100% (2026-11-15): guest and Aime card play |  | lamps (JVS) | not in the test |  |

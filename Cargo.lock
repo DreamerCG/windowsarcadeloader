@@ -533,6 +533,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blowfish"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e412e2cd0f2b2d93e02543ceae7917b3c70331573df19ee046bcbc35e45e87d7"
+dependencies = [
+ "byteorder",
+ "cipher",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -557,6 +567,12 @@ dependencies = [
  "quote",
  "syn 3.0.6",
 ]
+
+[[package]]
+name = "byteorder"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "byteorder-lite"
@@ -3809,6 +3825,7 @@ name = "wal-namcoes3srv"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "blowfish",
  "rcgen",
  "ring",
  "rustls",
@@ -3903,7 +3920,9 @@ dependencies = [
 name = "wal-payload-namcoes3"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "miniz_oxide 0.8.9",
+ "ring",
  "wal-namcoes3srv",
  "wal-payload-common",
  "wal-protocol",
@@ -3914,9 +3933,11 @@ dependencies = [
 name = "wal-payload-namcoes3x"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "wal-payload-common",
  "wal-protocol",
  "windows-sys 0.61.2",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3924,6 +3945,7 @@ name = "wal-payload-nesica"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "miniz_oxide 0.8.9",
  "wal-payload-common",
  "wal-protocol",
  "windows-sys 0.61.2",

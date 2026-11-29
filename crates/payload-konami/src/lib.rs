@@ -53,6 +53,9 @@
 //! Hello! Pop'n Music (`hpm.rs`) is `popn.dll`, run by `wal-avs-boot.exe`: its `libacio.dll`
 //! (the HBHI board: two players' start and four buttons).
 //!
+//! Bishi Bashi Champ Online loads it as `ezusb.dll` (`e99.rs`: its EZ-USB I/O board and security
+//! plug).
+//!
 //! The Bishi Bashi loads it as `libacio.dll` (`ibb.rs`: its HBHI board, three players' four
 //! buttons), its libbms imports pointed at the payload.
 //!
@@ -101,6 +104,7 @@ mod eamuse;
 mod ddr;
 #[cfg(target_arch = "x86")]
 mod deka;
+mod e99;
 #[cfg(target_arch = "x86")]
 mod f24;
 #[cfg(target_arch = "x86")]
@@ -131,7 +135,6 @@ mod ig2;
 mod le3;
 #[cfg(target_arch = "x86")]
 mod mga;
-#[cfg(target_arch = "x86")]
 mod net;
 #[cfg(target_arch = "x86")]
 mod otomedius;
@@ -305,6 +308,10 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
             wal_payload_common::crosshair::init();
             return TRUE;
         }
+        if e99::detected(module) {
+            e99::init();
+            return TRUE;
+        }
         if deka::detected() {
             deka::init(module);
             log!("konami: GDKI action controllers, card reader and BM-System emulated (Action Deka)");
@@ -349,6 +356,11 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
         screen::init();
         avs::init();
         eamuse::init();
+        // Nobiteke (byy.exe): its dev/nvram backup data survives a SquashFS image (whole
+        // seconds), else the boot stops on "application starting" (f24.rs: backup data)
+        if file_name(std::ptr::null_mut()).eq_ignore_ascii_case("byy.exe") {
+            f24::backup_times();
+        }
         log!("konami: ACIO board and card reader emulated (libacio.dll)");
     }
     TRUE

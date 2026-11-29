@@ -2686,6 +2686,108 @@ offline", the test menu's 5-24 / 5-1), the game plays as a guest.
   game server"), even in training. National and store battles also need dedicated game
   servers (`UAJBInGameServerInfo`).
 
+#### Sword Art Online Arcade: Deep Explorer
+
+64-bit (`sao.rs`): Unity 2017.4 / Mono, Direct3D 11, 2019, `game\link.exe` (ROM
+`SAO134-1-NA-MPR0-L11`), the BNA1 cabinet's satellite. The game imports nothing of ours:
+`wal-loader64` loads the payload at the entry point (profile `payload_loader`,
+`payload_install: [game/wal_namcoes3.dll]`). bananatools' `saohook` and `saoio` (public domain)
+reproduced:
+
+- **Satellite.** The game is the satellite (game seat) with an Intel processor and 6000 MB or
+  more (`SystemInfo`), else the terminal: `UnityPlayer.dll`'s `ProcessorNameString` and
+  `GlobalMemoryStatusEx` answered as `systype.c` (`Intel(R) Genuine Snake Oil`, 8000 MB).
+- **Plugins.** Their Mono `DllImport`s are resolved through `mono_imports`; each library's first
+  function hooks it (`saohook/unity.c` hooks them as Unity loads them): `bnusio.dll` (the real
+  library on the emulated WinUSB USIO board, `usio.rs`, firmware 126, `NBGI.REAL_USIO`; bits as
+  `saohook/usio.c`: button1-3 0x200000 / 0x100000 / 0x80000, the lever's buttons 0x100 /
+  0x800000 / 0x400000, test 0x80, service 0x4000, menu 0x2000 / 0x1000 / 0x200, analog 0 / 1),
+  `nbamUsbFinder_sup.dll` (`GetSerialNumber`: `282513040001`, model 2825, 04 the satellite),
+  `bnReader.dll` → `libamw.dll` (Aime reader on COM1, its display on COM2, the `SEGA_AM_LOG`
+  volume L:), `bnAMUpdater.dll` (`CoCreateInstance` of the AMCUS `IAuth`, `amcus.rs`: SDEW /
+  SAO1 33.11, net id `ABLN3040001`, the cabinet at 192.168.170.11: the game wants 170 as the
+  address's third byte, error 5-2 "CONTENT ROUTER MISMATCH", bananatools' netenv subnet).
+- **Touch panel.** `GetSystemMetrics(SM_DIGITIZER)` = 0xC3 (`hooklib/touch.c`; Unity's
+  `Input.touchSupported`, else error 21-1 "TOUCH PANEL DISCONNECT"); the menus are touched: the
+  cursor's position, the `touch` native (mouse left button, `kp0`) posts the window's mouse
+  messages (`touch.rs`, shared with JoJo).
+- **Aime card.** `WAL_NAMCOES3_ACCESS_CODE` or a card kept in `F:\aime.txt`, on the reader for
+  20 s after a coin or start (`WAL_NAMCOES3_AUTO_CARD`), 3 s after the card button.
+- **Free play.** The common option writes the test mode's coin settings
+  (`F:\TestModeData\2825-104_CoinOpt.<n>.bin`: AES-128 key and IV, then AES-128-CBC PKCS#7 of the
+  44-byte `SaveCoin`, `freePlay` at +12, bytes 8-9 the byte sum).
+- **Game server** (`wal_namcoes3srv::sao`, ARTEMiS' `titles/sao`, WTFPL, Dniel97's fork). The
+  game forces the network on and downloads its master data at boot. ALL.Net uri
+  `http://127.0.0.1:9002/`; posts to `<uri>2022060701/proto/if/<category>/<command>.php`: a
+  40-byte header (command, vendor 5, game 1, version 1, check sum, length) and a Blowfish-CBC
+  body (GssSite.dll's `Base_3DES_key`, 8-byte IV first, zero padded); the answer a 24-byte header
+  whose length must be the encrypted body's. Messages by field name, encoded by the game's own
+  definitions (`schema.rs`, every `GameConnectProt` class: byte, short, int, UTF-16 string,
+  lists); the 141 master data commands from ARTEMiS' CSVs (built in, `data/`, typed as its
+  `load_data_csv`, read as Python's `csv` module: byte-identical to ARTEMiS' answers), the game
+  commands ported from its `base.py`, the players' data as its tables in
+  `F:\saosrv\sao.json`. Where ARTEMiS' code cannot work as meant, the intended behaviour
+  (noted in `game.rs`): default skills placed, disposal paying the sale price, inverted card
+  conditions, properties 3/4, the title id.
+
+#### Mobile Suit Gundam Extreme Vs. 2
+
+64-bit (`exvs2.rs`): Direct3D 12, 2018, `exvs2_exe_Release.exe` 4.00 (ALL.Net SBUZ, MUCHA GX21
+29.31, entry point 0x4dad54), the BNA1 cabinet. The game imports nothing of ours: `wal-loader64`
+loads the payload at the entry point (profile `payload_loader`, `payload_install:
+[wal_namcoes3.dll]`). bananatools' `exvs2hook` (public domain) and EXVS2-POC's client hook
+(asesidaa/EXVS2-POC: no license, read as a protocol reference only, nothing copied) reproduced:
+
+- **Direct3D 12.** The runner's vkd3d-proton (`d3d12.dll`, `d3d12core.dll`) is linked in the
+  prefix with DXVK (`wine.rs` `setup_d3d`, as Proton does): wine's own d3d12 (upstream vkd3d)
+  created no device for the game (a null device at its first `CreateCommittedResource`).
+- **Two programs.** The game is a shop's cabinet (client type 1) that needs the shop's live
+  monitor (LM, client type 2: the shop's server and display PC) on its network, else error
+  21-01 LIVEMONITOR DISCONNECT (TeknoParrot needs two PCs too). The profile's `background`
+  starts the same executable as the LM (`-wal-lm`), without player input, its window unactivated,
+  out of the taskbar and moved off the screen (GNOME keeps it at 0,0, behind the cabinet's). The
+  cabinet is the game played: a borderless screen-sized window (`WAL_WINDOW_POPUP`,
+  `WAL_WINDOW_SIZE: screen`; the LM's hooks call user32 itself, not these options), started once
+  the LM listens on its P2P port (127.0.0.2:30000 taken; its first boot builds its shader cache,
+  a cabinet looking for it earlier stops on 21-01). Each its identity: client
+  type patched (EXVS2-POC's `ClientTypePatcher`), dongle serial `28111401nnnn` / `28111101nnnn`
+  (`nbamUsbFinderGetSerialNumber`), PCB id `ABLN` + the serial's last 7 digits. Their network is
+  the link of instances on one PC (`link.rs`): the LM the master at 127.0.0.2, the cabinet
+  127.0.0.3; the game's P2P terminals' broadcasts (UDP 30000+) reach the other program. The LM's
+  check of the shop's cabinets 1 and 2 is off (developer option 27, EXVS2-POC's LM mode).
+- **Patches of 4.00** (EXVS2-POC's): content router check (`(ip & mask) == 192.168.85.0`, the
+  netenv subnet) true, network adapter check skipped, the opening's reminder skipped, developer
+  option 6 "server connection after 1 am JST" on (`patches::detour`: its trampoline's jump back
+  is absolute, the allocation more than 2 GB away from the code).
+- **I/O board.** NA-JV on COM3 through the game's `wajvio.dll` (`jvs.rs`, one player of 16
+  switches: start 0x80, service 0x40, up / down / left / right 0x20..0x04, A 0x02, B 0x01; byte
+  1 C 0x80, D 0x40).
+- **Banapassport.** The game's `bngrw.dll` imports (`bngrw.rs` callback mode): a tap request's
+  callback gets the card's record (chip id +0x2c, access code +0x50) every 100 ms while the card
+  is on the reader, until the next request; action requests answered through their callback. The
+  card (`WAL_NAMCOES3_ACCESS_CODE` or `F:\banapass.txt`): the card button, or start
+  (`WAL_NAMCOES3_AUTO_CARD`): the card is touched at the attract screen (start alone begins a
+  guest game), start held back from the game for 3 s.
+- **AMCUS.** `CoCreateInstance` of `IAuth` in-process (`amcus.rs`, bananatools' layout): game
+  version 4.00, cacfg 29.31, place id `JPN1` (the game reads 4 characters, else its network
+  information stays empty and an assertion stops it).
+- **Free play.** The common option writes the cabinet's test mode settings
+  (`testmode_pcb.json`, F: and its mirror G:): `.TestModeParam.coin.freePlay`, `.coin.remoteSetup`
+  0 (else the LM's coin settings). `nbamsavdat.dll`'s files: `svd1`, version 1, the data's size,
+  0, the SHA-1 of these 16 bytes and the data, then the data (JSON, `storage` of
+  `{type, value}` by key); a file of these keys alone keeps the game's defaults for the others.
+- **Game server** (`wal_namcoes3srv::exvs2`, EXVS2-POC's `Server-Vanilla` behaviour written
+  again): plain HTTP on the ALL.Net uri (`127.0.0.1:9002`), `nue.protocol.exvs` Request /
+  Response (proto2, read from the game's own `game_server_nue.proto` descriptor: the schema of
+  `graphene.rs`, extended with floats, fixed integers, nested enums and an enum's first value as a
+  required field's default), the matching server's ping and node id on `/match`
+  (`matchmaking_server_nue.proto`). The game data (every mobile suit and navigator, the 56
+  echelons, matching tables, Triad CPU courses); the players in `F:\exvs2srv\players`, each the
+  game's own messages (pre-load user and record, pilot data, customizations); battle results
+  (versus, Triad) update GP, echelon (downgraded at the threshold: EXVS2-POC's test is
+  inverted), navigators' familiarity, mobile suit use counts, the tag team's skill points, the
+  win / loss record or the Triad scores, ribbons and courses.
+
 ### 6.3d Sega RingEdge (`crates/payload-ringedge`)
 
 RingEdge games (Virtua Tennis 4; RingEdge 2: Guilty Gear XX Accent Core Plus R) link Sega's amLib statically and import no driver DLL: the
@@ -2727,7 +2829,11 @@ game's amLib (its own error strings name every function):
   `0x9C40200C` (0x48 = 0x2D) and written with `0x9C40A010`; most games go on without it
   (amHm "not found"), Transformers: Human Alliance stops on a missing status object. Blank SRAM and EEPROM are formatted by amLib itself.
 - **PCP services (`pcp.rs`).** mxmaster on TCP 40100, mxkeychip on 40106 (its binary channel
-  40107 unused so far); for test menus also mxinstaller 40102, mxgdeliver 40108, mxgcatcher
+  40107: the billing keys sent, acknowledged by the client with `$`; data the client sends,
+  the billing's new play limit signature after `keychip.billing.playlimit=<hex>` and its
+  answer, acknowledged with `$` on the data channel, closed, and with `$` on the request's
+  channel, which pcppSendBinary waits for (else ERROR 0008 Keychip Access Failed); the
+  `keychip.billing.*` values the game sets are read back as set); for test menus also mxinstaller 40102, mxgdeliver 40108, mxgcatcher
   40110 and mxstorage 40114 (its binary channel 40115; Let's Go Safari's amStorage waits a
   minute on a missing one, then error 1001 "Invalid number of storages for oneself"), answering `request=<name>` with `response=<name>&result=success`
   (with no service, amLib waits for the connection forever); the installer's
@@ -2795,6 +2901,25 @@ game's amLib (its own error strings name every function):
   `192.168.68.0` (rewritten to the machine's network). Free play: the credit object's
   `is_freeplay` answers yes (Elysion: its vtable slot 0x14; slot 0x10 is `jvs_is_error`,
   error 6401 when it answers yes). Ticket / GP purchase then costs nothing.
+- **Shining Force Cross** (2009, the series' first game, SBRT 1.03, profile
+  `shining-force-cross`): the same engine, devices and title server with its own protocol
+  (`0x65D9ABBB`, 12 commands): bodies not packed, 23 byte request header, 44 byte
+  `card_key`, 6328 byte `card_body`, 12 byte answer header; `regist_request` is a new card's
+  first game, its answer the card id the game writes on the card (0: the card stays new). The
+  card format is a date, `FormatVersion(y, m, d, n)` = `((y * 12 + m - 1) * 31 + d - 1) * 10
+  + n` (`ver2009082600` = `0x7212BC`; Raid `ver2011021400`, Elysion 2012-11-05): a new card is
+  its `iccard.txt` only, the game makes its own blank key when `iccard.bin` is missing and
+  writes the card after registering it (`WAL_RINGEDGE_SFC_NEW_CARD` size 0). Its card task asks
+  the keys just pressed (the keyboard's bits at +0x24, the `WAL_RINGEDGE_SFC_CARD` fourth
+  field). The shop network string has 3 NUL bytes of padding: room for `192.168.178.0`. Its
+  amDongle uploads the billing's new play limit signature at boot (the keychip's data
+  channel, `$` on both channels). Free play: CreditMngArcade's vtable slot 0x10. The
+  automatic card press comes 3 s after the first start (the top menu up: without a coin, the
+  first start's menu transition took it). Open: after a game's end (`end_response`, the
+  billing's play count set, a trace record put) ALPB stays in state 6 (`EndCredit`, its
+  trace log check never issues the free log count query `keychip.tracedata.put=?`), the
+  next `alpbExStartCredit` fails (ALPB's stderr: "FAILED,6"), ERROR 8103 ALL.Net System
+  Error (TIMEOUT); the card is written at a game's start, not at its end.
 
 ### 6.3e Sega Amusements Shell (`crates/payload-segashell`)
 
@@ -4076,6 +4201,12 @@ players, each a red, a green and a blue button and a disk (a dial). The payload 
   wait" after the first demo. `WAL_WASAPI_SHARED=1` (payload-common `wasapi.rs`): shared mode,
   `AUTOCONVERTPCM`, one device period reported as the buffer, the game's full-buffer writes
   queued and given to the device as it has room.
+- **Network interfaces.** AVS2 lists the PC's adapters (28 bytes each, `GetAdaptersInfo`,
+  counted once and cached) into ess.dll's 112-byte buffer: with 5 adapters (Wi-Fi, VPN,
+  containers) each query failed (`ctrl: sz_buf(112) < 140`), ess.dll retried in a new thread
+  until its pool was full (`thread_pool_thread_create(): thread full failed`) and AVS stopped the
+  game 15-30 s after boot. `avs2-core.dll`'s `GetAdaptersInfo` reports 4 at most (those with an
+  address first, `net::adapters_cap`), a count it cached already lowered (rva 0xfa28c).
 - **Controls.** Blue starts a game and joins it (the attract's prompt); the disks from the left
   stick (or left / right). The entry screen's language choice is the card reader's keypad (not
   mapped).
@@ -4083,7 +4214,10 @@ players, each a red, a green and a blue button and a disk (a dial). The payload 
 #### The Bishi Bashi (IBB)
 
 The Bishi Bashi (2009, game code IBB, Direct3D 9, 1360x768) is `launcher.exe` (the dump's name;
-its "All Avatars (Chinese)" copy differs by two data bytes). Up to three players, each a red, a
+its "All Avatars (Chinese)" copy differs by two data bytes), or the 2010-01-14 build
+`BISHIBASHI.exe` (more mini game demos, `kacbookkeeping.dll`): the same code but for its
+import table, so `ibb.rs` knows each build by its HBHI status read (`launcher.exe` rva
+0x6a0f9, `BISHIBASHI.exe` 0x72279) and has each one's clock check. Up to three players, each a red, a
 green, a blue and a yellow button (yellow: start, join, and the mini games' "finish button").
 It is built on Action Deka's framework: `libacio.dll` (HBHI board, card reader) is the payload,
 the game's `libbms.dll` imports (BM-System) are pointed at the payload's functions of the same
@@ -4096,10 +4230,36 @@ names (`ibb.rs`; the UDP link between cabinets fails to open, the cabinet runs a
   scale); then test (byte 1 0x20), service (0x10), coin mech (0x04, coins through the coin
   stock).
 - **Clock check.** The boot stops on 5-2503-0000 "The clock is un-setting up" until the
-  operator sets the clock (setting 0x1d): its `jne` (rva 0x2f940) becomes `jmp`, as Action
+  operator sets the clock (setting 0x1d): its `jne` (rva 0x2f940, `BISHIBASHI.exe` 0x30ad0) becomes `jmp`, as Action
   Deka's.
 - **Input.** The game's DirectInput keyboard (`data/xml/IBBconf.xml`'s debug keys) gets no
   device (`WAL_DINPUT_DISABLE=1`).
+
+#### Bishi Bashi Champ Online (E99)
+
+Bishi Bashi Champ Online (2005 build `E99:J:A:C`, Direct3D 8, 640x480) is
+`E99/bin/game.exe` (the dump's `.windowsloader`; the cabinet's `select.exe` copied updates and
+started it). Three players, each a start and a red, a green and a blue button. Its I/O board is
+an EZ-USB one behind `ezusb.dll`: the payload is installed as that DLL (`e99.rs`) and answers
+its `usb*` calls (cdecl).
+
+- **Boot.** `usbStart`, `usbFirmResult` (0: firmware loaded), `usbCheckAlive` (true), the
+  security and watchdog calls, `usbGetPCBID` (12 bytes) succeed. The security plug:
+  `usbBootSecurity("GQE99")` 0 and `usbGetKEYID` failing (its success is error 0x3c),
+  `usbCheckSecurity("GQE99JAA")` 0.
+- **Input.** `usbPadRead(&u32)`, active high: DIP switches SW1-SW4 0x800000-0x100000, test
+  0x40000 (held at boot: backup clear), service 0x80000; players' start 0x200 / 0x400 / 0x800,
+  buttons 1 2 4 / 8 0x10 0x20 / 0x40 0x80 0x100. Coins: `usbCoinGet` returns the count so far.
+  `usbLamp`'s mask goes to the network outputs (`lamp0`...).
+- **Settings.** The dump's `game.exe` has its built-in `IS_FULLSCREEN`, `IS_USE_NETWORK`,
+  `IS_USE_USBIO` and `IS_USE_CAMERA` set to "0" (`game_original.exe`: "1"); without the board
+  it reads no input: `IS_USE_USBIO` (defaults table, rva 0x1859a0, value at +0x20) is set back
+  to "1" (a `config.txt` would override the table; the dump has none).
+- **ROM check.** `rom_check_thread` hashes every file `D:\romcheck.qsv` lists, `ezusb.dll`
+  among them: the payload failed it ("the files are broken", error 7). The per-file check's
+  call (rva 0xc1501) answers true.
+- **Drive D:.** `D:/E99/data`, `D:/E99/save`, `D:\romcheck.*`: redirected to the dump root
+  (`WAL_KONAMI_DDRIVE`, default `..\..` from `E99/bin`).
 
 #### Dance Dance Revolution 2013 (MDX)
 
@@ -6233,6 +6393,71 @@ dump's is a community one, with its source in `src/`): the payload is installed 
   operator menu (input test of every switch, wheel and pedals, the credit settings).
   User 100% on the desktop (2026-11-10). There a program ending after its hand-off may crash in
   Wine's native code (SIGSEGV, core dump): the launcher starts the next program all the same.
+
+#### Powerboat GT
+
+Injoy Motion's motion seat boat racing game (2008, the Aquadelic GT engine, Delphi, OpenGL,
+32-bit, 1024x768). `.windowsloader`: `AquadelicGT\Run-ENG-V1.7.exe`. On the cabinet Batchrun
+started the Z360 motion seat program, the interface program (`PBZ360-GAMEINTERFACE`: the A823
+I/O board, wheel, throttle, buttons, coins) and the game, which share `MemAPI32.dll`'s memory
+("IOIMAGE2", `IoImage.tab`). The game loads `Memapi32.dll` by name and only uses `GDEGetBit` /
+`GDESetBit` on register 0x30 (one dword per index): the payload is that library
+(`payload_install: [AquadelicGT/MemAPI32.dll]`, board `powerboat`, `powerboat.rs`, exports
+`memapi32.def`) and answers for both programs. The dump's `Aquadelic_GT_Patch.rar` is the PC
+retail game (its `Run.exe`, menus, a save): not used.
+
+- **Inputs.** 0x1c0 the wheel (0x8000 centred, higher right; the game's ±10000 dead zone is
+  skipped so a pad steers at once), 0x1c1 the throttle (0x8000 at rest, lower forward, the
+  interface's 1000..65535), 0x1c4 start / OK, 0x1c5 a second button, 0x1c6 nitro, 0x1c7 the
+  camera index (stepped by the view button).
+- **Handshakes.** Attract is 0x24 = 0 with 0x25c = 0 (any other pair shows the game's waiting
+  picture). Start with credits (or free play): 0x25c = 3 (2 when `System.ini` `GameStatus` bit 1),
+  0x24 = 3. Game over (the game's 0x24 = 5): its picture until the game clears 0x25c (3 s), then
+  0x24 = 0. Continue screen (0x1c8 = 1): start with credits answers 2. Race start (the game's
+  0x1ae = 1, on a restart): the seat is home at once (2); at a game's start it is 2 too (the
+  race intro's timer only counts while 0x1ae is 2: at 0 the boat stays held at the start line).
+  0x1cf holds credits + 1, 0x1d0 the coins; credits
+  per game / continue from `..\OpMenu\GameInfo.db` (`CoinPlay`, `CoinCtu`), free play from
+  `WAL_FREEPLAY` (the game has none of its own: the interface program had it). The motion data
+  the game writes (0x0c, 0x1e..0x23) and its lamps (0x1de, 0x1df) are not used.
+- **CPU check.** A unit initialization (0x5f5788, run before the others) brackets `cpuid` with
+  16-bit `pushaw` / `popaw`: the registers' high words keep `cpuid`'s values. A CPU whose leaf
+  0x80000001 returns EBX bits above 15 (a Ryzen's package type) leaves the unit loop's counter
+  (EBX) past the unit count, the loop ends after unit 66 and the others never initialize (an
+  access violation at 0x5d2c3e, reading the fonts of `Engine.ini`). The payload patches them to
+  32-bit `pusha` / `popa`; it is loaded at the executable's entry point (`payload_loader`).
+- **Focus.** `Engine.ini` `PauseNonActive=1`: the game pauses when its window loses the focus
+  (its deactivation handler, 0x5ef570; 0x5ef61c resumes it on activation); on a desktop the
+  loading screen stayed still behind another window. The payload never pauses it (`je` -> `jmp`
+  at 0x5ef599, the deactivation handler's PauseNonActive test).
+- **Idle screen.** The game has no attract of its own (the cabinet's front end had it): its
+  idle screen shows `IdleLoading.jpg` ("Loading...") while 0x24 and 0x25c are both 0 (the
+  interface program still booting) and `IdleWaiting.jpg` ("Waiting...") for any other pair
+  (0x52c118). The payload answered 0 / 0 in attract: "Loading..." stayed until a start, as if
+  the boot hung. Attract is 0x24 = 1 now (after a game over too), and a game starts by itself
+  there with credits (free play: always), at boot and after a game over: the start the cabinet's
+  front end gave.
+- **Loading.** The start-up loading took 45-75 s: the textures' JPEG decoding converts each
+  coefficient with `System.Trunc` (0x403328), which switches the x87 control word to truncation
+  around a `fistp` and back (`fldcw` stalls). The payload replaces its body with SSE3 `fisttp`
+  (the same truncation without the control word): attract after about 11 s.
+- **Motion seat polling.** The render loop (0x594e54) called the seat update (0x595c8c: its
+  registers through MemAPI, then `Sleep(5)`) on every frame: skipped (`jne` -> `jmp` at
+  0x594e5e).
+- **Save.** `Game\Profiles.xml` holds the cabinet's pilots (without one the game asks for a new
+  profile with the keyboard). It is signed (`Integrity`): the dump's was edited by hand and ends
+  with a second XML declaration (MSXML: EDOMParseError at boot). The payload removes the text
+  after `</Profiles>` (once) and makes the signature check pass (`jne` -> `jmp` at 0x536293).
+- **Videos.** The boat selection AVIs are MS-MPEG4 v2 (`MP42`, stream handler `ffds`), played
+  through Video for Windows by `DirectorAVI.dll` (`AVIStreamGetFrame`): the runner's
+  `mpg4c32.dll` (GE-Proton patches `0135-winedmo-output-bottom-up-rgb-for-a-negative-default-
+  stride`, `0136-mpg4c32-add-a-microsoft-mpeg-4-video-for-windows-decoder`, branch
+  `vfw-mpg4c32-decoder`) decodes them through the WMVideo decoder MFT; the profile registers it
+  (`WAL_VFW_CODECS=vidc.MP42=mpg4c32.dll`) for prefixes made before. Without a codec the game
+  crashes at the boat selection (a NULL frame).
+- Verified headless (2026-11-24, a new prefix): attract, start (free play), pilot and mode
+  select, boat select videos, a race (throttle, steering, nitro), results, continue screen,
+  name entry.
 
 #### Subway Surfers Arcade
 
@@ -9600,6 +9825,8 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `tekken-7-fated-retribution-round-2` | Tekken 7 Fated Retribution Round 2 | namcoes3 | works (user: 100%, online with Banapass cards, insignia rate boost), 1 player per cabinet | as `tekken-7-fated-retribution` (§6.3c): runs the dump's `.exe.orig`, Round 2 boot patches, game server port redirect, insignias |
 | `pokken-tournament` | Pokkén Tournament | namcoes3 | user 100% (24.05 with Banapassport cards, 26.02 offline), 1 player per cabinet, English text | updates 24.05 and 26.02 (64-bit, §6.3c): the payload as the game's `xinput1_3.dll` (the cabinet controller as XInput pad 0, its USB id), Namco JVS on COM3 (`wajvio.dll`), dongle / cabinet serial, ping and subnet patches, Japanese locale, cards (AMCUS, COM4 reader, jackal server), GE patches 0110 / 0111 (movies), saves in the dump's `Win32\save_data`; no cabinet link |
 | `jojos-bizarre-adventure-last-survivor` | JoJo's Bizarre Adventure - Last Survivor | namcoes3 | works offline (headless tests: system check, coins, start, PP purchase, mode select, operator menu), touch with the mouse, English text; no game server: national / store battles off | update 28.02 (64-bit UE4, §6.3c): the payload as the game's `xinput1_3.dll`, cabinet serial and AMActivator, USIO board with sticks, Aime reader (COM1) and display (COM2) of `libamw.dll`, tablet touch panel, store network (netsh, adapters, ping), English `Game.locres` |
+| `sword-art-online-deep-explorer` | Sword Art Online Arcade - Deep Explorer | namcoes3 | works (user: 100%), online with the built-in game server and Aime cards; Japanese text | SAO134 (64-bit Unity, §6.3c): `wal-loader64`, bananatools' saohook (USIO, Aime reader and display, dongle, satellite, touch, IAuth), ARTEMiS' SAO server |
+| `mobile-suit-gundam-extreme-vs-2` | Mobile Suit Gundam Extreme Vs. 2 | namcoes3 | works (user: 100%), Banapassport cards, free play; Japanese text | 4.00 (64-bit Direct3D 12, §6.3c): `wal-loader64`, vkd3d-proton, LM + cabinet on the one-PC link, bananatools' exvs2hook / EXVS2-POC (dongle, NA-JV, bngrw, IAuth, patches), nue game server |
 | `star-wars-battle-pod` | Star Wars Battle Pod - The Force Awakens | namcoes3 | boots (2026-10-06), not user-verified | 64-bit payload as the launcher's and the game's `hasp_windows_x64_100610.dll` (by ordinal, §6.3c): HASP serial, NA-JV board on COM3 (flight stick, throttle, trigger/weapon/view), USB key enumeration, projector check skipped, flat screen |
 | `wangan-midnight-maximum-tune-5` | Wangan Midnight Maximum Tune 5 | namcoes3 | works (user: game works; headless: cards, new player, car, race, save) | cabinet link across PCs (§6.8); `hasp_windows_x64_109906.dll` payload (§6.3c), JVS on COM3, emulated terminal, Banapass cards on COM4, built-in game server (wm5srv) |
 | `wangan-midnight-maximum-tune-5dx` | Wangan Midnight Maximum Tune 5DX | namcoes3 | works (user), full screen; cards and game server | cabinet link across PCs (§6.8); as `wangan-midnight-maximum-tune-5` with the 5DX version table and server schema |
@@ -9965,6 +10192,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `plants-vs-zombies-the-last-stand` | Plants vs. Zombies: The Last Stand | arcadepc | user 100% (2026-11-10), 1 gun | Hollywood Gaming's redemption game (Shell Direct3D 9 + Unity 4.3, 32-bit, §6.3i, board `pvz`): the Shell patched as the community did, the game started with the payload, the gun plays its mouse (no BepInEx plugin), the Shell's START button and coin meter from the sticks (the trigger is start too), portrait 1080x1920 fitted with the dump's bezel |
 | `savage-quest` | Savage Quest | arcadepc | user 100% (2026-11-10), 1 player | Immersia's DOS game (DOS4GW, Glide, §6.3i, board `savagequest`) in the community `winsavage.exe` loader with the dump's dgVoodoo: the payload is its XInput pad (stick axes swapped, bite, roar, run, start), the real keyboard filtered; free play from the dump's settings, no coins / operator menu (Gandalf serial board not emulated) |
 | `pop-moto` | Pop Moto | arcadepc | user 100% (2026-11-10), 1 player (handlebar, throttle, item) | Tecway's motorbike racing game (3D GameStudio, Direct3D 9, 32-bit, §6.3i): the payload is its `USB_board.dll` (handlebar, throttle lever, keys, coins) and patches the engine's scripts as the community library, no server, free play as the game's free mode |
+| `powerboat-gt` | Powerboat GT | arcadepc | works (headless 2026-11-24: start, race, continue, name entry), 1 player (wheel, throttle, nitro) | Injoy Motion's motion seat boat racing game (Aquadelic GT engine, OpenGL, 32-bit, §6.3i): the payload is its `MemAPI32.dll` (the interface and motion seat programs' shared memory: wheel, throttle, buttons, credits, handshakes), fixes its CPU check (16-bit `pushaw` around `cpuid`) and its hand-edited save; MP42 videos through the runner's `mpg4c32.dll` (GE patch 0136) |
 | `senninha-gp` | Senninha GP | arcadepc | user 100% (2026-11-10), 1 player (wheel, pedals, boost, item, camera) | DiverBras' kart racing game (3D GameStudio, Direct3D 9, 32-bit, §6.3i): the payload is its `bin\s_input.dll` in each of its engine programs (menus, races, operator menu), their hand-offs started by the launcher (relaunch), the record photo (webcam) skipped, free play as the game's own (JOGO LIVRE) |
 | `subway-surfers-arcade` | Subway Surfers Arcade | arcadepc | user 100% (2026-11-10), 1 player | An arcade conversion of Kiloo / SYBO's game (Unity 2022.3, 64-bit, §6.3i): the dump's BepInEx stub disabled, the payload posts the cabinet's keys (arrows, 1 start, 5 coin) and the hoverboard's double tap, the left stick presses the arrows once per tilt, free play as a coin before the start, COM5 (the lamps' Arduino) a silent port |
 | `extreme-off-road` | Extreme Off Road | arcadepc | user 100% (2026-11-12), 1 player | LuckSheng's off-road racing cabinet (Unity 2020.3, IL2CPP, 64-bit, §6.3i): the repack's launcher stub renamed to the product name, its BepInEx plugin disabled, the payload is the COM1 board's `cncommwrapper.dll` (wheel, pedals, switches, coins), silent for 0.5 s after open (the game's receive thread race), free play as `GameData.ini`'s `Coin_Rate` |
@@ -10001,6 +10229,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `border-break-scramble` | Border Break Scramble | ringedge2 | user (2026-11-15): "working 100% excluding online mode" | RingEdge 2 NRS engine (§6.3d), SBVA 4.5.0, OpenGL: its NV_gpu_program4 shaders translated, JVS left grip and move stick, raw input aim mouse listed, the mouse or stick as touch pointer (red dot), free play, the extended image's markers |
 | `shining-force-cross-raid` | Shining Force Cross Raid | ringedge | headless tests (2026-11-19): IC card in files, free play tickets, a scenario quest to its end (card saved), input test; user: works on the desktop (2026-11-19) | RingEdge (§6.3d), SBVB 1.05, Project DIVA Arcade's engine (OpenGL, NVIDIA programs translated): its title server (`sfcserver.rs`, binary structures zlib packed, the card's data handed back), the development IC card in files (card input = its Delete key, a blank card created), CTR-251500 touch panel and pointer, JVS stick and buttons, ALL.Net and billing, free play, open all day |
 | `shining-force-cross-elysion` | Shining Force Cross Elysion | ringedge | headless tests (2026-11-19): IC card in files, free play GP, a scenario quest to its end (card saved); user: works on the desktop (2026-11-19) | Raid's profile and title server (§6.3d), Ver.C 2.06: its own protocol (22 commands), card format and addresses |
+| `shining-force-cross` | Shining Force Cross | ringedge | headless tests (2026-11-25): boot, free play, new IC card registered, card read and written at a game's start, scenario quest to its end; open: ERROR 8103 after a game's end (ALPB's end credit never finalized), no save at the end | Raid's profile and title server (§6.3d), SBRT 1.03 (2009): its own protocol (12 commands, not packed), card format (`0x7212BC`, the game's own blank card) and addresses, keychip play limit upload |
 | `maimai-green` | maimai GreeN | ringedge | headless tests (2026-11-20): offline, guest play, test menu; user test pending | Chinese edition SBYC 1.01.00, `maimai_dump_.exe` (unpacked), amLib in the game: system, JVS, touch sensors (COM3) and LED boards emulated in the game's process (`WAL_RINGEDGE_MAIMAI`), the two portrait screens side by side (2160x1920) |
 | `maimai-finale` | maimai FiNALE | ringedge | user: perfect (2026-11-22, desktop); online (ARTEMiS), both players' Aime cards | SDEY 1.99B, `maimai_dump_.exe` (unpacked), as `maimai-green` plus the touch controller streaming from the start, player 2's Aime reader on COM2 (`WAL_AIME_READER_2P`), the card touched after the entry button |
 | `kancolle-arcade` | KanColle Arcade | seganu | user 100% (2026-11-15): guest and Aime card play | Sega Nu (§6.3m), SDBZ 7.40, 64-bit: NVIDIA-only OpenGL translated (`WAL_NVGL`: unified memory, command lists, bindless), WGL_NV_DX_interop for its movies, ALL.Net, billing, ICF, AimeDB, Aime COM10, 3M touch COM1, its title server (admirals, sorties, drops, progress per Aime card) |

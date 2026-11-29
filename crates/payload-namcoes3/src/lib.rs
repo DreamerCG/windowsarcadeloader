@@ -10,8 +10,10 @@
 //! `hasp_windows_x64_98199.dll` 5DX and `hasp_windows_x64_106482.dll` 5DX+ (`wmn5r.exe`,
 //! `wmmt5.rs`), `hasp_windows_x64_105293.dll` Time Crisis 5 (`RSLauncher.exe`,
 //! `TC5\Binaries\Win64\TimeCrisisGame-Win64-Shipping.exe`, `tc5.rs`, USIO board `usio.rs`).
-//! Tekken 7 and Pokkén Tournament import no cabinet library: the payload is their
-//! `xinput1_3.dll` (`tekken7.rs`, `pokken.rs`).
+//! Mobile Suit Gundam Extreme Vs. 2 (`exvs2.rs`) loads it at its entry point. Tekken 7 and
+//! Pokkén Tournament import no cabinet library: the payload is their
+//! `xinput1_3.dll` (`tekken7.rs`, `pokken.rs`). Pac-Man Battle Royale Chompionship's
+//! recompiled `chomp.exe` loads it at its entry point (`chomp.rs`).
 //!
 //! * `hasp.rs`: the HASP HL dongle API.
 //! * `jvs.rs`: the JVS I/O board, on the serial calls of the launcher and of the game's I/O
@@ -28,7 +30,12 @@ mod amcus;
 mod banapass;
 mod bngrw;
 mod bpreader;
+mod chomp;
 mod dinput;
+mod exvs2;
+mod gcb;
+mod gcb_screens;
+mod gcb_trace;
 mod hasp;
 mod jojo;
 mod jvs;
@@ -36,9 +43,11 @@ mod lla;
 mod patches;
 mod pokken;
 mod projector;
+mod sao;
 use wal_payload_common::sgreader;
 mod tc5;
 mod tekken7;
+mod touch;
 mod usio;
 mod vfd;
 mod wmmt5;
@@ -102,8 +111,16 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
         let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
         let exe = exe.unwrap_or_default();
         let base = module_base();
-        if exe.eq_ignore_ascii_case(jojo::GAME) {
+        if exe.eq_ignore_ascii_case(chomp::GAME) {
+            chomp::attach(base);
+        } else if exvs2::is_exvs2(&exe) {
+            exvs2::attach(base);
+        } else if gcb::is_gcb(&exe) {
+            gcb::attach(base);
+        } else if exe.eq_ignore_ascii_case(jojo::GAME) {
             jojo::attach(base);
+        } else if sao::is_sao(&exe) {
+            sao::attach(base);
         } else if exe.eq_ignore_ascii_case(pokken::GAME) {
             pokken::attach(base);
         } else if tekken7::is_tekken7(&exe) {
