@@ -24,7 +24,7 @@ pre_launch: []
 background: []
 background_wait_ms: 3000
 
-runner: GE-Proton11-14-x86_64
+runner: GE-Proton11-15-x86_64
 runners_dir: wine-runners
 # One prefix for all the games, with every game's winetricks verbs preinstalled
 # (prefix_tricks). A game that cannot share it sets its own prefix (and prefix_tricks).
@@ -53,7 +53,7 @@ wine_debug: "-all"
 # d3d8-11/dxgi through the runner's DXVK (false: wine builtin wined3d).
 dxvk: true
 # Runner whose DXVK is used when the runner has none (plain wine builds), e.g.
-# GE-Proton11-14-x86_64. Empty: none.
+# GE-Proton11-15-x86_64. Empty: none.
 dxvk_from: ""
 # DirectDraw: wine (builtin), d7vk (runner's ddraw->vulkan), dgvoodoo (the game's DDraw.dll).
 graphics: wine
@@ -85,6 +85,9 @@ hide: []
 # d3d8to9 or dgVoodoo). true uses them when the dump has them all (they load before DXVK/wined3d),
 # false hides them (the game's own picture, portrait for vertical games).
 reshade: true
+# The game can run split screen (two linked instances, one per player, on one PC: its payload
+# links cabinets): the common option WAL_SPLITSCREEN below applies to it.
+splitscreen: false
 reshade_files: []
 # The executable loads at its preferred base (a copy without DYNAMIC_BASE in the run
 # directory, the dump untouched): for executables whose hex edits left absolute addresses the
@@ -164,6 +167,15 @@ env:
   # master's address (empty: found by its announcements). The GUI's Common options.
   WAL_CABINET: "auto"
   WAL_LINK_MASTER: ""
+  # Split screen, for the games whose profile sets splitscreen: true: off (one game), or two
+  # instances, player 1's controls on the first, player 2's on the second, linked on the
+  # loopback network. vertical: side by side;
+  # horizontal: one above the other; monitors: each on its own monitor. The game's aspect kept
+  # in its part (WAL_SPLITSCREEN_ASPECT "w:h" in its profile) unless WAL_KEEP_ASPECT_RATIO is
+  # "0". The GUI's Common options, Batocera's SPLITSCREEN.
+  WAL_SPLITSCREEN: "off"
+  # Split screen's players (instances): 2 to 4; 3 or 4 share the screen in a 2x2 grid.
+  WAL_SPLITSCREEN_PLAYERS: "2"
   # Network outputs, MAME's protocol (MAMEHooker, BackForceFeeder): the game's lamps, recoil
   # and drive board on a TCP port ("0": off). The GUI's Common options.
   WAL_OUTPUTS: "0"
@@ -173,6 +185,9 @@ env:
   WAL_OUTPUTS_RECOIL_ON: "10"
   WAL_OUTPUTS_RECOIL_OFF: "30"
   WAL_OUTPUTS_DAMAGED: "200"
+# Split screen (WAL_SPLITSCREEN): environment over env, for each instance (all: {...}) or one
+# ("2": {...}, e.g. a card of its own).
+splitscreen_env: {}
 # The game's own options, for the GUI's Options tab (only games declaring any show it):
 # its environment variables with a label, a control (text, a bool 1/0 checkbox, a number
 # (slider when min and max are set), a choice among the values), a range and a hover
@@ -239,8 +254,9 @@ input:
   # bottom row b5 b6 b7 b8 = A B R2 L2. The machine's button layout (GUI "Button layout",
   # userprofiles/pad-layout.yaml: modern by default, classic, custom; for every controller or
   # per controller name) moves these 8 sources to
-  # its buttons at the same positions when the game starts (pad_layout.rs): modern = top
-  # X Y R1 R2, bottom A B L1 L2. A table using one of them as an axis (r2: accel) is kept.
+  # its buttons at the same positions when the game starts (pad_layout.rs): modern = the
+  # reference layout (tables as written), classic = top X Y R1 R2, bottom A B L1 L2. A table
+  # using one of them as an axis (r2: accel) is kept.
   gamepad:
     x: b1
     y: b2
@@ -276,6 +292,9 @@ input:
   # an analog stick or pedal pushed progressively (steering, gas); released: back at once.
   # 0: at once.
   keyboard_ramp_ms: 0
+  # The 8 panel buttons at the same positions as the gamepad's (MAME / I-PAC keys): top row
+  # b1 b2 b3 b4 = Left Ctrl, Left Alt, Space, C; bottom row b5 b6 b7 b8 = Left Shift, Z, X, V
+  # (MAME buttons 1-3 and 7 on top, 4-6 and 8 below).
   keyboard:
     p1:
       KEY_UP: up
@@ -285,10 +304,10 @@ input:
       KEY_LEFTCTRL: b1
       KEY_LEFTALT: b2
       KEY_SPACE: b3
-      KEY_LEFTSHIFT: b4
-      KEY_Z: b5
-      KEY_X: b6
-      KEY_C: b7
+      KEY_C: b4
+      KEY_LEFTSHIFT: b5
+      KEY_Z: b6
+      KEY_X: b7
       KEY_V: b8
       KEY_1: start
       KEY_5: coin
@@ -303,7 +322,7 @@ input:
       KEY_A: b1
       KEY_S: b2
       KEY_Q: b3
-      KEY_W: b4
+      KEY_W: b5
       KEY_2: start
       KEY_6: coin
     # Players 3/4: MAME's 4-player keys.
@@ -383,7 +402,7 @@ input:
   #     map: {axis0: lx, axis2: -accel, axis3: -brake, button0: b1}
   devices: {}
 
-  # Force feedback from the game (payload outputs: constant force, centering spring,
+  # Force feedback from the game (payload outputs: constant force, spring, damper,
   # vibration), played on the player's devices: a wheel (its evdev node supports a constant
   # force) through evdev, its own centering off; a gamepad as rumble (SDL).
   ffb:
@@ -392,3 +411,8 @@ input:
     gain: 100
     # Swap the constant force direction (drivers differ).
     invert: false
+    # Each kind of effect's strength in percent (0-200), over the overall one.
+    gain_constant: 100
+    gain_spring: 100
+    gain_damper: 100
+    gain_vibration: 100

@@ -97,8 +97,85 @@ fn link_pcb_id() {
     }
 }
 
+/// 1.18.16's settings (`[[[0xec2a08] + 0x190] + 0x34]`, the test menu's file `F:\TestMode\
+/// testmode_<time>.bin` after its 2-byte check) enable four cabinet devices in bytes 0x19 to
+/// 0x1c, read into the device check's object at boot (0x601fa1). A new settings file (no
+/// TestMode save yet) has all four on. 0x1a, the IC card vendor (absent: "E23-01 IC CARD
+/// VENDOR DISCONNECT ERROR"), held at 0; 0x1c, the NamCam (its camera start 0x871e60 behind
+/// each test of it), held at `WAL_NAMCOES3_NAMCAM` (default 1: the payload's camera,
+/// `mfcamera`, always has pictures; 0: no player photos), from the settings' start on.
+fn hold_cabinet_devices() {
+    let base = game_base();
+    let at = |n: usize| base + n - 0x400000;
+    let namcam = u8::from(!std::env::var("WAL_NAMCOES3_NAMCAM").is_ok_and(|v| v.trim() == "0"));
+    let mut logged = false;
+    loop {
+        let settings = safe_read::<usize>(at(0xec2a08))
+            .filter(|&p| p != 0)
+            .and_then(|p| safe_read::<usize>(p + 0x190))
+            .filter(|&p| p != 0)
+            .and_then(|p| safe_read::<usize>(p + 0x34))
+            .filter(|&p| p != 0);
+        if let Some(settings) = settings {
+            for (field, value) in [(settings + 0x1a, 0), (settings + 0x1c, namcam)] {
+                if safe_read::<u8>(field).is_some_and(|v| v != value) {
+                    unsafe { (field as *mut u8).write_volatile(value) };
+                }
+            }
+            if !logged {
+                logged = true;
+                wal_payload_common::log!("namcoes3: settings: IC card vendor off, NamCam {}", if namcam == 1 { "on" } else { "off" });
+            }
+        }
+        std::thread::sleep(Duration::from_millis(if logged { 100 } else { 2 }));
+    }
+}
+
+static ORIG_CALIBRATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 1.18.16's calibration of the pedals and wheel (0x84f5e0, stdcall: the I/O object, then the
+/// test menu's saved gas released / pressed, brake released / pressed, wheel center / right;
+/// the raw values clamped to them, `io + 8` gas, `+ 0xc` brake, `+ 0x10` wheel). The test
+/// menu's calibration saves the pedals released and released + 0x5000, the wheel centered and
+/// center + 0x6000: a save calibrated elsewhere (the dump's: gas 0xa000..0xf000, a pedal
+/// pressed only 60 %) does not fit the JVS board's fixed ranges (`jvs.rs`: pedals 0xa000
+/// released to 0xd000 pressed, wheel 0 to 0xffff, centered 0x8000). Always calibrated to those.
+unsafe extern "system" fn apply_calibration(io: usize, gas0: i32, gas1: i32, brake0: i32, brake1: i32, center: i32, right: i32) {
+    const GAS: (i32, i32) = (0xa000, 0xd000);
+    const BRAKE: (i32, i32) = (0xa000, 0xd000);
+    const WHEEL: (i32, i32) = (0x8000, 0xf000);
+    if (gas0, gas1, brake0, brake1, center, right) != (GAS.0, GAS.1, BRAKE.0, BRAKE.1, WHEEL.0, WHEEL.1) {
+        wal_payload_common::log!(
+            "namcoes3: saved calibration (gas {gas0:#x}..{gas1:#x}, brake {brake0:#x}..{brake1:#x}, wheel {center:#x} right {right:#x}) replaced by the JVS board's ranges"
+        );
+    }
+    let original: unsafe extern "system" fn(usize, i32, i32, i32, i32, i32, i32) =
+        unsafe { std::mem::transmute(ORIG_CALIBRATION.load(Ordering::Relaxed)) };
+    unsafe { original(io, GAS.0, GAS.1, BRAKE.0, BRAKE.1, WHEEL.0, WHEEL.1) }
+}
+
 fn thread_input() {
     wal_payload_common::start("namcoes3-mariokart");
+    if game_version() == Some(MkdxVersion::V11816) {
+        let at = game_base() + 0x84f5e0 - 0x400000;
+        match unsafe { wal_payload_common::patches::detour(at, b"\x55\x8b\xec\x83\xec\x08", apply_calibration as *const () as usize) } {
+            Some(original) => ORIG_CALIBRATION.store(original, Ordering::Relaxed),
+            None => wal_payload_common::log!("namcoes3: calibration function not found"),
+        }
+    }
+    // the NamCam: Wine's Media Foundation has no camera, the payload's
+    if game_version().is_some() {
+        // (NamCam off: no camera, the webcam left alone)
+        if std::env::var("WAL_NAMCOES3_NAMCAM").map_or(true, |v| v.trim() != "0") {
+            wal_payload_common::mfcamera::init();
+        }
+        // its 1360x768 back buffer kept (resized to the window on a focus change: the picture in
+        // a corner, white and smeared)
+        wal_payload_common::dxgi_size::fixed_size();
+    }
+    if game_version() == Some(MkdxVersion::V11816) {
+        std::thread::spawn(hold_cabinet_devices);
+    }
     wal_payload_common::log!("namcoes3: executable build {:?}", game_version());
     unsafe { patch_mkdx_dongle(); }
     unsafe { patch_mkdx_content_router(); }
@@ -583,26 +660,71 @@ fn ffb_percent(var: &str, default: i32) -> i32 {
     std::env::var(var).ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(default).clamp(0, 100)
 }
 
+/// `WAL_NAMCOES3_FFB_MODE=real`: the steering motor board's commands (else `emulated`).
+fn ffb_real() -> bool {
+    static REAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REAL.get_or_init(|| std::env::var("WAL_NAMCOES3_FFB_MODE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("real")))
+}
+
+/// Mario Kart's steering motor board on COM1 (19200 bauds, `WAL_NAMCOES3_FFB_MODE=real`): every
+/// 8 ms the game sends 10 bytes: `FF FF`, the spring's target position (low byte, then 6 bits;
+/// `0x200` the middle), its stiffness (0..127), 0, a damper (0..127), 0, a vibration (signed,
+/// -128..127), 0. Seen in a race: the target at the middle with stiffness `0x23`..`0x32` and a
+/// damper `0x17`..`0x32` while driving, the target swung between `0x080` and `0x380` on hits,
+/// the vibration `+0x3F` / `-0x3F` in turn (64-100 ms each). Played as the spring (stiffness,
+/// its point: `(target - 0x200) / 0x200` of the half travel, higher to the right), the damper
+/// and the vibration as a constant force (its own waveform). Every 8 ms the commands come: the
+/// outputs on change, and every second again.
+pub(crate) fn motor_frame(b: &[u8]) {
+    if !ffb_real() {
+        return;
+    }
+    let target = b[2] as i32 | (b[3] as i32 & 0x3F) << 8;
+    let (stiffness, damper, vibration) = (b[4].min(127) as i32, b[6].min(127) as i32, b[8] as i8 as i32);
+    let max = output::FFB_MAX;
+    let values = [
+        stiffness * max / 127,
+        ((target - 0x200) * max / 0x200).clamp(-max, max),
+        damper * max / 127,
+        (vibration * max / 128).clamp(-max, max),
+    ];
+    static LAST: std::sync::Mutex<([i32; 4], Option<std::time::Instant>)> = std::sync::Mutex::new(([i32::MIN; 4], None));
+    let mut last = LAST.lock().unwrap();
+    let refresh = last.1.is_none_or(|t| t.elapsed().as_secs() >= 1);
+    if refresh {
+        last.1 = Some(std::time::Instant::now());
+    }
+    let ids = [output::FFB_SPRING, output::FFB_SPRING_CENTER, output::FFB_DAMPER, output::FFB_CONSTANT];
+    for (i, id) in ids.into_iter().enumerate() {
+        if refresh || last.0[i] != values[i] {
+            if last.0[i] == i32::MIN {
+                wal_payload_common::log!("namcoes3: steering motor board: first output {id} = {}", values[i]);
+            }
+            last.0[i] = values[i];
+            wal_payload_common::send_output(0, id, values[i]);
+        }
+    }
+}
+
 fn force_feedback_loop() {
     let base = game_base();
     // These force-feedback offsets belong to v1.18.16, not v1.10.22.
     if game_version() != Some(MkdxVersion::V11816) { return; }
     let spring = std::env::var("WAL_NAMCOES3_FFB_SPRING").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0).clamp(0, 10000);
-    // `real` (default) passes through the game's own small FFB value. `custom` synthesizes
-    // effects from game state (surface, drift, boost, hits, ...) like the FFB Arcade Plugin's
-    // MarioKartGPDX1.18Custom.cpp — it feels much richer.
-    let custom = std::env::var("WAL_NAMCOES3_FFB_MODE").ok().is_some_and(|v| v.trim().eq_ignore_ascii_case("custom"));
-    let trace = std::env::var("WAL_NAMCOES3_FFB_TRACE").is_ok_and(|v| v == "1");
-    if custom {
-        wal_payload_common::log!(
-            "namcoes3: FFB mode custom (steer={} shake={} boost={} drift={} terrain={} pickup={})",
-            ffb_percent("WAL_NAMCOES3_FFB_STEER", 25), ffb_percent("WAL_NAMCOES3_FFB_SHAKE", 80),
-            ffb_percent("WAL_NAMCOES3_FFB_BOOST", 60), ffb_percent("WAL_NAMCOES3_FFB_DRIFT", 50),
-            ffb_percent("WAL_NAMCOES3_FFB_TERRAIN", 45), ffb_percent("WAL_NAMCOES3_FFB_PICKUP", 50),
-        );
-    } else {
-        wal_payload_common::log!("namcoes3: FFB mode real (game pass-through)");
+    // `real`: the steering motor board's commands on COM1 ([`motor_frame`]), nothing here.
+    // `emulated` (`custom` before): effects synthesized from game state (surface, drift, boost,
+    // hits, ...) like the FFB Arcade Plugin's MarioKartGPDX1.18Custom.cpp.
+    if ffb_real() {
+        wal_payload_common::log!("namcoes3: FFB mode real (the steering motor board's commands on COM1)");
+        return;
     }
+    let trace = std::env::var("WAL_NAMCOES3_FFB_TRACE").is_ok_and(|v| v == "1");
+    wal_payload_common::log!(
+        "namcoes3: FFB mode emulated (steer={} shake={} boost={} drift={} terrain={} pickup={})",
+        ffb_percent("WAL_NAMCOES3_FFB_STEER", 25), ffb_percent("WAL_NAMCOES3_FFB_SHAKE", 80),
+        ffb_percent("WAL_NAMCOES3_FFB_BOOST", 60), ffb_percent("WAL_NAMCOES3_FFB_DRIFT", 50),
+        ffb_percent("WAL_NAMCOES3_FFB_TERRAIN", 45), ffb_percent("WAL_NAMCOES3_FFB_PICKUP", 50),
+    );
     // Custom effect strengths as 0..=1.
     let steer   = ffb_percent("WAL_NAMCOES3_FFB_STEER", 25) as f32 / 100.0;
     let shake   = ffb_percent("WAL_NAMCOES3_FFB_SHAKE", 80) as f32 / 100.0;
@@ -636,7 +758,7 @@ fn force_feedback_loop() {
                 last_sig = sig;
             }
         }
-        let (constant, vibration) = if custom {
+        let (constant, vibration) = {
             // Edge detection for transient effects.
             if let Some(p) = prev {
                 let now = std::time::Instant::now();
@@ -673,14 +795,6 @@ fn force_feedback_loop() {
             let constant = (con.clamp(-1.0, 1.0) * output::FFB_MAX as f32) as i32;
             let vibration = (vib.clamp(0.0, 1.0) * output::FFB_MAX as f32) as i32;
             (constant, vibration)
-        } else {
-            let force = safe_read::<u32>(base + 0xAAEEA0)
-                .and_then(|ptr| safe_read::<u32>(ptr as usize + 8))
-                .and_then(|ptr| safe_read::<f32>(ptr as usize + 0xBC8))
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0)
-                .clamp(-1.0, 1.0);
-            ((force * output::FFB_MAX as f32) as i32, (force.abs() * output::FFB_MAX as f32) as i32)
         };
         let values = [constant, vibration];
         for (i, id) in [output::FFB_CONSTANT, output::FFB_VIBRATION].into_iter().enumerate() {

@@ -18,6 +18,16 @@ use std::io::{self, Read, Write};
 
 pub mod border;
 
+/// Split screen composition: the shared picture file each instance's payload writes and the
+/// launcher shows (layout: payload-common `split_capture.rs`).
+pub mod split {
+    pub const HEADER: usize = 4096;
+    /// The largest picture: 2560x1600 RGBA.
+    pub const MAX_BYTES: usize = 2560 * 1600 * 4;
+    pub const SIZE: usize = HEADER + 2 * MAX_BYTES;
+    pub const MAGIC: u32 = u32::from_le_bytes(*b"WALS");
+}
+
 pub const VERSION: u16 = 1;
 pub const DEFAULT_PORT: u16 = 33700;
 pub const MAX_PLAYERS: usize = 4;
@@ -208,10 +218,21 @@ impl InputFrame {
 pub mod output {
     /// Constant force on the wheel, -10000 (pushed to the left) ..= 10000 (to the right).
     pub const FFB_CONSTANT: u16 = 1;
-    /// Centering spring strength, 0 ..= 10000.
+    /// Centering spring stiffness, 0 ..= 10000 (below 0: pushing the wheel away from its
+    /// center, down to -10000).
     pub const FFB_SPRING: u16 = 2;
     /// Vibration strength (a sine on wheels, rumble on gamepads), 0 ..= 10000.
     pub const FFB_VIBRATION: u16 = 3;
+    /// Damper: a force against the wheel's speed, 0 ..= 10000 (a friction on a wheel without
+    /// a damper).
+    pub const FFB_DAMPER: u16 = 4;
+    /// The point the spring pulls the wheel to, -10000 (full left) ..= 10000 (full right) of
+    /// the wheel's half travel; 0 (the center) until sent.
+    pub const FFB_SPRING_CENTER: u16 = 5;
+    /// The most the spring pulls, 0 ..= 10000; full (10000) until sent.
+    pub const FFB_SPRING_SATURATION: u16 = 6;
+    /// The vibration's period in milliseconds; 0 (60 ms) until sent.
+    pub const FFB_VIBRATION_PERIOD: u16 = 7;
     /// Full scale of the force feedback values.
     pub const FFB_MAX: i32 = 10000;
 }

@@ -73,7 +73,7 @@ games/, wine-runners/, wine-prefix/   local data (git-ignored)
   for future 64-bit games.
 * `./build.sh` (env `PROFILE=dev` for debug builds) produces `dist/arcade-launcher` and
   `dist/payloads/wal_nesica.dll`. A new payload must be added to `build.sh`.
-* Wine runner: the default runner is `GE-Proton11-14-x86_64` (`wine-runners/`); **all game
+* Wine runner: the default runner is `GE-Proton11-15-x86_64` (`wine-runners/`); **all game
   tests must run on it**. When rebuilding a wine DLL (e.g. `quartz.dll` hotfixes), build from
   the GE-Proton source tree (local clone `~/code/protonge`, GE patch set applied) — never from
   plain upstream wine: the GE video stack (`quartz` + `winedmo`/`msdmo`, GStreamer-backed) only
@@ -129,9 +129,28 @@ The launcher sends the full state on every change plus every 100 ms, so a reconn
 is up to date immediately; unknown kinds are skipped (forward compatible). Bump `VERSION` on an
 incompatible change. Output ids (`protocol::output`): force feedback states for `player` (0..3),
 sent on change (and refreshed every second by the payload): `FFB_CONSTANT` (1,
--10000 pushed left ..= 10000 pushed right), `FFB_SPRING` (2, centering, 0..=10000),
-`FFB_VIBRATION` (3, 0..=10000). Lamps, recoil and the drive board's bytes are Named outputs
-(kind 6, §6.9).
+-10000 pushed left ..= 10000 pushed right), `FFB_SPRING` (2, the spring's stiffness,
+0..=10000, below 0 pushing away from its point), `FFB_VIBRATION` (3, 0..=10000), `FFB_DAMPER`
+(4, a force against the wheel's speed, 0..=10000), `FFB_SPRING_CENTER` (5, the spring's point,
+-10000 full left ..= 10000 full right of the half travel, 0 until sent),
+`FFB_SPRING_SATURATION` (6, the most the spring pulls, 0..=10000, full until sent) and
+`FFB_VIBRATION_PERIOD` (7, milliseconds, 0: 60 ms). Lamps, recoil and the drive board's bytes
+are Named outputs (kind 6, §6.9).
+
+Sega's servo board (payload-common `servoboard.rs`): the wheel motor board of the RingEdge,
+RingWide and ALLS driving cabinets (Initial D 6 to 8, K.O. Drive, Sonic & Sega All-Stars
+Racing on `WAL_RINGEDGE_FFB=COM1`; Sega World Drivers Championship, Initial D Zero, Initial D
+THE ARCADE on COM1), one emulation for all: 4-byte frames (command, two 7-bit values,
+checksum) answered in the board's answer mode (`FA`: one status byte, or four bytes with the
+set-up state, the encoder position, a command's values or a parameter read back; `FC` the
+4.05 s index search); `81` most force and `83` gain (both relative to 0x40, their cold value: the game's full scale
+is the wheel's full force; `81 30` three quarters at most), `80`
+effects on/off and the short mode (the torque dropped 240 ms after the last frame), `84`
+torque, `85` sine (frequency in half hertz, amplitude), `86` damper, `87` / `88` / `8B` the
+spring's point, on/off and stiffness (0x40 cold: the board centers the wheel from power on;
+Sonic sets its point only, Initial D never touches it), `9D` / `9E` / `FB` parameter pages of torques played in
+steps. The board's output becomes the FFB outputs above (on change, every second again);
+`WAL_SERVOBOARD_LOG=1` logs the frames.
 
 ### 4.3 Environment contract (launcher → payload)
 
@@ -193,12 +212,37 @@ the file functions do (`drive.rs`). Without it the database opened on Wine's own
 its mount manager gives to another disk (`/mnt/test`): another game's settings, the game's
 init failed (no coins counted).
 
+Mario Kart's NamCam (players' photos) takes its camera from Media Foundation
+(`MFEnumDeviceSources`, then an asynchronous `IMFSourceReader`), which Wine lacks for video
+capture (no device ever): `payload-common/src/mfcamera.rs` answers with its own device, source
+and reader (RGB32 640x480, real Media Foundation samples), its picture the webcam's through
+Wine's DirectShow capture (`mfcamera_dshow.rs`, Sinden cameras skipped) or a placeholder. 1.18.16:
+the settings' device bytes (`[[[0xec2a08]+0x190]+0x34]`, the TestMode file after its 2-byte
+check) are held: 0x1a IC card vendor (the card dispenser) off, 0x1c NamCam
+`WAL_NAMCOES3_NAMCAM` (a new settings file has both on: E08-01 / E23-01 without them); the pedal
+and wheel calibration (0x84f5e0) always the JVS board's ranges (pedals 0xa000..0xd000, wheel
+centered 0x8000, right 0xf000), whatever the save's. `WAL_NO_MODE_CHANGE`: the game sets the
+1360x768 cabinet mode at boot. `dxgi_size::fixed_size`: its swap chain's back buffer kept at
+1360x768: the game resized it to the window's client size at boot and on focus changes
+(`ResizeBuffers(0, 0)`) while drawing at 1360x768 (jagged picture, slow water levels, and on a
+focus change the picture in a corner, white and smeared).
+
 Mario Kart's 32-bit payload identifies v1.10.22 and v1.18.16 by their PE timestamp and
 image size before applying dongle patches; each patch also checks its original bytes.
 The v1.18.16 dongle persistence helper uses `ret 4`, unlike v1.10.22's `ret`.
 Both versions have guarded offline Content Router bypasses. v1.18.16 also skips
 the router subsystem's error-registrar calls, including E05-02 when a LAN interface
 discovers a non-cabinet router; unrelated device errors still use the normal handler.
+Force feedback (`WAL_NAMCOES3_FFB_MODE`, the GUI's "Effect type"): `emulated` (default;
+`custom` before) makes effects from the race state in memory (v1.18.16 only); `real` plays the
+steering motor board's commands the game sends on COM1 (19200 bauds, every 8 ms, any version):
+`FF FF`, the spring's target (low byte, then 6 bits, `0x200` the middle), its stiffness
+(0..127), 0, a damper (0..127), 0, a vibration (signed), 0. In a race: the target at the middle
+with stiffness `0x23`..`0x32` and damper `0x17`..`0x32`, the target swung `0x080`..`0x380` on
+hits, the vibration `+0x3F` / `-0x3F` in turn. Played as the spring (its point
+`(target - 0x200) / 0x200`, higher to the right), the damper and the vibration as a constant
+force. The JVS handler on COM1 passes these frames to it (`jvs.rs`).
+
 The offline ShareK IPC
 adapter exposes the 61-slot dual COM interface from `ipccl.dll` (including the
 process-reboot getter v1.18.16 calls during startup); it does not connect to ShareK.
@@ -272,12 +316,15 @@ those profiles add `tricks: [d3dcompiler_47]`.
     game still receives keys through X11), autorepeat ignored; events reach the main thread
     over an mpsc channel.
   * `exit_combo` (physical gamepad names) sets `exit_requested`.
-  * Force feedback (`ffb.rs`, `input.ffb`: `enabled`, `gain` %, `invert`): the server passes the
+  * Force feedback (`ffb.rs`, `input.ffb`: `enabled`, `gain` %, `invert`, `gain_constant` /
+    `gain_spring` / `gain_damper` / `gain_vibration` %, 0..=200, over `gain`): the server passes the
     game's outputs to the main loop (mpsc), `Hub::output` plays them on the SDL devices of that
     player. A device whose evdev node (`SDL_GetJoystickPathForID`) supports FF_CONSTANT is a
     wheel: effects through evdev, as linuxloader's evdevFfb.c (constant force at direction
-    0x4000, positive levels pulling left; FF_SPRING centering, else the wheel's autocenter; a
-    sine for the vibration), each uploaded once then updated in place, its autocenter off (the
+    0x4000, positive levels pulling left; FF_SPRING with the game's stiffness, point and
+    saturation, else the wheel's autocenter; FF_DAMPER, uploaded through EVIOCSFF directly as
+    the evdev crate's damper carries no conditions, else FF_FRICTION; a sine of the game's
+    period for the vibration), each uploaded once then updated in place, its autocenter off (the
     game centers it), FF_GAIN set (else the levels scaled). Gamepads rumble through SDL (strong
     motor: vibration, weak motor: the constant force, 1.5 s, refreshed by the game). Not SDL's
     haptic API for wheels.
@@ -397,7 +444,13 @@ game that cannot share the prefix sets its own `prefix` (and `prefix_tricks`).
 Runner hotfixes: `tools/runner-hotfixes.py [runner...]` patches known bugs of runner builds in
 place (exact byte match, `<file>.orig` backup, idempotent), until the fix ships in a release.
 
-GE-Proton11-14 (default runner since 2026-11-23) is the plain GitHub release
+GE-Proton11-15 (default runner since 2026-11-30) is the plain GitHub release
+(`GE-Proton11-15-x86_64.tar.gz`, sha512 checked) plus `bin/winetricks`, nothing rebuilt: it ships
+every runner fix sent since 11-14 too (GE patches 0135 winedmo bottom-up RGB for a negative
+default stride, 0136 the `mpg4c32` MS-MPEG4 Video for Windows decoder). The prefix archives
+(`full`, `dotnet11`, `dotnet48`) are rebuilt on it.
+
+GE-Proton11-14 (default runner 2026-11-23 to 2026-11-30) was the plain GitHub release
 (`GE-Proton11-14-x86_64.tar.gz`, sha512 checked) plus `bin/winetricks`: every runner fix sent to
 GE-Proton so far is merged in it (the 11-12 DLL rebuilds below, the qasf / quartz / wmvcore /
 winedmo / win32u / kernel32 fixes up to GE patch 0130), no DLL rebuilt or hotfixed.
@@ -1777,7 +1830,17 @@ Driving games (Valve Limit R, Chase H.Q. 2, Battle Gear 4 Tuned, Wacky Races, D1
   skips its wheel calibration); `11` starts the position reports, then every command (motor
   forces) is answered `0x400 | pos` big endian (10 bits, 0 = full right; full left for Battle
   Gear 4: `WAL_TYPEX_WHEEL_AXIS=-lx`); before that
-  `8C A0`. Wheel = player 1's `lx` (`WAL_TYPEX_WHEEL_AXIS`). Forces are not forwarded yet.
+  `8C A0`. Wheel = player 1's `lx` (`WAL_TYPEX_WHEEL_AXIS`). Force feedback: the board makes
+  the forces from the effects the game sets: `01` a constant torque (`0x80` none, above to the
+  left), `0D` the game's own torque on the same scale (Battle Gear 4, every frame: with the
+  wheel turned left it falls below `0x80`, pushing it back), `02` friction and `04` damper
+  (played as the damper), `03` a centering spring (Battle Gear 4: stiffer with the speed,
+  `0x80` in its menus), `05` / `06` a vibration's frequency (Hz) and amplitude (on 0x7F;
+  Valve Limit R pulses it up to `0x32` at 8 Hz, with small `01` torque pulses). Sent as player
+  1's outputs (the two torques added); `WAL_TYPEX_WHEEL_FFB` percent, `WAL_TYPEX_WHEEL_LOG=1`
+  logs the commands. Battle Gear 4's profiles choose (`WAL_TYPEX_FFB_MODE`, the GUI's "Effect
+  type"): `real` these effects (default), `emulated` the forces made from its memory
+  (`WAL_TYPEX_FFB=battle-gear-4`, below).
 * Valve Limit R is a 4-cabinet link game: a race takes the cabinets of our link group, and
   without a network the lookup failed alike for every NETWORK-ID, so the three absent cabinets
   joined ("WAIT! CHALLENGER(S) STILL SELECTING" for minutes). Its profile patches the group
@@ -2835,6 +2898,143 @@ loads the payload at the entry point (profile `payload_loader`, `payload_install
   inverted), navigators' familiarity, mobile suit use counts, the tag team's skill points, the
   win / loss record or the Triad scores, ribbons and courses.
 
+#### Mobile Suit Gundam Extreme Vs. 2 XBoost
+
+The same payload and server (`exvs2.rs`, `wal_namcoes3srv::exvs2`) for XBoost (2021),
+`vsac25_Release.exe` 4.50 (SBUZ, MUCHA GXX1 27.35, entry point 0x51e9d4); the build is told by
+its entry point. What differs from 4.00:
+
+- **Identity.** Dongle serials `28431411nnnn` (cabinet) / `28431111nnnn` (LM), PCB id `ABLN` +
+  the serial's last 7 digits, game version 4.50. Test mode settings in `F:\25\` and `G:\25\`.
+- **Patches of 4.50** (EXVS2-POC's offsets, each checked against the original bytes): content
+  router (XBoost also wants the address' last number in 64..95) true, client type, the seven
+  network adapter checks, the opening's reminder, developer options 6 / 27.
+- **Network.** The programs' addresses as the game knows them are 192.168.85.64 (LM) and .65
+  (cabinet) (`link::virtual_net`); its P2P terminals on UDP 45000. The LM and the cabinet talk
+  on IPv6 (UDP 40000, 50000; the cabinet waits for the LM's 40000: its P2P terminal is up long
+  before, a first boot on a desktop opened 40000 95 s later): the game takes its addresses
+  from `GetAdaptersAddresses(AF_INET6)` and reads the buffer whatever the answer. Wine fails that
+  query without an IPv6 DNS server (DNS_ERROR_NO_DNS_SERVERS, the size left as it was: the LM read
+  garbage and crashed at +0x2eba85). `link::ipv6_as_ipv4`: the IPv6 query answered with the IPv4
+  cards; the game then copies an IPv4 address in the first 4 bytes of its `sockaddr_in6`
+  (`c0a8:5540::`): the link binds and sends those on IPv4-mapped addresses (`::ffff:127.0.0.x`,
+  `IPV6_V6ONLY` off) and gives the received ones back in the game's form.
+- **Game server.** Told by the protocol (`Response.LoadRankMatch`): `load_rank_match` (a season
+  open for a year, rank zone 1), XBoost's game data (400 mobile suits and navigators, game rules
+  0..14, CPU courses 1..206, the day's Xross Fes rule, casual / offline points, wanted units,
+  score battle), a new card's pilot with its solo / team rank match records; medals, P coin
+  tickets and the online battle logs answered.
+
+#### Mobile Suit Gundam Extreme Vs. 2 OverBoost
+
+The same payload and server for OverBoost (2023), `vsac27_Release.exe` 4.80 (SBUZ, MUCHA GOB1
+25.11, entry point 0x53c9ac). What differs from XBoost:
+
+- **Identity.** Dongle serials `28681423nnnn` (cabinet) / `28681123nnnn` (LM), game version 4.80,
+  test mode settings in `F:\27\` and `G:\27\`; the cabinet's rental (`27\time_rental`) removed
+  before it starts (EXVS2-POC).
+- **Patches of 4.80** (EXVS2-POC's offsets, each checked against the original bytes): XBoost's
+  at their new addresses, and the **PC check** (EXVS2-POC's `PcCheckPatcher`): the game's
+  hardware check (+0x452a60, a value of the PC's hardware) answered 0, and the keyboards it counts
+  (raw input devices of 30 keys or more, `GetRawInputDeviceInfoW(RIDI_DEVICEINFO)`) answered
+  without keys. A PC found (Wine lists the desktop's keyboards), the game wrecks itself once a new
+  card is registered: a job (+0x1ad390, run by the job scheduler at +0x125630) came back with a
+  garbage register, a crash at +0x125776 two seconds after `register_card`, no exception before
+  it, no write to the saved register a hardware watchpoint could catch.
+- **AMCUS and AMActivator.** IAuth v3 (`amcus::OBJECT_V3`): the newer IAuth's slots, its MUCHA
+  answer 4208 bytes (an auth token at +3808, the division code at +4192, use / consume tokens 11 /
+  10, force boot). The game imports `amactivator.dll`: its own object kept (`Create`, USB key,
+  requests), `Update` off, the one-time key and the signature done and valid until 2099
+  (`amactivator::hook_library`, EXVS2-POC's hooks; JoJo keeps bananatools' stand-in object).
+- **Network.** The LM's P2P terminal on UDP 47000, its IPv6 ports 50100 (at once) and 46000 (with
+  the cabinet, some seconds later: the cabinet waits for it).
+- **Game server.** OverBoost told by `Response.LoadClassMatch` (`Version::OverBoost`): its game
+  data (400 mobile suits, 51 navigators, the new and updated ones, game rules 0..24, CPU scenes
+  1..7, courses 1..212 and from 250, the day's Xross Fes of EXVS2-POC's week with its blocklist
+  and timer, free match tables, player level experience, the Triad's wanted unit 72),
+  `load_class_match` (the four classes' rates, the top at 1500, promotion / relegation shares, a
+  schedule for a year, the next Monday's class update), a new card's player level 1 and solo /
+  team class match records (class 1, rate 1500), the training settings (`save_vst_result`), and
+  the battle results' player level (level before / after, experience gained) instead of the
+  echelons.
+
+#### Mobile Suit Gundam Extreme Vs. 2 Infinite Boost
+
+The same payload and server for Infinite Boost (2024), `vsac29_Release.exe` 4.90 (SBUZ, MUCHA
+GIB1 04.27, entry point 0x542110). What differs from OverBoost:
+
+- **The dump.** IB dumps come with another loader's hook in place of the Banapassport library
+  (`bngrw.dll`, the original kept as `bngrw_orig.dll`): the profile puts the original in its
+  place (`files:`). The hook's settings files (`config.ini`, `card.ini`, `lmnfig.ini`), its
+  server (`Server\`) and its LM copy of the executable are not used.
+- **Identity.** Dongle serials `28951428nnnn` (cabinet) / `28951128nnnn` (LM), net ids
+  `ABLN4280001` / `ABLN1280001`, game version 4.90, test mode settings in `F:\29\` and `G:\29\`,
+  the rental (`29\time_rental`) removed before the cabinet starts.
+- **Patches of 4.90** (each checked against the original bytes): the content router
+  (+0x6b0a10, the address check answered true), the client type query (+0x6deb20, answered the
+  program's type), the `bootparam.bin` check (+0x6da63d), the opening reminder (+0x986718), the
+  developer options (+0x6c7780, as OverBoost's), and OverBoost's PC check: the hardware check
+  (+0x44cc40) answered 0, the keyboards answered without keys. No adapter check patch: the
+  virtual network's cards pass them.
+- **Network.** The LM's P2P terminal on UDP 49000, its IPv6 ports 48000 (the cabinet waits for
+  it) and 50120.
+- **Game server.** Infinite Boost told by `Response.SaveStageResult`
+  (`Version::InfiniteBoost`): OverBoost's game data with IB's new (330..335) and updated mobile
+  suits, 100 navigators, the route battles' level points and badges and the Xross Fes playable
+  all day (the IB fork of EXVS2-POC's server, a protocol reference); OverBoost's new card
+  records; `save_practice_result` (player level, navigators, mastery), `save_stage_result`
+  received (no route battle high scores nor continue data kept).
+
+#### Taiko no Tatsujin Nijiro Version
+
+64-bit (`taiko.rs`): Direct3D 12, 2020, `Taiko.exe` 12.00 (ALL.Net SBWY, game code S121, the
+v12r00 endpoints), the BNA1 cabinet with its two drums; loaded at the entry point
+(`payload_loader`). bananatools' `taikohook` (public domain, written for 12.20) is the reference
+for the devices; each piece found in the game (it prints its own log on stdout, in the run log):
+
+- **Devices (AMFrameWork.dll's imports).** `nbamUsbFinder` (dongle serial `284111080001`);
+  `bnusio` (the USIO board): the test switch, the coin and service counters, the operator
+  menu's up / down / enter, each drum's four zones read as analog inputs 0..7 (P1 left rim,
+  left face, right face, right rim; P2 4..7) answered 0xFFFF for 40 ms per hit; `bngrw` (the
+  Banapassport reader: the common callbacks, plus `BngRwGetFwVersion` / `BngRwDevReset`, else
+  error 7-1); the Yoko QR reader on COM5 (the serial redirect: `31 00 00 00 55 00` per `57 00`
+  frame, else 8-1); XInput answered with no pad; `F:\amframework` / `G:\amframework` created
+  (else 21-10).
+- **Network.** AMFrameWork's `WSAAddressToStringW` loops forever on an adapter address Wine
+  leaves null (the watchdog then reboots: `ExitWindowsEx`, `wineboot --kill`): answered
+  `0.0.0.0`, and the reboot refused. The in-process AMCUS (ALL.Net uri / host as `host:port`,
+  no scheme). OpenSSL 1.0.2's `TLSv1_method` ordinals (170 / 172) moved to `TLSv1_2_method`
+  (350 / 341) for rustls, `SSL_CTX_set_verify` mode 0.
+- **Patches** (checked against the original bytes): the device check's dongle authentication
+  (+0x215d3f, the dongle looked up in the shop's CabinetInfo file, `jg` -> `jmp`, else 5-51);
+  the cabinet updater going back to idle after a first boot's startup authentication
+  (+0x42fb7: woken again, the initial data asked, CabinetInfo saved); the boot scene's 22-1
+  when the updater has not ended 3 s after boot (+0x213e84, the call removed: the updater takes
+  about 10 s); the shop's closing time (+0x4bf7d, the CLOSE TIME SETTING read as OFF: by default
+  the shop closes at 24:00 and from about 23:30 the Banapassport is refused, its icon NG and
+  "communication failed" at the entry).
+- **Sound.** WASAPI exclusive mode fails under Wine: no `nuscMain` mixer thread, the sound
+  banks never finish loading and every scene after the boot stays black. The sound start
+  (+0x552160) gets its settings with the exclusive byte (0x19) cleared: shared mode.
+- **Card.** `WAL_NAMCOES3_AUTO_CARD=1` (the profile's default) puts the card on the reader when
+  the entry scene starts (the scene logger: the scene manager's loop +0x216450, the current
+  scene's RTTI name); then left rim and a don confirm its use, as on the cabinet.
+- **Free play.** `PlayDataManager.IsFreePlay` (+0x1f69a0, the test mode's `ItemFreePlay`)
+  answers the common option (`WAL_FREEPLAY` / `WAL_NAMCOES3_FREEPLAY`; unset: the operator's
+  setting).
+- **Game server** (`wal_namcoes3srv::taiko`): HTTPS protobuf, routed by the `.php` name, one
+  request per connection (the client's close_notify awaited before ours, else "short read").
+  Startup authentication, heartbeat, bookkeeping, initial data (every song's default flag),
+  telops, folders, shop folders, song introductions, BAID check (new player: name entry and
+  `mydonentry`; known player: the profile, costumes, titles, the achievement panel type 1..5
+  and a non-empty generic info flag, else the scripts / game crash), user data (a default
+  option setting always present), self bests (an entry for every song asked, zero when never
+  played: the song starts only once its best has arrived), crowns (two bits per level per song
+  and the donderful crowns, both gzip: the game gunzips them), play results (gzip: bests,
+  crowns, recent songs, favourites, options, costume and title kept), challenge competitions,
+  AI battle data and scores, tokens, song purchase. Every song, title, tone and costume is
+  unlocked. The players in `F:\taikosrv` (one file per BAID).
+
 ### 6.3d Sega RingEdge (`crates/payload-ringedge`)
 
 RingEdge games (Virtua Tennis 4; RingEdge 2: Guilty Gear XX Accent Core Plus R) link Sega's amLib statically and import no driver DLL: the
@@ -3107,7 +3307,9 @@ statically. System `wahlap`, payload `wal_wahlap.dll` installed as `usb_io.dll`.
   pad.
 - **Force feedback (`ffb.rs`).** `UsbIO_SetSteeringStatu(&{mode, 255, strength, a, b, 3})`: in a
   race the steering motor's centering strength, 0 at a standstill to ~750 at full speed (the
-  test menu drives the motor with `x * 500 + 500`): the centering spring. `UsbIO_SetRoadType`
+  test menu drives the motor with `x * 500 + 500`): the centering spring, pulling to the middle
+  of the window `a`..`b` the motor holds the wheel in (0..255, `0x7F`..`0x80` the center; a
+  race sets it -1..-1, unused: the center; the boot `0x7D`..`0x7E`). `UsbIO_SetRoadType`
   (0 road, 1 grass, 2 rough ground, 3 rumble strip) with the speed of
   `UsbIO_OutputCarStatuData` (`{speed 0..1, gear, ..}` floats): a vibration off the road. No
   left/right force is sent by the game. `WAL_WAHLAP_FFB_SPRING` / `_ROAD`: strengths in percent.
@@ -5123,7 +5325,18 @@ stub, `_Frenzy Express GameFiles/` the repacker's leftovers.
 - **Music.** `xshow.dll` plays `show/*.mp3` through DirectShow graphs and loops them with
   `SetPositions(0)`: hung on GE's winedmo parser until the runner hotfix
   `winedmo-parser-rewind-after-eos` (§5.3).
-- **Not done.** Lamps and vibration (accepted, ignored).
+- **Force feedback (`setSteeringBar`, `setVibration`, game code at `0x41d250`).** The
+  handlebar's motor takes a code every frame of a race: even codes push the handlebar to the
+  right, odd ones to the left, the force growing every two codes (`0x06`/`0x07` the weakest,
+  `0x16`/`0x17` the strongest, 9 steps; `0` none). The game centers the handlebar with it (left
+  of the middle `0x0A`..`0x16` by the angle, its steps closer together with the speed: seen
+  `0x14`/`0x16` with the handlebar at `0x1C`, `0x15`/`0x17` at `0xE4`), jolts it on hits (`0x17`
+  then `0x16` for 100-300 ms) and shakes it (odd and even codes in turn each frame, `0x06` to
+  `0x13` by the speed). Sent as player 1's constant force. `setVibration(mode, on)`: `mode` 3
+  off, its bits 0x04 / 0x08 the race's two vibrations (`7`, `0x0B`), both (`0x0F`) the test
+  menu's, `on` the operator's vibration setting: 60 % for one bit, full for both
+  (`FFB_VIBRATION`). Not felt on a wheel; `WAL_ARCADEPC_FFB_LOG=1` logs the codes.
+- **Not done.** Lamps (accepted, ignored).
 
 #### Hog Wild
 
@@ -7406,9 +7619,20 @@ wal-loader.
   first setup) zoomed the 1360x768 picture, its right and bottom cut off. Ogre's render
   system (`RenderSystem_Direct3D9.dll`, loaded after the start) makes the window: the fake
   desktop's hooks reach the DLLs of the game's directory loaded later (`late_hooks.rs`), and
-  the window's client area answers in desktop units (`WAL_DESKTOP_CLIENT`). No force feedback:
-  the game writes its board two settings at the start and the cabinet's lamps, nothing in a
-  race.
+  the window's client area answers in desktop units (`WAL_DESKTOP_CLIENT`). Force feedback
+  (the game's OIS effects made the board's frames, `CForceFeedbackEffect_Game232`): `AA AA`,
+  the length, kind `06` a constant force (two durations in 1/900 s, the force s16
+  -10000..10000, > 0 to the right, sent again while it lasts) and kind `07` a vibration (its
+  duration, 63000 for until stopped, a second time, its strength s16, its frequency in
+  1/25 Hz). A race keeps several vibrations, one per frequency (2.9, 4.3, 7.2 and 9 Hz seen,
+  each stopped with a strength of 0): the strongest is played, each effect until its end.
+  A wall hit sends constant forces of about 4200 for 135/900 s. A vibration frame without
+  duration (both 0) stops every vibration (the race start's 3.6 Hz rumble, until stopped, ends
+  only so: kept, it shook the wheel the whole race); `08` stops every effect (the race's end).
+  `WAL_UNIS_FFB_LOG=1` logs them.
+  The game sends no centering (its OIS effects are only these; its `AutoCenter` settings are
+  the car's steering): the wheel's centering spring, `WAL_UNIS_WHEEL_SPRING` (percent, 50, the
+  GUI's Wheel centering), sent every second.
   Ogre creates the device from `RenderSystem_Direct3D9.dll`, loaded later by `OgreMain.dll`:
   the d3d9 shim's imports are now late hooks (`late_hooks.rs`), every DLL of the game's
   directory loaded later gets them.
@@ -8507,9 +8731,9 @@ Mario & Sonic at the Tokyo 2020 Olympic Games Arcade (SDFV, 64-bit, portrait). s
     the game reads as XInput pad 0 (`XINPUT1_3.dll` by ordinal, #2 / #3): `swdcpad.rs` answers
     it, as segatools' `zinput.c` (paddles LB / RB, blue X, green A, red B, yellow Y; the test
     menu's input test showed none of them before).
-  - The game's boards: COM1 the force feedback board (`ffb.rs`: 4-byte `cmd p1 p2 xor&0x7f`
-    commands, never answered; `80` motor on/off, `84` constant force, `85` vibration, `86`
-    damper, sent as the launcher's FFB outputs), COM2 the 15093 LED board (`led.rs`), COM20
+  - The game's boards: COM1 the force feedback board (Sega's servo board, payload-common
+    `servoboard.rs`, §4.2: the game sets the short answers, `FA 00 1F`, then the damper
+    `86 05 05`), COM2 the 15093 LED board (`led.rs`), COM20
     the dashboard (`dashboard.rs`, the `BP_DashBoard` Blueprint through Unreal's SerialPort
     plugin, first of COM20-29: `pr\r\n` answered `ps` + ten `0` flags, else error 3003
     "indicator LED board").
@@ -8570,7 +8794,7 @@ Mario & Sonic at the Tokyo 2020 Olympic Games Arcade (SDFV, 64-bit, portrait). s
     drives hidden (`QueryDosDeviceW`).
   - The game (`indrun.rs`, segatools' `indrun.c`, in the exe and `IndRun.dll` when loaded): no
     process list, computer `ACAE01A99999999`, user `AppUser`, Windows 10 1809, no mouse buttons,
-    current directory `X`. Boards: COM1 the force feedback board (SWDC's `ffb.rs`), COM2 the
+    current directory `X`. Boards: COM1 the force feedback board (the servo board, `servoboard.rs`), COM2 the
     837-15070 LED board (`led.rs`: ack on/off, board info `15070-04`, EEPROM in
     `Y:\idac\led15070.eeprom`; unanswered, the game polled it and GNOME showed "not
     responding"). I/O: SWDC's wheel and pedals, the 6-speed H shifter's gate on player 2's word
@@ -9916,11 +10140,11 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 
 | Game id | Game | System | Result | Needed |
 |---|---|---|---|---|
-| `mario-kart-arcade-gp-dx` | Mario Kart Arcade GP DX (Namco ES3) | namcoes3 | works (user: 100%); Namcam and Banapass card reader not implemented; cabinet link across PCs | cabinet link across PCs (§6.8, 1.18.16; 1.10: PCB-ID in the test menu); version-aware dongle skip (v1.10.22 and v1.18.16), offline router/network bypass, 61-slot IPC compatibility object, Namco ES3 JVS steering and pedals, test-menu settings saved on F:/G: game drives, fullscreen DXVK; force feedback from the game's steering-force float (1.18 offsets implemented; physical wheel output unverified) |
+| `mario-kart-arcade-gp-dx` | Mario Kart Arcade GP DX (Namco ES3) | namcoes3 | works (user: 100%); NamCam through the payload's Media Foundation camera (webcam / placeholder); cabinet link across PCs | cabinet link across PCs (§6.8, 1.18.16; 1.10: PCB-ID in the test menu); version-aware dongle skip (v1.10.22 and v1.18.16), offline router/network bypass, 61-slot IPC compatibility object, Namco ES3 JVS steering and pedals, test-menu settings saved on F:/G: game drives, fullscreen DXVK; force feedback from the game's steering-force float (1.18 offsets implemented; physical wheel output unverified) |
 | `point-blank-x` | Point Blank X | namcoes3 | works (headless tests: coins, start, aim and shots, operator menu), 2 guns | `PBX100-2-NA-MPR0-A63.exe` (Unity 5.1, Mono, §6.3c): `Plugins/bnusio.dll` replaced (USIO switches and coins, gun board), loaded by wal-loader at the entry point; profile `Setting.ini` (`CONTROLLER 0`); real keyboard/mouse filtered; cabinet serial in the registry; the game's own crosshairs shown; BepInEx (`winhttp.dll`) hidden |
 | `mach-storm` | Mach Storm | namcoes3 | works (user: 100%) | `ACE7_WIN_10.exe` (Direct3D 9, 32-bit): `bngrw.dll` payload loaded by wal-loader at the entry point, selected by the build; JVS on COM3 (flight layout: control lever, throttle lever, machine gun, missile, third button), device errors and extra serial device checks patched, dome lookup texture replaced by a flat screen map, saves next to the executable, borderless window fitted on the screen, XInput and real keyboard/mouse filtered |
 | `lost-land-adventure` | Lost Land Adventure | namcoes3 | works (user: 100%), 2 guns; test menu behind the game: alt-tab | `RSLauncher.exe` + UE3 game (64-bit, §6.3c): the payload replaces both `hasp_windows_x64_106993.dll` (dongle serial for both checks), JVS on COM3, Banapass reader on COM4 (no card), NEC projector on COM1, the gun camera on COM2 with the crosshair mapping inverted, the dumps' flat screen patch, English patch through JPN, F:/G: save drives |
-| `time-crisis-5` | Time Crisis 5 | namcoes3 | works (headless tests: coins, pedals, aim and shots, tutorial, operator menu), 1 gun | `RSLauncher.exe` + UE3 game (64-bit, §6.3c): the payload replaces both `hasp_windows_x64_105293.dll` (HASP and USB key serials), Banapass reader on COM4 (no card), NEC projector on COM1, the USIO board on USB (WinUSB), the gun board on COM1 with the calibration inverted, borderless full-screen game window, F:/G: save drives |
+| `time-crisis-5` | Time Crisis 5 | namcoes3 | works (user: 100%; headless tests: coins, pedals, aim and shots, tutorial, operator menu), 1 gun | `RSLauncher.exe` + UE3 game (64-bit, §6.3c): the payload replaces both `hasp_windows_x64_105293.dll` (HASP and USB key serials), Banapass reader on COM4 (no card), NEC projector on COM1, the USIO board on USB (WinUSB), the gun board on COM1 with the calibration inverted, borderless full-screen game window, F:/G: save drives |
 | `tekken-7` | Tekken 7 | namcoes3 | works (user: 100%, online with Banapass cards), 1 player per cabinet | UE4 v1.12 (64-bit, §6.3c): the payload as the game's `xinput1_3.dll`, boot patches, the Namco JVS board on COM3, in-process AMCUS, Banapass reader on COM4, built-in graphene game server, saves in the dump's `Saved`, 1920x1080; no cabinet link |
 | `tekken-7-fated-retribution` | Tekken 7 Fated Retribution | namcoes3 | works (user: 100%, online with Banapass cards), 1 player per cabinet | as `tekken-7` (§6.3c): `xinput1_3.dll` payload, the Fated Retribution boot patches, Namco JVS on COM3, newer IAuth, Banapass, graphene server, saves in the dump's `Saved` |
 | `tekken-7-fated-retribution-round-2` | Tekken 7 Fated Retribution Round 2 | namcoes3 | works (user: 100%, online with Banapass cards, insignia rate boost), 1 player per cabinet | as `tekken-7-fated-retribution` (§6.3c): runs the dump's `.exe.orig`, Round 2 boot patches, game server port redirect, insignias |
@@ -9928,6 +10152,10 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `jojos-bizarre-adventure-last-survivor` | JoJo's Bizarre Adventure - Last Survivor | namcoes3 | works offline (headless tests: system check, coins, start, PP purchase, mode select, operator menu), touch with the mouse, English text; no game server: national / store battles off | update 28.02 (64-bit UE4, §6.3c): the payload as the game's `xinput1_3.dll`, cabinet serial and AMActivator, USIO board with sticks, Aime reader (COM1) and display (COM2) of `libamw.dll`, tablet touch panel, store network (netsh, adapters, ping), English `Game.locres` |
 | `sword-art-online-deep-explorer` | Sword Art Online Arcade - Deep Explorer | namcoes3 | works (user: 100%), online with the built-in game server and Aime cards; Japanese text | SAO134 (64-bit Unity, §6.3c): `wal-loader64`, bananatools' saohook (USIO, Aime reader and display, dongle, satellite, touch, IAuth), ARTEMiS' SAO server |
 | `mobile-suit-gundam-extreme-vs-2` | Mobile Suit Gundam Extreme Vs. 2 | namcoes3 | works (user: 100%), Banapassport cards, free play; Japanese text | 4.00 (64-bit Direct3D 12, §6.3c): `wal-loader64`, vkd3d-proton, LM + cabinet on the one-PC link, bananatools' exvs2hook / EXVS2-POC (dongle, NA-JV, bngrw, IAuth, patches), nue game server |
+| `mobile-suit-gundam-extreme-vs-2-xboost` | Mobile Suit Gundam Extreme Vs. 2 XBoost | namcoes3 | works (user: 100%), Banapassport cards, free play; Japanese text | 4.50 (64-bit Direct3D 12, §6.3c): as Extreme Vs. 2, 4.50 patches, LM / cabinet IPv6 through the link (`ipv6_as_ipv4`), rank matches in the nue server |
+| `mobile-suit-gundam-extreme-vs-2-overboost` | Mobile Suit Gundam Extreme Vs. 2 OverBoost | namcoes3 | works (user: 100%), Banapassport cards, free play; Japanese text | 4.80 (64-bit Direct3D 12, §6.3c): as XBoost, 4.80 patches, PC check (keyboards, hardware) passed, IAuth v3, AMActivator library, class matches and player levels in the nue server |
+| `mobile-suit-gundam-extreme-vs-2-infinite-boost` | Mobile Suit Gundam Extreme Vs. 2 Infinite Boost | namcoes3 | works (user: 100%), Banapassport cards, free play; Japanese text | 4.90 (64-bit Direct3D 12, §6.3c): as OverBoost, 4.90 patches, the dump's original Banapassport library, practice results in the nue server |
+| `taiko-no-tatsujin-nijiro-version` | Taiko no Tatsujin Nijiro Version | namcoes3 | works (user: 100%; boot online, card registration and load, songs played and scored, results saved), built-in game server with Banapassport cards, free play | 12.00 (64-bit Direct3D 12, §6.3c): USIO drums, WASAPI shared mode, dongle / updater / 22-1 / closing time patches |
 | `star-wars-battle-pod` | Star Wars Battle Pod - The Force Awakens | namcoes3 | boots (2026-10-06), not user-verified | 64-bit payload as the launcher's and the game's `hasp_windows_x64_100610.dll` (by ordinal, §6.3c): HASP serial, NA-JV board on COM3 (flight stick, throttle, trigger/weapon/view), USB key enumeration, projector check skipped, flat screen |
 | `wangan-midnight-maximum-tune-5` | Wangan Midnight Maximum Tune 5 | namcoes3 | works (user: game works; headless: cards, new player, car, race, save) | cabinet link across PCs (§6.8); `hasp_windows_x64_109906.dll` payload (§6.3c), JVS on COM3, emulated terminal, Banapass cards on COM4, built-in game server (wm5srv) |
 | `wangan-midnight-maximum-tune-5dx` | Wangan Midnight Maximum Tune 5DX | namcoes3 | works (user), full screen; cards and game server | cabinet link across PCs (§6.8); as `wangan-midnight-maximum-tune-5` with the 5DX version table and server schema |
@@ -10010,7 +10238,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `ultra-street-fighter-4` | Ultra Street Fighter 4 | nesica | works (user: 100%), opening video | key usf4, hide Microsoft dinput8 (blocks on raw HID devices), 6-button map |
 | `vampire-savior` | Vampire Savior: The Lord of Vampire | nesica | works (user) | NESYS on ("server not connected" when disabled) |
 | `yatagarasu` | Yatagarasu: Attack on Cataclysm | nesica | works (user: 100%), fullscreen with its side portraits, Japanese text | hide ReShade, `WAL_ANSI_CODEPAGE: 932`, language files with "MS Gothic" instead of "ＭＳ ゴシック" (`files`, fakejapanese: squares otherwise), picture drawn 854x480 in a 1280x720 back buffer and presented to 0,0 1280x720: `WAL_D3D9_WINDOWED_SIZE: 854x480` (also turns its fullscreen Reset windowed, drops the Present rectangles) in a screen-sized popup (`WAL_WINDOW_POPUP`, `WAL_WINDOW_SIZE: screen`) |
-| `hoshi-to-tsubasa-no-paradox` | Hoshi to Tsubasa no Paradox | nesica2 | works: NESiCA play (the loader's game server) and guest play; the touch screen drawn over the main picture, touched with the mouse (START or its button), shown / hidden with the pad's hotkey or Tab | `AcrGame-Win64-Shipping.exe` (Unreal 4.16, 64-bit) started by wal-loader; payload as `GALAXYIO.dll` (the two USB I/O boards, NESiCA reader); NESiCA hours, free play, the cabinet check and the game server (HTTP API + matching) from the payload; sub monitor window composed into the main one (Direct3D 11), Slate's place for it kept |
+| `hoshi-to-tsubasa-no-paradox` | Hoshi to Tsubasa no Paradox | nesica2 | works (user: 100%): NESiCA play (the loader's game server) and guest play; the touch screen drawn over the main picture, touched with the mouse (START or its button), shown / hidden with the pad's hotkey or Tab | `AcrGame-Win64-Shipping.exe` (Unreal 4.16, 64-bit) started by wal-loader; payload as `GALAXYIO.dll` (the two USB I/O boards, NESiCA reader); NESiCA hours, free play, the cabinet check and the game server (HTTP API + matching) from the payload; sub monitor window composed into the main one (Direct3D 11), Slate's place for it kept |
 | `magicians-dead` | Magician's Dead | nesica2 | works (user: 100%), NESiCA cards (new card registration, the loader's game server: profile and plays saved), tutorial and missions with computer players; Leap Motion hand from the right stick, the mouse or the touchpad | `BppGame-Win64-Shipping.exe` (Unreal 4.12, 64-bit) started by wal-loader; payload as `MAGIDEIO.dll` (I/O board, NESiCA reader) and `Leap.dll` (the Leap SDK 3.2 C++ API, a synthetic hand: shapes for the thumb flick, fist, L); grip controller = XInput pad; free play and NESiCA hours patched back (the dump's executable is another loader's build); game server `message.proto` (protobuf over TCP); no national matches |
 | `street-fighter-v` | Street Fighter V Type Arcade | nesica2 | works (user: 100%), NESiCA card (registration, play records saved), free play, arcade against the computer (one player per cabinet) | `StreetFighterV.exe` (Unreal 4, 64-bit) started by wal-loader; payload as `UIO_AMIC.dll` (Taito USB I/O: switches, EX buttons, coins, NESiCA reader); NESiCAxLive delivery paks from the dump's `Patch` folder at `C:\Patch`; `Culture=ja` written (Scaleform fonts); free play by the settings loader; card server XML (card, card_detail records, card_bdata) |
 | `million-arthur-arcana-blood` | Million Arthur Arcana Blood | nesica2 | works (user: 100%: training and story modes), NESiCA network connected | NxL2Core.dll replaced by the NESiCA payload (`nxl2.rs`: inputs, coins, settings, card), NESYS on with `ms`/`ss` in the certificate's server list (`WAL_NESICA_NESYS_HOST`), its HTTP card-service reads answered (`/root/match_conf`), native d3dx9_42 |
@@ -10138,10 +10366,10 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `super-monkey-ball-ticket-blitz` | Super Monkey Ball Ticket Blitz | ringedge | works (user: 100%) | RingWide (platform AAM) ticket game, trackball: `prjMonkey_tv_final.exe` (game.bat: `-noerror -fullscreen`, test menu `-t`); the executable's drive letter selects its mode (X: product: amLib, JVS, `SBVJ_Table.dat.product`; Z: development; else a PC build without I/O), patched to always X:; JVS with 20 outputs (it wants 16 at least: "JVSNode[0] does not satisfies function"); the trackball is DirectInput's system mouse (relative), the left stick / keyboard arrows added to it (`WAL_DINPUT_MOUSE_STICK`); its check for 2 mice in the raw input list (else error 1001) patched; the dump's exe is a 1920x1080 hack whose attract mode 2D stays at 1280x720 positions: the original 1280x720 restored (4 immediates), windowed in a screen-sized popup, 16:9; free play by default (amCreditInit returns -5, defaults) |
 | `lets-go-safari` | Let's Go Safari | ringedge | works (user: 100%) | RingWide (platform AAM) kids' driving game: `GameSampR_RingWide.exe` (test menu program `GameTestR_RingWide.exe`); JVS on COM4, the board 837-14895 in "FE MODE" (`WAL_TYPEX_JVS_IDENTIFIER`, 1 player x 22 switches, 20 outputs; else error 6402); amStorage on mxstorage 40114 (else a minute's wait, error 1001); region 04 (English; 08 Chinese; keychip and board), credit record; challenge file `SDAX_Table.dat` generated; course buttons 1-4 = JVS buttons 3-6 (pad A B X Y), wheel = HANDLE R / L (buttons 9 / 10), a rotary encoder pulsed while left / right are held (`WAL_TYPEX_JVS_PULSE`); no analog channel read |
 | `lady-luck` | Lady Luck | ringedge | works (user: 100%) | RingWide (platform AAM) medal slot machine satellite (game id SBXF), `App_Release.exe` alone (game.bat's `mbcom.exe`, the network medal bank, and `AimeReader.exe` not needed); 1280x1024 (DIP DF), region 01, credit record, challenge file `Data/amFile/SBXF_Table.dat`; its boards from `Data/script/game_conf.lua` (`IOBoardComPort` 3, `TouchPanelComPort` 1, `CPBoardComPort` 5; 0 = unused, debug): the I/O board on COM3 is Medal no Gunman's protocol with its own switches (`WAL_RINGEDGE_MEDAL_IO`, `satellite.rs`: selector panel / main door closed, reset key = service, transfer; medals counted by `66 0C`, coin = 10 medals), the control panel board on COM5 (`WAL_RINGEDGE_CP_BOARD`: buttons select 1-5, start, payout through command `81`), a 3M MicroTouch EX II on COM1 (`WAL_RINGEDGE_MICROTOUCH`, `microtouch.rs`: the mouse, its left button = b8; format tablet reports streamed through the serial layer's idle callback, Y up; the game's default calibration fits). A fresh backup shows error 3001 until the reset key (service) is turned. The game saves the I/O board's last command list in backup RAM and restores it at boot, then reads the `74` handshake reply against it (its checksum as a report: error 3105 at every boot once a payout saved the list): patched to restore it empty (`WAL_PATCHES` 0x2deac). Payout (b6) pays the medals out |
-| `sonic-dash-extreme` | Sonic Dash Extreme | seganu | headless tests (2026-11-08): attract, coins, start, character select, play, tickets dispensed during play and at the end, back to attract, test menu and back; not user-verified | Sega Nu SX (§6.3m): AMEX board devices, keychip driver, registry values, JVS with 24 outputs and the ticket dispenser (`WAL_TYPEX_JVS_TICKETS`), portrait window in the dump's bezel |
+| `sonic-dash-extreme` | Sonic Dash Extreme | seganu | works (user: 100%); headless tests (2026-11-08): attract, coins, start, character select, play, tickets dispensed during play and at the end, back to attract, test menu and back; not user-verified | Sega Nu SX (§6.3m): AMEX board devices, keychip driver, registry values, JVS with 24 outputs and the ticket dispenser (`WAL_TYPEX_JVS_TICKETS`), portrait window in the dump's bezel |
 | `luigis-mansion-arcade` | Luigi's Mansion Arcade | seganu | user (2026-11-08): "game is working perfect" (aim, start, play); headless tests: attract, coins, service, free play from a blank backup; user (2026-11-23): stage 3 plays (its stage select door, locked in this build, opened by a game patch) | Sega Nu (§6.3m), 64-bit: the Capcom protector's game started once unpacked (`WAL_SEGANU_UNPACK`), the I/O board on COM1 (guns, coins, switches; `WAL_SEGANU_LMAIO`), free play in the game's coin settings |
 | `project-diva-arcade-future-tone` | Hatsune Miku Project DIVA Arcade Future Tone | seganu | user (2026-11-16): "game working 100%" (picture, sound, play); headless tests: startup checks, attract (3D PVs), touch, new Aime card registration, a song played to its result (level up saved), next stage | Sega Nu (§6.3m), 64-bit OpenGL: NVIDIA assembly translated (NV_gpu_program5 parameter buffer emulated), Elo touch, TN32 Aime, touch slider, ARTEMiS' title server |
-| `mario-and-sonic-at-rio-2016-olympic-games` | Mario & Sonic at the Rio 2016 Olympic Games | alls | headless tests (2026-11-08): power-on test, attract, coins, mode / character / event select, 100m race to the result, test menu input test; user (2026-11-08): Aime name registration, two card sessions, the save kept | Nu 1.1 with amdaemon (§6.3l): AMEX board JVS in amdaemon (`WAL_ALLS_JVS`), LED board on COM12, levers layout, amRtc sync patch, Aime (837-15286) and the CTS game server (player names and saves kept) |
+| `mario-and-sonic-at-rio-2016-olympic-games` | Mario & Sonic at the Rio 2016 Olympic Games | alls | works (user); headless tests (2026-11-08): power-on test, attract, coins, mode / character / event select, 100m race to the result, test menu input test; user (2026-11-08): Aime name registration, two card sessions, the save kept | Nu 1.1 with amdaemon (§6.3l): AMEX board JVS in amdaemon (`WAL_ALLS_JVS`), LED board on COM12, levers layout, amRtc sync patch, Aime (837-15286) and the CTS game server (player names and saves kept) |
 | `initial-d-arcade-stage-zero` | Initial D ARCADE STAGE Zero | alls | user 100% (2026-11-10), English option user OK; headless tests: attract, guest story race, new Aime player (registration, team, car, race, saved), returning player loaded, test menu network test | Nu 1.1 with amdaemon (§6.3l), segatools idzhook reimplemented: AMEX JVS with the H shifter layout, FFB COM1, LED 15070 COM11, its store server (ServerBox) started with the payload, the IDZ game server (ARTEMiS + minime protocol), billing for Aime |
 | `initial-d-arcade-stage-zero-ver-2` | Initial D ARCADE STAGE Zero Ver.2 | alls | user 100% (2026-11-10), English; headless tests: guest race, new Aime player saved, returning player loaded | Version 2.30 (§6.3l): Ver.1's board and profile, the game server's 2.10 / 2.30 protocol (minime v016 + ARTEMiS + the game's own parser for the 2.30 profile) |
 | `chunithm-star` | CHUNITHM STAR | alls | user (2026-11-09): "working 100%" (Aime login, play, audio, touchpad slider); headless tests: power-on test, card registration, name entry, tutorial | Nu 1.1 without amdaemon (§6.3l, `WAL_ALLS_BOARD=chuni`): slider COM1, air sensors on JVS, LED boards COM10/11, Aime reader in aimeReaderHost, distribution server in the EEPROM, title server, billing TLS server, RTC privileges, WASAPI shared (CRI 24-in-32), windowed device, touchpad slider (`input.touch`) |
@@ -10159,7 +10387,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `wonderland-wars` | Wonderland Wars | alls | user (2026-11-13, desktop): boots, touchpad pen OK, guest play; headless: power-on and network tests, shader cache | Nu 1.1 without amdaemon (§6.3l, `WAL_ALLS_BOARD=wlw`): 3M touch COM1, 837-15312 pen board COM12, amVideo ordinals, Cg shader cache, server checks shortened; offline (no game server): guest only |
 | `chunithm-superstar` | CHUNITHM SUPERSTAR | alls | not running (2026-11-09): protected executables, amdaemon dies under Wine (direct system calls) | ALLS with amdaemon (§6.3l, `WAL_ALLS_BOARD=chusan`): profile, IO4 air sensors, slider, LED boards, title server ready |
 | `chunithm-new` | CHUNITHM NEW!! | alls | user (2026-11-16, desktop): "game working 100%" (mouse with red dot, menus, Aime card); headless: power-on from a fresh backup, card login, new player, tutorial with the slider; with SEGAguide's unpacked 2.02 executables (the dump's are protected) | ALLS with amdaemon (§6.3l, `WAL_ALLS_BOARD=chusan`): ALL.Net auth 1.0 (Auth V2 not emulable), ARTEMiS NEW title server (matching, Card Maker), cabinet group off in the backup and the game's defaults |
-| `ongeki` | O.N.G.E.K.I. | alls | headless tests (2026-11-15): power-on test, attract, new Aime player (registration, name entry, news, story chapter 0) | ALLS with amdaemon (§6.3l, `WAL_ALLS_BOARD=ongeki`): IO4 buttons and lever, LED 15093-06 COM3 and VFD COM2 (Mono DllImports), backup factory settings fixed (group OFF, lever range), ARTEMiS title server in amdaemon (`{allnet}` URI), Mono clock, mu3.ini IgnoreError (no QR cameras) |
+| `ongeki` | O.N.G.E.K.I. | alls | works (user: 100%); headless tests (2026-11-15): power-on test, attract, new Aime player (registration, name entry, news, story chapter 0) | ALLS with amdaemon (§6.3l, `WAL_ALLS_BOARD=ongeki`): IO4 buttons and lever, LED 15093-06 COM3 and VFD COM2 (Mono DllImports), backup factory settings fixed (group OFF, lever range), ARTEMiS title server in amdaemon (`{allnet}` URI), Mono clock, mu3.ini IgnoreError (no QR cameras) |
 | `ongeki-plus` | O.N.G.E.K.I. PLUS | alls | headless tests (2026-11-15): power-on, new Aime player, story, tutorial song (55-60 FPS) | `ongeki`'s (§6.3l), version 1.05: its newer amdaemon's Sleep(0) patch, title URI /SDDT/105/ |
 | `ongeki-summer` | O.N.G.E.K.I. SUMMER | alls | headless tests (2026-11-15): power-on, new Aime player, story, tutorial song (57-60 FPS) | `ongeki`'s (§6.3l), version 1.10: the same amdaemon patch as PLUS, title URI /SDDT/110/ |
 | `ongeki-bright-memory` | O.N.G.E.K.I. bright MEMORY | alls | headless tests (2026-11-16, dump 1.45): boot, title server (data 1.45.00, options A001-A028), new Aime player (name entry, login bonus, story, tutorial song) to the save | `ongeki`'s (§6.3l): packed images, SEGAguide's unpacked 1.45 set and ICFs, Sleep patch +0x26fd, title URI /SDDT/145/ |
@@ -10187,15 +10415,15 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `daytona-championship-usa` | Daytona Championship USA | europar | works (user: 100%); the manual gearbox not engaged (the race in automatic); cabinet link across PCs | cabinet link across PCs (§6.8); `Daytona/Daytona.exe` (the dump's original `bkp.exe`), wal-loader: fake DirectInput "SEGA IO Controller" (wheel, gas, brake, start, shift up/down, H gears, views), the Sega Shell over TCP 18888 (credits, free play, security answers), InpWrapper force feedback, Wine's qcap disabled (heap corruption), a borderless window of the screen's size |
 | `daytona-championship-usa-new-season-edition` | Daytona Championship USA New Season Edition | europar | works (user: 100%); the manual gearbox not engaged (the race in automatic); cabinet link across PCs | cabinet link across PCs (§6.8); `Sega/Daytona/Daytona.exe`, as the first edition; the shell's cabinet SKU (else NETWORK DISCOVERY) |
 | `men-in-black` | Men In Black | europar | works (headless test: attract, coins and free play, both players, guns aimed and shooting; user played on the desktop) | `MIB.exe` (Unity 2020 Mono, 64-bit), wal-loader64: Unity's input functions answered with the guns, the shell over TCP 18888 (credits, free play, security answers), `ShellData` settings from the profile, no lamp board |
-| `mission-impossible-arcade` | Mission: Impossible Arcade | europar | works (headless test: attract, coins and free play, both players, guns aimed, both triggers shooting in a mission, mission 3 and a later stage chosen) | `Sega/MissionImpossible/MissionImpossible.exe` (Unity 2018.4 Mono, 64-bit), wal-loader64: Unity's joystick keys and axes answered with the guns (two triggers each), the shell over TCP 18888 ("MIG": credits, free play, security answers), `ShellData.ini` from the profile, every mission and stage selectable (option), Sinden cameras hidden from the lobby photo |
+| `mission-impossible-arcade` | Mission: Impossible Arcade | europar | works (user: 100%; headless test: attract, coins and free play, both players, guns aimed, both triggers shooting in a mission, mission 3 and a later stage chosen) | `Sega/MissionImpossible/MissionImpossible.exe` (Unity 2018.4 Mono, 64-bit), wal-loader64: Unity's joystick keys and axes answered with the guns (two triggers each), the shell over TCP 18888 ("MIG": credits, free play, security answers), `ShellData.ini` from the profile, every mission and stage selectable (option), Sinden cameras hidden from the lobby photo |
 | `nobiteke-byon-byon` | Nobiteke! Byon Byon Daisakusen | konami | works (user: 100%) | `bin/byy.exe ..\ ..\` (§6.3h), `libacio.dll` replaced: HBHI board (switches, coins, two positional guns scaled onto the default calibration, security plugs), ICCA card reader, cabinet IP setup answered, e-Amusement offline (local mode), picture at the screen resolution in a borderless window |
-| `gashaaaan` | Gashaaaan | konami | works (headless test) | `bin/ballshooting.exe` (§6.3h), `iob.dll` replaced: I/O board (buttons, coins, ball supply, plugs), ballio's camera board answered (ball hits from the guns), the two overlapping screens shown as one picture, E:/F: save drives, OpenGL crosshairs |
+| `gashaaaan` | Gashaaaan | konami | works (user: 100%; headless test) | `bin/ballshooting.exe` (§6.3h), `iob.dll` replaced: I/O board (buttons, coins, ball supply, plugs), ballio's camera board answered (ball hits from the guns), the two overlapping screens shown as one picture, E:/F: save drives, OpenGL crosshairs |
 | `gashaaaan-refill` | Gashaaaan Refill! | konami | works (user: 100%) | `IG2/exec_root/gasya.exe` (§6.3h), `libbms.dll` replaced: BM-System (credits, e-Amusement offline), ig2ACLib's boards without hardware and its inputs answered (buttons, coins, ball hits from the guns), two screens in one window, E:/F: save drives, crosshairs |
 | `otomedius` | Otomedius | konami | works (user: 100%) | `otomedius.exe` (§6.3h), `libacio.dll` replaced: PJEI board (stick, buttons, coins, security plug), card reader, the libbms imports (BM-System, e-Amusement offline) and libtouchpanel imports (touch screen from the mouse, fitted to the 5:4 picture) answered, missing `ChkSum.bin` data check passed, E:/F: save drives |
 | `winning-eleven-2008` | Winning Eleven 2008 | konami | works (user: 100%), e-Amusement cards (loader's server) | `HCK/bin/game.exe` (§6.3h), `libacio.dll` replaced: PJEI board (arcade stick, buttons A-F), PS2 pad port, card reader, the libtouchpanel imports answered (touched only on the PIN screen), security plug of a player cabinet, the payload passed by the ROM check, `GetAdaptersInfo` fitted to the game's buffer, Realtek equalizer answered, Live Monitor off, fake e-Amusement server (services host, its own modules: player records, login, PIN touched), or e-Amusement off, D: (exe and sound.dll) to the dump root |
 | `gti-club-supermini-festa` | GTI Club: Supermini Festa! | konami | works (user: 100%) | cabinet link across PCs (§6.8); `gti3.exe` (§6.3h), `libacio.dll` replaced: HBHI board (switches, coin stock, security plug), card reader; `dllibacio.dll` loads the payload: HGTH board (wheel and pedals scaled onto the game's calibration, motor torque and vibration as force feedback); boot calibration check passed, C: the only drive (boot time), wined3d |
 | `winning-eleven-2012` | Winning Eleven 2012 | konami | works (user: 100%); e-Amusement cards (login, new player, match; save at a game's end not verified yet) | `contents/modules/weac12_bootstrap_release.dll` run by `wal-avs-boot.exe` (§6.3h, AVS 2.13 names, 30 MB heaps), region `WAL_KONAMI_DEST` (`A`: the product code `KCK-002` answered, English data); `libacio.dll` replaced: PJEI board, PS2 and PS3 pad ports, card reader; touch screen (serial panel in screen pixels, or the Japanese USB one and its COM1 LCD monitor) from the mouse, red pointer; e-Amusement (network on, PIN on the shuffled keypad, `easrv/kck.rs`, missing values read 0 at login) |
-| `bishi-bashi-channel` | Bishi Bashi Channel | konami | works (headless: attract, a 1P game) | `contents/modules/bsch.dll` run by `wal-avs-boot64.exe` (§6.3h, AVS2 2.17, 64-bit); `libacio.dll` + `libacio_pix.dll` replaced: BMPU and PIX boards (4 players: R/G/B buttons, disks), card reader, LCD, kbt.dll answered; e-amusement off, network check skipped; exclusive WASAPI played shared |
+| `bishi-bashi-channel` | Bishi Bashi Channel | konami | works (user: 100%; headless: attract, a 1P game) | `contents/modules/bsch.dll` run by `wal-avs-boot64.exe` (§6.3h, AVS2 2.17, 64-bit); `libacio.dll` + `libacio_pix.dll` replaced: BMPU and PIX boards (4 players: R/G/B buttons, disks), card reader, LCD, kbt.dll answered; e-amusement off, network check skipped; exclusive WASAPI played shared |
 | `the-bishi-bashi` | The Bishi Bashi | konami | works (user: 100%) | `launcher.exe` (§6.3h), `libacio.dll` replaced: HBHI board (3 players: red, green, blue, yellow buttons; player 3 on the analog channels), card reader, the libbms imports (BM-System offline); clock check skipped |
 | `dance-dance-revolution-2013` | Dance Dance Revolution 2013 | konami | works (user: 100%), e-Amusement cards (loader's server) | `modules/mdxja_945.dll` run by `wal-avs-boot.exe` (§6.3h, AVS 2.15.8), payload loaded after it: P3IO (inputs, ACIO card readers, lights), FOOT / SATE / USBMEM serial boards, security plug signed for MDX, kbt dongles, codecs registered; P4IO + MDXF for hm65 |
 | `yugioh-duel-terminal-6` | Yu-Gi-Oh! 5D's Duel Terminal 6 | konami | works (user: 100%) | `contents/exe/game.exe`, payload as libacio.dll: HBHI board + card dispenser, Pentel touch panel (COM1, libpenteltp's nopped edge jumps restored), default calibration, blank camera, red touch pointer |
@@ -10225,7 +10453,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `zombie-crisis` | Zombie Crisis | arcadepc | user 100% (2026-10-26), 2 guns | SpiderZSoft (Unreal Engine 4.25, 64-bit, §6.3i): rebuilt dump; the payload is its `GamePort.dll` (`GetInstance`'s object); calibration identity in the dump's `uiback.sav` |
 | `bullseye-crack-shot` | Bullseye Crack Shot | arcadepc | user 100%, 1 gun | UDC's portrait game (Unity 2019.4, 64-bit, encrypted IL decrypted by its runtime, §6.3i): no board left in the dump: the payload plays its keyboard and mouse mode with the gun (`post_mouse`, `GetCursorPos`); 1080x1920 desktop, `Screen.SetResolution` full screen on it (UI effects at 1080-wide pixels), bezel, crosshair |
 | `hot-shots-fire-rescue` | Hot Shots Fire Rescue | arcadepc | user 100% (2026-10-26), 4 water cannons | Dacheng's UAF framework (Unity 2019.2 IL2CPP, 32-bit, §6.3i): rebuilt dump; the payload emulates the `io_board.dll` IO board and the SuperDog (`api_dsp_windows.dll`) through `GameAssembly.dll`'s `GetProcAddress`, `MoveGunController` jumped to the payload's (each cannon's place) |
-| `frenzy-express` | Frenzy Express | arcadepc | user 100% (2026-11-02) | Uniana (OpenGL, 32-bit, §6.3i): the payload is its `xio.dll` (`XIO` class, exported input bytes); pedals pushed by turns from one button or the accelerator; needs the runner's `winedmo-parser-rewind-after-eos` (music loop hang) |
+| `frenzy-express` | Frenzy Express | arcadepc | user 100% (2026-11-02); force feedback not felt on a wheel | Uniana (OpenGL, 32-bit, §6.3i): the payload is its `xio.dll` (`XIO` class, exported input bytes); pedals pushed by turns from one button or the accelerator; handlebar motor and vibration as force feedback; needs the runner's `winedmo-parser-rewind-after-eos` (music loop hang) |
 | `hog-wild` | Hog Wild | arcadepc | user 100% (2026-11-05) | Uniana (Direct3D 8, 32-bit, §6.3i): the payload is its `Interface.dll` (the original `CInterface` library forwarded, its parallel port board emulated: buttons, handle ADC); patches: the boot's volume serial check skipped (hung in Wine), the menus' handle reading restored; 4:3 window, black sides; no force feedback |
 | `space-warp-66` | Space Warp 66 | arcadepc | user 100% (2026-11-06), 1 spinner, bezel | Touchmagix (Unity 2019.3, Mono, 64-bit, OpenGL, §6.3i): the payload (`xinput1_3.dll`) emulates its two serial boards and answers its Linux commands; the spinner is the mouse, left stick or left / right; 9:16 window at the screen's height, the dump's bezel |
 | `pigs-might-fly` | Pigs Might Fly | arcadepc | user 100% (2026-11-06) | Gamewax (Direct3D 9, 32-bit, §6.3i): exe below the dump root (`.windowsloader`); the payload (`wal-loader`) is its USB board (vendor 0x1043), the game run without its Shell (`SHELLENABLE=0`, `/h=1`); upright portrait picture in the dump's bezel; no tickets paid; no operator menu |
@@ -10251,10 +10479,10 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `tomb-raider` | Tomb Raider | adrenaline | user 100% (2026-11-03), 4 guns (Sixense trackers emulated), operator settings saved | Adrenaline's gun game (Unity 2017.2, 64-bit, §6.3k): Rabbids Hollywood's Sixense trackers, Kaboom Adrio board and Matrix dongle; the trigger on the board's player button 2, the tracker's button reloads; Wine's `winhttp` |
 | `drakon-realm-keepers` | Drakon: Realm Keepers | adrenaline | user 100% (2026-11-03), 2 turrets | Sarbakan's turret game (Unity 2021.3 IL2CPP, 64-bit, §6.3k): `InputsManager.Update` and Unity's key functions replaced through IL2CPP's API (the guns, the cabinet's keys), Matrix dongle, no serial port, WiFi stubbed |
 | `rampage` | Rampage | adrenaline | user 100% (2026-11-02), 3 players | Adrenaline's 3-player monster game (Unity 2017.2, 64-bit, §6.3k): the payload (`xinput1_3.dll`) emulates its Kaboom Adrio board (joysticks, attack buttons on the keypad, callbacks from a Mono-attached thread) and Matrix dongle |
-| `hot-wheels-kings-of-the-road` | Hot Wheels: Kings of the Road | adrenaline | works headless (2026-11-02), 4 of 6 seats | Adrenaline's six-seat driving game (Unity 2018.3, 64-bit, §6.3k): the payload (`xinput1_3.dll`) emulates its three Kaboom Adrio Hot Wheels boards (wheels, pedals, coins, callbacks from a Mono-attached thread) and Matrix dongle; Wine's `winhttp` (no third-party patch) |
-| `need-for-speed-heat-takedown` | Need for Speed Heat Takedown | adrenaline | user 100% (2026-11-03), 1 wheel, force feedback, render scale | Sarbakan's driving game (Unity 2021.2, Mono, 64-bit, §6.3k): the payload (`xinput1_3.dll`) emulates its steering board on COM3 (Mono's `SerialPort`: the port listed in the registry, the wheel, pedals, nitro, keypad, coins; the car info played as force feedback) and Matrix dongle; its seat shaker output (Wwise `SystemButt`, the race-long rumble on the speakers) not added unless `WAL_NFS_BUTTKICKER=1`; Wine's `winhttp` (no third-party patch) |
+| `hot-wheels-kings-of-the-road` | Hot Wheels: Kings of the Road | adrenaline | works (user: 100%; headless 2026-11-02), 4 of 6 seats | Adrenaline's six-seat driving game (Unity 2018.3, 64-bit, §6.3k): the payload (`xinput1_3.dll`) emulates its three Kaboom Adrio Hot Wheels boards (wheels, pedals, coins, callbacks from a Mono-attached thread) and Matrix dongle; Wine's `winhttp` (no third-party patch) |
+| `need-for-speed-heat-takedown` | Need for Speed Heat Takedown | adrenaline | user 100% (2026-11-03), 1 wheel, force feedback, render scale | Sarbakan's driving game (Unity 2021.2, Mono, 64-bit, §6.3k): the payload (`xinput1_3.dll`) emulates its steering board on COM3 (Mono's `SerialPort`: the port listed in the registry, the wheel, pedals, nitro, keypad, coins; the car info played as force feedback) and Matrix dongle; its seat shaker output (Wwise `SystemButt`, the race-long rumble on the speakers) not added unless `WAL_NFS_BUTTKICKER=1`; its sound +`WAL_NFS_GAIN` dB (18: Wwise `SetOutputVolume` on its outputs, the mix made for the cabinet's amplifier with the Master bus at -24.8 dB) and the operator volumes (`MenuOp_GameVol` / `MenuOp_AttractVol`) at their top step; Wine's `winhttp` (no third-party patch) |
 | `hot-wheels-victory-lap` | Hot Wheels: Victory Lap | adrenaline | user 100% (2026-11-04), 1 wheel, force feedback | Sarbakan's driving game (Unity 6 IL2CPP, 64-bit, §6.3k): NFS Heat Takedown's steering board on COM3 through the game's `RS_232_DLL.dll` (the payload's), Matrix dongle, webcam pictures off; Wine's `winhttp` (no third-party patch) |
-| `infinity-blade-fx` | Infinity Blade FX | adrenaline | works headless (2026-11-03: coins, start, fight, gun swipes, shield, dodges), 1 player | Adrenaline's touch screen sword game (Unreal Engine 3, 32-bit, §6.3k): the payload (`xinput1_3.dll`, imported by the game) hooks its PQ Labs client and Matrix dongle imports, answers its built-in Kaboom board on the serial port; gun swipe gain option; engine ini without joysticks, Direct3D 9 |
+| `infinity-blade-fx` | Infinity Blade FX | adrenaline | works (user: 100%; headless 2026-11-03: coins, start, fight, gun swipes, shield, dodges), 1 player | Adrenaline's touch screen sword game (Unreal Engine 3, 32-bit, §6.3k): the payload (`xinput1_3.dll`, imported by the game) hooks its PQ Labs client and Matrix dongle imports, answers its built-in Kaboom board on the serial port; gun swipe gain option; engine ini without joysticks, Direct3D 9 |
 | `fruit-ninja-fx` | Fruit Ninja FX | adrenaline | user 100% (2026-11-05), gun slices, decrypted executable | Fruit Ninja FX 2's hardware path (§6.3k) on the dump's `FruitNinja.decrypted.exe` (the Matrix envelope removed, FRUIT-NINJA-FX-DECRYPTION.md): PQ Labs client and built-in Kaboom board; no dongle or figurine portal imports |
 | `fruit-ninja-fx2` | Fruit Ninja FX 2 | adrenaline | user 100% (2026-11-04), gun slices | Halfbrick's touch screen game (native, 32-bit, §6.3k): Infinity Blade FX's PQ Labs client, Matrix ordinals and built-in Kaboom board (version command 24); each gun pull draws a slice (`WAL_GUN_SLICE` option); figurine portal without a reader; heap slack for its scaler; ReShade hidden |
 | `jetpack-joyride-arcade` | Jetpack Joyride Arcade | adrenaline | user 100% (2026-11-04), 1 player | Adrenaline's one-button game (Halfbrick's native engine, 32-bit, §6.3k): the dump's unwrapped `mgjp_standalone.exe` (the original is in the Matrix dongle's envelope), run in `C:\Joyride\DataPC` (saves in the dump's `Saves`); the payload (wal-loader) hooks its dongle imports and its `GetProcAddress` for `KaboomComDll.dll` (keypad and coin callbacks), the removed `InitLib` call patched back |
@@ -10310,7 +10538,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `house-of-the-dead-overkill` | The House of the Dead: Overkill | arcadepc | user 100% (2026-11-10), 2 guns | The Typing of the Dead: Overkill's Steam build (BlitzTech, Direct3D 9, 32-bit, §6.3i, board `hotdo`), with gbe_fork's `steam_api.dll` and `steam_settings\` (the game's interface versions): Overkill's menu opened at start (the Typing of the Dead's menu clicked behind a black screen); player 1's gun is the mouse (`GetCursorPos`, DirectInput's system mouse and keyboard); player 2 is a fake online player inside the same game (`hotdo_peer.rs`: Multi Player, Search for online player, Ready), the host running its score, health, reload and weapons; d-pad weapon switch, gun shop cash kept, every level and game mode unlocked (Director's Cut) |
 | `left-4-dead-survivors` | Left 4 Dead: Survivors | nesica | user 100% (2026-11-16), NESiCA card (new player, CPU play), mouse and pad | Type X3 Source engine (§6.2): `bin\inputsystem.dll` loads the payload; Type X3 reader security and commands, FastIO hub/universal board registers, HID mouse and winmm grip emulated, the gun's mouse from the sticks or the mouse (menus point and click), `+arcade_NESiCA_Accept 1`, getCardInfo record for a new card, lobby server answered with no rooms |
 | `groove-coaster-2` | Groove Coaster 2: Heavenly Festival | nesica | user 100% (2026-11-16), boosters, NESiCA card (registration, saves), free play | Type X3 portrait rhythm game (§6.2): windowed 9:16 with black bezel, GetAdaptersInfo MAC for the LAN link, update downloader answered (NESYS thread deadlock under Wine), Type X3 reader with C:\TypeXZEROTemp.dat, the boosters on FastIO, free play patch, Groove Coaster card server (registration, player, song records, settings) |
-| `puzzle-and-dragons-battle-tournament` | Puzzle & Dragons Battle Tournament | nesica | headless (2026-11-23): NESiCA play (registration, saves, returning card), story battles, gacha, free play, test menu; user: free play, red dot | Type X3 touch puzzle game (§6.2): Windows touches (`wmtouch.rs`: digitizer, WM_TOUCH from the mouse / gun / touchpad), SELECT on FastIO 0x08, coin counters, Type X3 reader, free play byte of the play settings kept on; NESYS HTTPS requests (0x26 / 0x27) to its title server (`puzzledragons_server.rs`), NESiCA registration and JSON card saves, Alive.txt answer |
+| `puzzle-and-dragons-battle-tournament` | Puzzle & Dragons Battle Tournament | nesica | works (user: 100%); headless (2026-11-23): NESiCA play (registration, saves, returning card), story battles, gacha, free play, test menu; user: free play, red dot | Type X3 touch puzzle game (§6.2): Windows touches (`wmtouch.rs`: digitizer, WM_TOUCH from the mouse / gun / touchpad), SELECT on FastIO 0x08, coin counters, Type X3 reader, free play byte of the play settings kept on; NESYS HTTPS requests (0x26 / 0x27) to its title server (`puzzledragons_server.rs`), NESiCA registration and JSON card saves, Alive.txt answer |
 | `gunslinger-stratos-2` | Gunslinger Stratos 2 | nesica | user 100% (2026-11-17), G devices, two lightguns, free play, intro and attract movies; NESiCA play unavailable (no game server) | Type X3 64-bit twin-gun game (§6.2): x86_64 iDmacDrv64.dll, the two 2D sensor boards on COM1/COM3 (aim, triggers), levers and buttons on FastIO, two lightguns, reader bus reset fix, time mode kept off for free play, movies through GE quartz/msrle32 fixes (0123-0125) |
 | `gunslinger-stratos-3` | Gunslinger Stratos 3 | nesica | works (headless tests: first boot G device setup, test menu, attract with its movies, free play, guest play into a mission); NESiCA play and voice chat unavailable (no game servers) | Gunslinger Stratos 2's cabinet (§6.2): the same G devices and FastIO, the headset amplifier on COM4 emulated, the sound engine's "スピーカー" device name match patched (sound device error 10000008), the voice chat HUD skipped (no server: red box), free play in its settings object (+0x100) |
 | `love-live-school-idol-festival-after-school-activity-next-stage` | Love Live! School Idol Festival ~after school ACTIVITY~ Next Stage | nesica | works (headless tests: test menu and I/O tests, free play, guest play, NESiCA play with the payload's title server: registration, a credit of two songs saved, returning card) | the WinUSB I/O board (buttons, coins, NESiCA reader), the watchdog on COM2, free play in its settings block, the title server (LLServer port: RSA basicinfo with the game's key replaced, AES /game), NESYS card select 16-byte id (§6.2) |
@@ -10328,8 +10556,8 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `red-gun` | Red Gun | arcadepc | user 100% (2026-11-22), 1 gun | Unity 4 mobile shooter in a PC light gun repack (§6.3i, board `redgun`): the repack's `RGDesktopInput` user32 imports answered with the gun (trigger, b2 / off-screen shot = cover), crosshair, repack launcher / scripts removed from the dump |
 | `project-diva-arcade` | Hatsune Miku Project DIVA Arcade | ringedge | user 100% (2026-11-15, desktop) | RingEdge 2 (§6.3d), SBTY 6.00.01, OpenGL: NVIDIA assembly translated for Mesa, touch panel and pointer, lamp control board (`WAL_RINGEDGE_DIVA_LAMP`), free play, open all day (closing time), automatic card after start or a touch; Y: a folder of its own (the game formats it) |
 | `border-break-scramble` | Border Break Scramble | ringedge2 | user (2026-11-15): "working 100% excluding online mode" | RingEdge 2 NRS engine (§6.3d), SBVA 4.5.0, OpenGL: its NV_gpu_program4 shaders translated, JVS left grip and move stick, raw input aim mouse listed, the mouse or stick as touch pointer (red dot), free play, the extended image's markers |
-| `shining-force-cross-raid` | Shining Force Cross Raid | ringedge | headless tests (2026-11-19): IC card in files, free play tickets, a scenario quest to its end (card saved), input test; user: works on the desktop (2026-11-19) | RingEdge (§6.3d), SBVB 1.05, Project DIVA Arcade's engine (OpenGL, NVIDIA programs translated): its title server (`sfcserver.rs`, binary structures zlib packed, the card's data handed back), the development IC card in files (card input = its Delete key, a blank card created), CTR-251500 touch panel and pointer, JVS stick and buttons, ALL.Net and billing, free play, open all day |
-| `shining-force-cross-elysion` | Shining Force Cross Elysion | ringedge | headless tests (2026-11-19): IC card in files, free play GP, a scenario quest to its end (card saved); user: works on the desktop (2026-11-19) | Raid's profile and title server (§6.3d), Ver.C 2.06: its own protocol (22 commands), card format and addresses |
+| `shining-force-cross-raid` | Shining Force Cross Raid | ringedge | works (user: 100%); headless tests (2026-11-19): IC card in files, free play tickets, a scenario quest to its end (card saved), input test; user: works on the desktop (2026-11-19) | RingEdge (§6.3d), SBVB 1.05, Project DIVA Arcade's engine (OpenGL, NVIDIA programs translated): its title server (`sfcserver.rs`, binary structures zlib packed, the card's data handed back), the development IC card in files (card input = its Delete key, a blank card created), CTR-251500 touch panel and pointer, JVS stick and buttons, ALL.Net and billing, free play, open all day |
+| `shining-force-cross-elysion` | Shining Force Cross Elysion | ringedge | works (user: 100%); headless tests (2026-11-19): IC card in files, free play GP, a scenario quest to its end (card saved); user: works on the desktop (2026-11-19) | Raid's profile and title server (§6.3d), Ver.C 2.06: its own protocol (22 commands), card format and addresses |
 | `shining-force-cross` | Shining Force Cross | ringedge | headless tests (2026-11-25): boot, free play, new IC card registered, card read and written at a game's start, scenario quest to its end; open: ERROR 8103 after a game's end (ALPB's end credit never finalized), no save at the end | Raid's profile and title server (§6.3d), SBRT 1.03 (2009): its own protocol (12 commands, not packed), card format (`0x7212BC`, the game's own blank card) and addresses, keychip play limit upload |
 | `maimai-green` | maimai GreeN | ringedge | headless tests (2026-11-20): offline, guest play, test menu; user test pending | Chinese edition SBYC 1.01.00, `maimai_dump_.exe` (unpacked), amLib in the game: system, JVS, touch sensors (COM3) and LED boards emulated in the game's process (`WAL_RINGEDGE_MAIMAI`), the two portrait screens side by side (2160x1920) |
 | `maimai-finale` | maimai FiNALE | ringedge | user: perfect (2026-11-22, desktop); online (ARTEMiS), both players' Aime cards | SDEY 1.99B, `maimai_dump_.exe` (unpacked), as `maimai-green` plus the touch controller streaming from the start, player 2's Aime reader on COM2 (`WAL_AIME_READER_2P`), the card touched after the entry button |

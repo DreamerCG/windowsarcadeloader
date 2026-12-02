@@ -260,6 +260,7 @@ impl Drop for PresentingGuard {
 unsafe fn overlay_reset(dev: P) {
     border_reset();
     letterbox_reset();
+    crate::rotate_d3d9::reset();
     let f = OVERLAY_RESET.load(Ordering::Relaxed);
     if f != 0 {
         let f: unsafe fn(P) = unsafe { std::mem::transmute(f) };
@@ -568,6 +569,7 @@ unsafe extern "system" fn create_device_ex(d3d: P, adapter: u32, kind: u32, wind
         unsafe { std::mem::transmute(ORIG_CREATE_DEVICE_EX.load(Ordering::Relaxed)) };
     FOCUS_WINDOW.store(window as usize, Ordering::Relaxed);
     unsafe { override_size(params) };
+    unsafe { crate::rotate_d3d9::prepare(params, window) };
     let mut fallback = DisplayModeEx::default();
     let mode = unsafe { fullscreen_mode(params, mode, &mut fallback) };
     let hr = unsafe { orig(d3d, adapter, kind, window, flags, params, mode, out) };
@@ -594,6 +596,10 @@ unsafe extern "system" fn present_ex(dev: P, src: P, dst: P, window: P, dirty: P
     }
     let orig: unsafe extern "system" fn(P, P, P, P, P, u32) -> HRESULT = unsafe { std::mem::transmute(ORIG_PRESENT_EX.load(Ordering::Relaxed)) };
     if let Some(chain) = composed {
+        return unsafe { present_overlay(dev, chain) };
+    }
+    // `WAL_ROTATE`: the picture turned in a screen-sized swap chain of its own
+    if let Some(chain) = unsafe { crate::rotate_d3d9::compose(dev, window, DEVICE_WINDOW.load(Ordering::Relaxed) as P) } {
         return unsafe { present_overlay(dev, chain) };
     }
     if dst.is_null()
@@ -641,6 +647,7 @@ unsafe fn fullscreen_mode(params: P, mode: P, fallback: &mut DisplayModeEx) -> P
 unsafe extern "system" fn reset_ex(dev: P, params: P, mode: P) -> HRESULT {
     unsafe { overlay_reset(dev) };
     unsafe { override_size(params) };
+    unsafe { crate::rotate_d3d9::prepare(params, FOCUS_WINDOW.load(Ordering::Relaxed) as P) };
     let mut fallback = DisplayModeEx::default();
     let mode = unsafe { fullscreen_mode(params, mode, &mut fallback) };
     let orig: unsafe extern "system" fn(P, P, P) -> HRESULT = unsafe { std::mem::transmute(ORIG_RESET_EX.load(Ordering::Relaxed)) };
@@ -800,6 +807,7 @@ unsafe fn cover_screen(hwnd: P) {
 unsafe extern "system" fn reset(dev: P, params: P) -> HRESULT {
     unsafe { overlay_reset(dev) };
     unsafe { override_size(params) };
+    unsafe { crate::rotate_d3d9::prepare(params, FOCUS_WINDOW.load(Ordering::Relaxed) as P) };
     let orig: unsafe extern "system" fn(P, P) -> HRESULT = unsafe { std::mem::transmute(ORIG_RESET.load(Ordering::Relaxed)) };
     let hr = unsafe { orig(dev, params) };
     if hr != 0 {
@@ -954,6 +962,7 @@ unsafe extern "system" fn create_device(d3d: P, adapter: u32, kind: u32, window:
     let flags = if MULTITHREADED.load(Ordering::Relaxed) { flags | 0x4 } else { flags };
     FOCUS_WINDOW.store(window as usize, Ordering::Relaxed);
     unsafe { override_size(params) };
+    unsafe { crate::rotate_d3d9::prepare(params, window) };
     let mut hr = unsafe { orig(d3d, adapter, kind, window, flags, params, out) };
     if hr < 0 {
         unsafe { log_failure(hr, params, flags) };
@@ -1115,6 +1124,10 @@ unsafe extern "system" fn present(dev: P, src: P, dst: P, window: P, dirty: P) -
     }
     let orig: unsafe extern "system" fn(P, P, P, P, P) -> HRESULT = unsafe { std::mem::transmute(ORIG_PRESENT.load(Ordering::Relaxed)) };
     if let Some(chain) = composed {
+        return unsafe { present_overlay(dev, chain) };
+    }
+    // `WAL_ROTATE`: the picture turned in a screen-sized swap chain of its own
+    if let Some(chain) = unsafe { crate::rotate_d3d9::compose(dev, window, DEVICE_WINDOW.load(Ordering::Relaxed) as P) } {
         return unsafe { present_overlay(dev, chain) };
     }
     if dst.is_null()
@@ -1682,6 +1695,7 @@ mod d3d8 {
             unsafe { std::mem::transmute(ORIG_CREATE_DEVICE.load(Ordering::Relaxed)) };
         super::FOCUS_WINDOW.store(window as usize, Ordering::Relaxed);
         unsafe { override_size_at(params, WINDOWED) };
+        unsafe { crate::rotate_d3d8::prepare(params, window) };
         let mut hr = unsafe { orig(d3d, adapter, kind, window, flags, params, out) };
         if hr < 0 && unsafe { super::fullscreen_fallback(hr, params, WINDOWED, 6, window) } {
             hr = unsafe { orig(d3d, adapter, kind, window, flags, params, out) };
@@ -1717,7 +1731,9 @@ mod d3d8 {
 
     unsafe extern "system" fn reset(dev: P, params: P) -> HRESULT {
         crate::border_d3d8::reset();
+        crate::rotate_d3d8::reset();
         unsafe { override_size_at(params, WINDOWED) };
+        unsafe { crate::rotate_d3d8::prepare(params, super::FOCUS_WINDOW.load(Ordering::Relaxed) as P) };
         let orig: unsafe extern "system" fn(P, P) -> HRESULT = unsafe { std::mem::transmute(ORIG_RESET.load(Ordering::Relaxed)) };
         unsafe { orig(dev, params) }
     }
@@ -1732,6 +1748,10 @@ mod d3d8 {
             if let Err(e) = unsafe { capture(dev, &path) } {
                 log!("screenshot: {path}: {e}");
             }
+        }
+        // `WAL_ROTATE`: the picture turned in a screen-sized swap chain of its own
+        if let Some(hr) = unsafe { crate::rotate_d3d8::present(dev, window, super::DEVICE_WINDOW.load(Ordering::Relaxed) as P) } {
+            return hr;
         }
         let orig: unsafe extern "system" fn(P, P, P, P, P) -> HRESULT = unsafe { std::mem::transmute(ORIG_PRESENT.load(Ordering::Relaxed)) };
         // as Direct3D 9's: the windowed size's rectangles dropped, the picture presented to the

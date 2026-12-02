@@ -50,6 +50,12 @@ pub mod border;
 mod border_d3d11;
 #[cfg(windows)]
 mod border_d3d8;
+#[cfg(windows)]
+pub mod rotate;
+#[cfg(windows)]
+pub mod rotate_d3d8;
+#[cfg(windows)]
+pub mod rotate_d3d9;
 #[cfg(all(windows, target_arch = "x86"))]
 pub mod border_ddraw;
 #[cfg(windows)]
@@ -78,6 +84,10 @@ pub mod joystick;
 pub mod font;
 #[cfg(windows)]
 pub mod dshow;
+#[cfg(windows)]
+pub mod mfcamera;
+#[cfg(windows)]
+pub mod mfcamera_dshow;
 #[cfg(windows)]
 pub mod exe_env;
 #[cfg(windows)]
@@ -166,8 +176,13 @@ pub mod pointer_d3d11;
 pub mod subwindow_d3d11;
 // parallel port force feedback boards (inpout32 Out32)
 pub mod port_ffb;
+// Sega's servo board (the wheel's motor board of the driving cabinets) on a serial port
+pub mod servoboard;
 #[cfg(windows)]
 pub mod serial;
+// split screen: the game's pictures to the launcher's window
+#[cfg(windows)]
+pub mod split_capture;
 // Sega's Aime NFC card reader on a serial port
 #[cfg(windows)]
 pub mod sgreader;
@@ -257,6 +272,7 @@ pub fn start(name: &'static str) {
             if border::config().is_some() { border_d3d11::init(); }
             screenshot::init();
             window::init();
+            split_capture::init();
             workarea::init();
             glview::init();
             desktop::init();
