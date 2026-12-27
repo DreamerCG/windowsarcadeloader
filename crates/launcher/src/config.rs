@@ -18,6 +18,9 @@ pub const CROSSHAIR_ENV: &str = "WAL_CROSSHAIR";
 /// The game's sound level in percent (every game: the payload's audio session volume); the
 /// GUI's Common options change it.
 pub const VOLUME_ENV: &str = "WAL_VOLUME";
+/// The common vsync option (payload-common's `vsync.rs`, the Linux loader's `VSYNC`), native
+/// Windows only.
+pub const VSYNC_ENV: &str = "WAL_VSYNC";
 /// The payload's pixel shader chain (`payload-common` shader.rs): the scaling, then the shader
 /// (two GUI options; `WAL_SHADER` also takes a chain of any passes or .hlsl files).
 pub const SCALING_ENV: &str = "WAL_SCALING";
@@ -691,6 +694,15 @@ impl Profile {
                 max: Some(100),
                 ..option(VOLUME_ENV, "Volume", "The game's sound level in percent (all its sounds, music and videos).")
             });
+        }
+        // (Wine: DXVK and the driver do it)
+        if cfg!(windows) && !declared(VSYNC_ENV) {
+            common.push(option(
+                VSYNC_ENV,
+                "VSync",
+                "Each frame shown on a refresh of the screen: no tearing, a little more input lag. Off: \
+                 as the game asks.",
+            ));
         }
         if !declared(SCALING_ENV) {
             common.push(GameOption {
