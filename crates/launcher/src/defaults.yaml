@@ -271,7 +271,8 @@ squashfs_saves: saves
 # none. A game's image there replaces the profile's bezel, as --bezel does (--bezel and
 # --no-bezel go first): <system>/<name>.png, <folder the dump is in>/<name>.png or <name>.png
 # (.jpg, .jpeg), <name> the dump's (its image without .squashfs, its folder), else the game id.
-# Not for the Linux loader's games.
+# The Linux loader's games: PNG with a transparent middle only, for the games it draws a bezel
+# for (vertical Raw Thrills games, Byoyoyo, Temple Run).
 bezels_dir: ""
 
 # The Linux loader's games (system: linuxloader, docs/LINUXLOADER-INTEGRATION.md): no Wine,

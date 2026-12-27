@@ -32,9 +32,47 @@ pub fn find(dir: &Path, system: &str, slug: &str, dump: &Path) -> Option<PathBuf
     None
 }
 
+/// Whether `image` is a PNG whose middle is transparent (the Linux loader's own test: alpha
+/// under 32).
+pub fn clear_middle(image: &Path) -> bool {
+    middle_alpha(image).is_some_and(|a| a < 32)
+}
+
+fn middle_alpha(image: &Path) -> Option<u8> {
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(image).ok()?));
+    // 8 bits a channel, the palette's and tRNS transparency as an alpha channel
+    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    let samples = info.color_type.samples();
+    let middle = (info.height / 2) as usize * info.line_size + (info.width / 2) as usize * samples;
+    pixels.get(middle + samples - 1).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparent_middle() {
+        let file = std::env::temp_dir().join(format!("wal-bezel-{}.png", std::process::id()));
+        let write = |color: png::ColorType, pixel: &[u8]| {
+            let mut encoder = png::Encoder::new(std::fs::File::create(&file).unwrap(), 4, 4);
+            encoder.set_color(color);
+            encoder.write_header().unwrap().write_image_data(&pixel.repeat(16)).unwrap();
+        };
+        write(png::ColorType::Rgba, &[0, 0, 0, 0]);
+        assert!(clear_middle(&file));
+        write(png::ColorType::Rgba, &[0, 0, 0, 255]);
+        assert!(!clear_middle(&file));
+        // no alpha channel: black, not transparent
+        write(png::ColorType::Rgb, &[0, 0, 0]);
+        assert!(!clear_middle(&file));
+        std::fs::write(&file, "not a PNG").unwrap();
+        assert!(!clear_middle(&file));
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn found_by_name() {

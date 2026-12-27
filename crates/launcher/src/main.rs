@@ -624,6 +624,25 @@ fn debug_logs(wine: &mut wine::Wine) {
     eprintln!("launcher: debug logs");
 }
 
+/// The user's bezel for the game: `--bezel`'s image, else (without `--no-bezel`) the one of the
+/// bezel folder (`bezels_dir`).
+fn user_bezel(profile: &Profile, opts: &RunOptions) -> Result<Option<PathBuf>> {
+    if opts.bezel.is_some() || opts.no_bezel || profile.bezels_dir.as_os_str().is_empty() {
+        return Ok(opts.bezel.clone());
+    }
+    // (Windows: `..` and `/` resolved for the game's image decoder)
+    let dir = std::path::absolute(profile.path(&profile.bezels_dir))?;
+    if !dir.is_dir() {
+        eprintln!("launcher: bezels_dir: no folder {}", dir.display());
+        return Ok(None);
+    }
+    let image = bezels::find(&dir, &profile.system, &profile.slug(), &opts.dump);
+    if image.is_none() {
+        eprintln!("launcher: no bezel of this game in {}", dir.display());
+    }
+    Ok(image)
+}
+
 /// `--no-bezel` set in the launcher's environment (a frontend's global setting).
 const NO_BEZEL_ENV: &str = "WAL_NO_BEZEL";
 
@@ -699,9 +718,6 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     }
     // a Linux loader game: no Wine
     if profile.system == linuxloader::SYSTEM {
-        if opts.bezel.is_some() || opts.no_bezel {
-            eprintln!("launcher: --bezel / --no-bezel: not for Linux loader games");
-        }
         return linuxloader::run(profile, opts, script);
     }
     let border = sinden::select(profile)?;
@@ -1052,21 +1068,10 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     for (k, v) in &profile.env {
         wine.set_env(k, &screen_placeholders(v, screen, &profile.env));
     }
-    if let Some(image) = &opts.bezel {
-        custom_bezel(&mut wine, &profile.env, image);
+    if let Some(image) = user_bezel(profile, opts)? {
+        custom_bezel(&mut wine, &profile.env, &image);
     } else if opts.no_bezel {
         no_bezel(&mut wine, &profile.env);
-    } else if !profile.bezels_dir.as_os_str().is_empty() {
-        // the user's bezel folder (launcher.yaml)
-        // (Windows: `..` and `/` resolved for the game's image decoder)
-        let dir = std::path::absolute(profile.path(&profile.bezels_dir))?;
-        if !dir.is_dir() {
-            eprintln!("launcher: bezels_dir: no folder {}", dir.display());
-        } else if let Some(image) = bezels::find(&dir, &profile.system, &profile.slug(), &opts.dump) {
-            custom_bezel(&mut wine, &profile.env, &image);
-        } else {
-            eprintln!("launcher: no bezel of this game in {}", dir.display());
-        }
     }
     // native Windows: no gamescope, the payload's window takes its place (see
     // `gamescope_window`)
