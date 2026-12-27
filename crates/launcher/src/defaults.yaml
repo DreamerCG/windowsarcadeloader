@@ -267,6 +267,13 @@ controls:
 # Batocera (/userdata/saves: the same save data as games started from EmulationStation).
 squashfs_saves: saves
 
+# The user's folder of bezels (launcher.yaml: every game), absolute or relative to <root>, empty:
+# none. A game's image there replaces the profile's bezel, as --bezel does (--bezel and
+# --no-bezel go first): <system>/<name>.png, <folder the dump is in>/<name>.png or <name>.png
+# (.jpg, .jpeg), <name> the dump's (its image without .squashfs, its folder), else the game id.
+# Not for the Linux loader's games.
+bezels_dir: ""
+
 # The Linux loader's games (system: linuxloader, docs/LINUXLOADER-INTEGRATION.md): no Wine,
 # the Linux loader runs the dump's ELF (its .windowsloader file names it), its input and outputs
 # through the launcher's TCP server (INPUT_MODE 3).

@@ -156,6 +156,8 @@ pub struct Profile {
     pub native_map: BTreeMap<String, String>,
     pub controls: BTreeMap<String, String>,
     pub squashfs_saves: PathBuf,
+    /// The user's bezel folder ([`crate::bezels`]), empty: none.
+    pub bezels_dir: PathBuf,
     pub port: u16,
     pub input: InputConfig,
     /// The Linux loader's games (system `linuxloader`, [`crate::linuxloader`]).

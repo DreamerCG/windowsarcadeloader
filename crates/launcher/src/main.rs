@@ -10,6 +10,7 @@
 // back (`attach_parent_console`)
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod bezels;
 mod config;
 #[cfg_attr(windows, path = "win/ffb.rs")]
 mod ffb;
@@ -103,7 +104,8 @@ usage:
       the launcher's environment).
       --bezel IMAGE: that image (PNG, JPEG, a 16:9 frame with a transparent or black opening)
       as the game's bezel, over the profile's (and over --no-bezel). Shown where the game's
-      picture does not fill the screen.
+      picture does not fill the screen. A folder of bezels for every game: bezels_dir in
+      launcher.yaml.
   arcade-loader input-test [<dump> | <gameid>] [--root DIR]
       Print the virtual arcade sticks while you press buttons.
   arcade-loader show <dump> | <gameid> [--root DIR]
@@ -293,7 +295,7 @@ fn real_main() -> Result<()> {
         _ => {
             let script = args.script.as_deref().map(script::Script::load).transpose()?;
             #[cfg_attr(unix, allow(unused_mut))]
-            let mut opts = RunOptions { dry_run: args.dry_run, no_input: args.no_input, headless: args.headless, debug: args.debug, no_bezel: args.no_bezel || std::env::var(NO_BEZEL_ENV).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on")), bezel: args.bezel.clone(), instance: args.split_instance, in_image: None };
+            let mut opts = RunOptions { dry_run: args.dry_run, no_input: args.no_input, headless: args.headless, debug: args.debug, no_bezel: args.no_bezel || std::env::var(NO_BEZEL_ENV).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on")), bezel: args.bezel.clone(), dump: dump()?.into(), instance: args.split_instance, in_image: None };
             let image = Path::new(dump()?);
             // split screen: an instance of the game per player, each a launcher of its own
             if args.split_instance.is_none() && !args.dry_run {
@@ -602,6 +604,8 @@ struct RunOptions {
     no_bezel: bool,
     /// The user's bezel image (`--bezel`), over the profile's.
     bezel: Option<PathBuf>,
+    /// The dump as launched (the image, not its mount): its name in the bezel folder.
+    dump: PathBuf,
     /// Split screen: the instance this launcher runs.
     instance: Option<u8>,
 }
@@ -1052,6 +1056,17 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
         custom_bezel(&mut wine, &profile.env, image);
     } else if opts.no_bezel {
         no_bezel(&mut wine, &profile.env);
+    } else if !profile.bezels_dir.as_os_str().is_empty() {
+        // the user's bezel folder (launcher.yaml)
+        // (Windows: `..` and `/` resolved for the game's image decoder)
+        let dir = std::path::absolute(profile.path(&profile.bezels_dir))?;
+        if !dir.is_dir() {
+            eprintln!("launcher: bezels_dir: no folder {}", dir.display());
+        } else if let Some(image) = bezels::find(&dir, &profile.system, &profile.slug(), &opts.dump) {
+            custom_bezel(&mut wine, &profile.env, &image);
+        } else {
+            eprintln!("launcher: no bezel of this game in {}", dir.display());
+        }
     }
     // native Windows: no gamescope, the payload's window takes its place (see
     // `gamescope_window`)

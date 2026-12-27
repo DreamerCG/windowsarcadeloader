@@ -140,6 +140,22 @@ as it is. The H shifter drives the H shifter games (Daytona Championship USA, SE
 Classic, Initial D Zero / THE ARCADE); no gear held is neutral. Force feedback goes to the
 wheel through evdev (constant force, spring, damper), rumble to gamepads through SDL.
 
+### Bezel folder
+
+`bezels_dir` in `launcher.yaml` names a folder of your own bezels, absolute or relative to the
+loader's folder:
+
+```yaml
+bezels_dir: 'D:\Artwork\Bezels'    # or: bezels, ../artwork/bezels
+```
+
+A game's image (PNG or JPEG, 16:9 with a transparent or black opening where the picture is) is
+looked for as `<system>/<name>.png`, then `<folder the dump is in>/<name>.png`, then
+`<name>.png`. `<name>` is the name of the game's `.squashfs` image or dump folder, else its game
+id (`top-gun-2`). It replaces the game's own bezel, and shows where the game's picture does not
+fill the screen. `--bezel <image>` and "No bezel" (`--no-bezel`) go before it. Linux loader games
+have no bezels.
+
 ### Sinden lightgun frame
 
 Lightgun games automatically enable a native Sinden frame when a Sinden is connected at
