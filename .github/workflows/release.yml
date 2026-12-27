@@ -203,6 +203,8 @@ jobs:
 
       - name: Linux prefixes
         if: steps.prefixes.outputs.cache-hit != 'true'
+        # (an installer's dialog nobody answers: a failure, not a stuck run)
+        timeout-minutes: 30
         run: |
           sdl=$(find target/release/build -name libSDL3.so.0 -printf '%T@ %h\n' | sort -n | tail -1 | cut -d' ' -f2)
           LD_LIBRARY_PATH="$sdl" xvfb-run -a tools/linux/package-prefixes.sh linux-full-cache
@@ -281,7 +283,7 @@ jobs:
           cd "$RUNNER_TEMP/full/openarcadeloader"
           export XDG_CACHE_HOME="$RUNNER_TEMP/empty-cache"
           for game in puzzle-bobble redline-rampage veggie-blast; do
-            xvfb-run -a ./arcade-loader prepare "$game" > prepare.log 2>&1 || { cat prepare.log; exit 1; }
+            timeout 300 xvfb-run -a ./arcade-loader prepare "$game" > prepare.log 2>&1 || { cat prepare.log; exit 1; }
             cat prepare.log
             grep -q 'unpacking prefix .*\.base' prepare.log
             if grep -E 'applying|missing|creating prefix' prepare.log; then exit 1; fi
