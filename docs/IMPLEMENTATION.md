@@ -430,6 +430,12 @@ the next start would replace it by the archive). "Set up all missing" queues the
 time; a game does not launch while one runs. The archives are not downloaded: they hold
 installed Microsoft / NVIDIA / Creative runtimes, which their licences let us redistribute only
 as their installers.
+The full Linux package (`open-arcade-loader-linux-full.tar.zst`, release.yml) holds GE-Proton and
+these three prefixes, installed: `tools/linux/package-prefixes.sh` builds them (CI caches them until
+the runner, the verbs or their code change), `tools/linux/pack-full.sh` packs them with their
+common files next to each other for zstd (759 MB, 1875 MB as `.tar.gz`). They are the folders
+`wine-prefix/<name>.base`, copied to `wine-prefix/<name>` where an archive would be unpacked, with
+the same `.version` rule: a newer package extracted over an older one keeps the saves.
 Verbs whose defaults would affect the other games of the shared prefix get registry settings
 right after their install (`TRICK_SETTINGS` in `wine.rs`, none at the moment: ffdshow, tried for
 Aliens Extermination's DivX movies, registers DirectShow decoders of high merit for every
