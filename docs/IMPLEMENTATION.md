@@ -1791,7 +1791,12 @@ wal-loader); its NESYS client is `Plugins\NESYSUtil\NESiCAUtilLib.dll` on the pa
   (later characters and stages, the toon shader's data asset...). The dump's `Patch` folder at
   `C:\Patch` (profile `c_folders`); without it the game reads null objects (TitlePlate's
   `TypeXSpec` at +0x23719DE, the toon shader's data asset at +0x4F5EFD) and stops: the payload
-  logs the missing paks.
+  logs the missing paks. Native Windows, a game on another drive than C: (issue #58): the
+  payload redirects `<its drive>\Patch` and `\Patch` too (`patch_on_game_drive`).
+* The dump's root is the folder holding `WindowsNoEditor`. A `.windowsloader` written inside it
+  put `UIO_AMIC.dll` in a folder the game does not read: no input (issue #58). The launcher takes
+  the root from the executable index (`exe_index::root_above`: the known path, size and MD5), as
+  the GUI does when such a folder is chosen.
 * Text: Scaleform's font library is `fonts_<culture>`; the US locale's English one has no
   Japanese glyph (empty boxes). `-culture=` is not read: the payload writes `Culture=ja` in the
   saved `Engine.ini` (`%LOCALAPPDATA%\StreetFighterV\Saved\Config\WindowsNoEditor`).

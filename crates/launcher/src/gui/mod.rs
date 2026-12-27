@@ -1514,6 +1514,11 @@ impl App {
         // executable in the folder is not this one's)
         let index: Vec<exe_index::Entry> = index.into_iter().filter(|e| e.game.eq_ignore_ascii_case(slug)).collect();
         let found = exe_index::identify(&dir, &index).into_iter().find(|f| f.games.iter().any(|g| g.eq_ignore_ascii_case(slug)));
+        // else a folder inside the dump: the root is above it
+        let found = found.or_else(|| {
+            let (root, exe) = exe_index::find_root_above(&index, slug, &dir)?;
+            Some(exe_index::Found { root, games: vec![slug.to_string()], exe: exe.to_string_lossy().replace('\\', "/") })
+        });
         let Some(f) = found else {
             return self.set_gamedir(id, Some(dir));
         };
@@ -1561,6 +1566,15 @@ impl App {
         let Ok(rel) = exe.strip_prefix(&dir) else {
             self.status = format!("{} is not in the game folder {}", exe.display(), dir.display());
             return;
+        };
+        // the folder chosen is inside the dump: its root above it becomes the game's folder
+        let above = exe_index::root_above(&known, slug, &dir, rel);
+        let (dir, rel) = match &above {
+            Some((root, rel)) => {
+                self.set_gamedir(id, Some(root.clone()));
+                (root.clone(), rel.as_path())
+            }
+            None => (dir.clone(), rel),
         };
         let file = dir.join(format!("{slug}.{ext}"));
         let rel = rel.to_string_lossy().replace('\\', "/");
