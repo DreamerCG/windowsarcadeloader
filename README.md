@@ -53,6 +53,8 @@ Gaelco...) start from the same launcher, GUI and images, without Wine.
   is downloaded into `wine-runners/` when missing, at the first prefix setup or game start; the
   system's Wine is not used. `runner_install: false` in `launcher.yaml` turns this off. Run the
   loader as your own user, not with `sudo`.
+* Linux full package: `open-arcade-loader-linux-full.tar.zst` in the releases, GE-Proton and the
+  Wine prefixes included, no download at the first start.
 
 ## Usage
 
@@ -137,6 +139,25 @@ is held at the end. A wheel its Linux driver already locks (Batocera sets the ra
 as it is. The H shifter drives the H shifter games (Daytona Championship USA, SEGA Racing
 Classic, Initial D Zero / THE ARCADE); no gear held is neutral. Force feedback goes to the
 wheel through evdev (constant force, spring, damper), rumble to gamepads through SDL.
+
+### Bezel folder
+
+`bezels_dir` in `launcher.yaml` names a folder of your own bezels, absolute or relative to the
+loader's folder:
+
+```yaml
+bezels_dir: 'D:\Artwork\Bezels'    # or: bezels, ../artwork/bezels
+```
+
+A game's image (PNG or JPEG, 16:9 with a transparent or black opening where the picture is) is
+looked for as `<system>/<name>.png`, then `<folder the dump is in>/<name>.png`, then
+`<name>.png`. `<name>` is the name of the game's `.squashfs` image or dump folder, else its game
+id (`top-gun-2`). It replaces the game's own bezel, and shows where the game's picture does not
+fill the screen. `--bezel <image>` and "No bezel" (`--no-bezel`) go before it.
+
+Linux loader games: only those the Linux loader draws a bezel for (vertical Raw Thrills games as
+Pac-Man, Galaga Assault or Tippin Bloks, Byoyoyo on Linux, Temple Run) show it, and the image must
+be a PNG with a transparent opening.
 
 ### Sinden lightgun frame
 

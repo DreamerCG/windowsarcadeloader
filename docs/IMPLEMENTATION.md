@@ -277,6 +277,9 @@ those profiles add `tricks: [d3dcompiler_47]`.
 * `DeviceState` keeps the raw state of one device (`HashMap<RawKey, i32>`) and computes its
   contribution on demand. `merge()` ORs buttons and keeps the largest-magnitude axis per player,
   then applies `stick_as_dpad`.
+* `dpad_steering()`: gamepads whose lever is a d-pad (arcade encoders) steer too: d-pad left /
+  right also drive `lx` (full deflection) in the games that use `lx` without `ly` and have no
+  use for left / right. Games with their own left / right (menus, shift lever) are left alone.
 * `Hub` (input.rs):
   * SDL3 runs on the main thread (`wait_event_timeout` 4 ms). `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1`
     is required: the game window has the focus.
@@ -430,6 +433,12 @@ the next start would replace it by the archive). "Set up all missing" queues the
 time; a game does not launch while one runs. The archives are not downloaded: they hold
 installed Microsoft / NVIDIA / Creative runtimes, which their licences let us redistribute only
 as their installers.
+The full Linux package (`open-arcade-loader-linux-full.tar.zst`, release.yml) holds GE-Proton and
+these three prefixes, installed: `tools/linux/package-prefixes.sh` builds them (CI caches them until
+the runner, the verbs or their code change), `tools/linux/pack-full.sh` packs them with their
+common files next to each other for zstd (759 MB, 1875 MB as `.tar.gz`). They are the folders
+`wine-prefix/<name>.base`, copied to `wine-prefix/<name>` where an archive would be unpacked, with
+the same `.version` rule: a newer package extracted over an older one keeps the saves.
 Verbs whose defaults would affect the other games of the shared prefix get registry settings
 right after their install (`TRICK_SETTINGS` in `wine.rs`, none at the moment: ffdshow, tried for
 Aliens Extermination's DivX movies, registers DirectShow decoders of high merit for every
@@ -1791,7 +1800,17 @@ wal-loader); its NESYS client is `Plugins\NESYSUtil\NESiCAUtilLib.dll` on the pa
   (later characters and stages, the toon shader's data asset...). The dump's `Patch` folder at
   `C:\Patch` (profile `c_folders`); without it the game reads null objects (TitlePlate's
   `TypeXSpec` at +0x23719DE, the toon shader's data asset at +0x4F5EFD) and stops: the payload
-  logs the missing paks.
+  logs the missing paks. Native Windows, a game on another drive than C: (issue #58): the
+  payload redirects `<its drive>\Patch` and `\Patch` too (`patch_on_game_drive`).
+* The dump's root is the folder holding `WindowsNoEditor`. A `.windowsloader` written inside it
+  put `UIO_AMIC.dll` in a folder the game does not read: no input (issue #58). The launcher takes
+  the root from the executable index (`exe_index::root_above`: the known path, size and MD5), as
+  the GUI does when such a folder is chosen.
+* Native Windows: the first start saves a 1280x720 window in `GameUserSettings.ini`; with it the
+  next starts made a second `UnrealWindow` during the loading screen and froze (main and loading
+  threads waiting for the renderer, `UIO_AMIC_Open` never called: no input, issue #58). The
+  payload removes the file at each start (`window_settings`). Light punch and medium kick
+  confirm; "No" to the card registration asks again (the card stays on the reader).
 * Text: Scaleform's font library is `fonts_<culture>`; the US locale's English one has no
   Japanese glyph (empty boxes). `-culture=` is not read: the payload writes `Culture=ja` in the
   saved `Engine.ini` (`%LOCALAPPDATA%\StreetFighterV\Saved\Config\WindowsNoEditor`).
