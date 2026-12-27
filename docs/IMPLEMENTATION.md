@@ -277,6 +277,9 @@ those profiles add `tricks: [d3dcompiler_47]`.
 * `DeviceState` keeps the raw state of one device (`HashMap<RawKey, i32>`) and computes its
   contribution on demand. `merge()` ORs buttons and keeps the largest-magnitude axis per player,
   then applies `stick_as_dpad`.
+* `dpad_steering()`: gamepads whose lever is a d-pad (arcade encoders) steer too: d-pad left /
+  right also drive `lx` (full deflection) in the games that use `lx` without `ly` and have no
+  use for left / right. Games with their own left / right (menus, shift lever) are left alone.
 * `Hub` (input.rs):
   * SDL3 runs on the main thread (`wait_event_timeout` 4 ms). `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1`
     is required: the game window has the focus.

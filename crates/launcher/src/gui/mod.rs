@@ -1710,11 +1710,15 @@ impl App {
         // gamepad: the physical buttons of the machine's layout
         let view = self.layout_view(device);
         let label = |src: &str| bindings::source_label(device, &view.as_ref().map_or_else(|| src.to_string(), |l| l.to_physical(src)));
-        // gamepad: the left stick on the d-pad's directions (as the launcher adds it)
-        let auto: MapTable = match device {
+        // gamepad: the left stick on the d-pad's directions, the d-pad on the steering (as the
+        // launcher adds them)
+        let mut auto: MapTable = match device {
             Device::Gamepad | Device::Wheel => crate::mapping::stick_dpad(&table, |t| sel.profile.uses(t)).into_iter().collect(),
             _ => MapTable::new(),
         };
+        if device == Device::Gamepad {
+            auto.extend(crate::mapping::dpad_steering(&table, |t| sel.profile.uses(t)));
+        }
         let mut action: Option<Action> = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("mapping").num_columns(3).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
@@ -1727,6 +1731,13 @@ impl App {
                             ui.weak("—");
                         }
                         for (src, _) in automatic {
+                            let hint = if src.starts_with("dp") {
+                                "automatic: the d-pad steers too, for the controllers without a stick, while the game \
+                                 has no other use for it (map the d-pad to something else to free it)"
+                            } else {
+                                "automatic: the left stick follows the d-pad while it drives nothing the game uses \
+                                 (map the stick to something else to free it)"
+                            };
                             let text = format!("{} (auto)", label(&src));
                             ui.add_enabled(
                                 false,
@@ -1734,10 +1745,7 @@ impl App {
                                     .wrap_mode(egui::TextWrapMode::Extend)
                                     .min_size(egui::vec2(150.0, 28.0)),
                             )
-                            .on_disabled_hover_text(
-                                "automatic: the left stick follows the d-pad while it drives nothing the game uses \
-                                 (map the stick to something else to free it)",
-                            );
+                            .on_disabled_hover_text(hint);
                         }
                         for (src, inverted) in bound {
                             let mut text = label(&src);
