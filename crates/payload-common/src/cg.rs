@@ -30,6 +30,9 @@
 //!
 //! 64-bit games (Nu: no hot patch prologues): the swaps through GLUT's `SwapBuffers` import.
 //!
+//! `WAL_RINGEDGE_CG_TEXTURE_COLOR=<farc>:<family>,...`: those fragment programs of the game's shader
+//! archive output their base texture's color ([`texture_color_programs`]).
+//!
 //! Debugging: `WAL_RINGEDGE_CG_LOG=1` logs each compile and Cg's listing of the failed ones;
 //! `WAL_RINGEDGE_CG_DUMP=1` writes each compiled program to `cgdump\`;
 //! `WAL_RINGEDGE_GL_SHOT=<seconds>` writes the back buffer every `<seconds>` (`glshot-NNNN.bmp`,
@@ -55,8 +58,26 @@ type CreateFileW = unsafe extern "system" fn(*const u16, u32, u32, *mut c_void, 
 const ARBVP1: i32 = 6150;
 const ARBFP1: i32 = 7000;
 
-/// An NVIDIA GPU on the machine (PCI vendor 0x10de).
-fn nvidia() -> bool {
+/// An NVIDIA GPU on the machine (PCI vendor 0x10de): native Windows, a display adapter's
+/// device id (`PCI\VEN_10DE&...`; Z: is the game's image there, Exlesia's attract was white
+/// with its shaders "fixed" on an NVIDIA GPU); under Wine, Linux's DRM devices.
+pub(crate) fn nvidia() -> bool {
+    if !crate::registry::under_wine() {
+        use windows_sys::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+        let mut i = 0;
+        loop {
+            let mut device: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut device, 0) } == 0 {
+                return false;
+            }
+            let len = device.DeviceID.iter().position(|&c| c == 0).unwrap_or(device.DeviceID.len());
+            if String::from_utf16_lossy(&device.DeviceID[..len]).to_ascii_uppercase().contains("VEN_10DE") {
+                return true;
+            }
+            i += 1;
+        }
+    }
     let Ok(dir) = std::fs::read_dir("Z:\\sys\\class\\drm") else { return false };
     dir.flatten().any(|e| std::fs::read_to_string(e.path().join("device").join("vendor")).is_ok_and(|v| v.trim() == "0x10de"))
 }
@@ -1012,6 +1033,27 @@ fn set_instance(instance: i32) {
         // GL_VERTEX_PROGRAM_ARB
         unsafe { local(0x8620, crate::nvasm::INSTANCE_LOCAL, v, v, v, v) };
     }
+    // the generic interpolant 0 (`nvasm::ATTRIB_ENV`): Border Break X's vertex programs write
+    // their instance's object color there (`env[vertex.instance + 59]`), the fragment
+    // environment parameter gets that instance's (else every instance gets object 0's: its
+    // HUD's fade layers washed the screen white)
+    if ATTRIB_MIRROR.load(Ordering::Relaxed) {
+        static ENV: OnceLock<(usize, usize)> = OnceLock::new();
+        let (get, set) = *ENV.get_or_init(|| {
+            let orig: unsafe extern "system" fn(*const c_char) -> usize = unsafe { std::mem::transmute(ORIG_GL_PROC.load(Ordering::Relaxed)) };
+            unsafe { (orig(c"glGetProgramEnvParameterfvARB".as_ptr()), orig(c"glProgramEnvParameter4fvARB".as_ptr())) }
+        });
+        if get != 0 && set != 0 {
+            let get: unsafe extern "system" fn(u32, u32, *mut f32) = unsafe { std::mem::transmute(get) };
+            let set: unsafe extern "system" fn(u32, u32, *const f32) = unsafe { std::mem::transmute(set) };
+            let mut v = [0f32; 4];
+            let attrib = crate::nvasm::ATTRIB_ENV;
+            unsafe {
+                get(0x8620, attrib + instance.max(0) as u32, v.as_mut_ptr());
+                set(0x8804, attrib, v.as_ptr());
+            }
+        }
+    }
 }
 
 /// `glDrawElementsInstanced*`: one `glDrawElements` per instance ([`set_instance`]).
@@ -1071,8 +1113,60 @@ unsafe extern "system" fn begin(mode: u32) {
 /// The programs (target, id) reading `program.env` themselves: [`env_parameters`].
 static READS_ENV: std::sync::Mutex<std::collections::BTreeSet<(u32, u32)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// `WAL_RINGEDGE_CG_TEXTURE_COLOR=<farc>:<family>,...`: the fragment programs of these families
+/// in the game's shader archive (`rom\shader.farc`, entries `<family>.<variant>.fp`), as the
+/// game gives them to GL.
+fn texture_color_programs() -> &'static std::collections::HashSet<Vec<u8>> {
+    static SET: OnceLock<std::collections::HashSet<Vec<u8>>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set = std::collections::HashSet::new();
+        let Ok(spec) = std::env::var("WAL_RINGEDGE_CG_TEXTURE_COLOR") else { return set };
+        let Some((path, families)) = spec.rsplit_once(':') else { return set };
+        let families: Vec<&str> = families.split(',').map(str::trim).collect();
+        let Ok(farc) = std::fs::read(path) else {
+            log!("cg: texture color: no {path}");
+            return set;
+        };
+        // FArc: "FArc", the directory's size, the alignment, then name\0 + offset + size (big endian)
+        let be = |at: usize| farc.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        let (Some(dir), true) = (be(4), farc.starts_with(b"FArc")) else { return set };
+        let mut at = 12;
+        while at < 8 + dir {
+            let Some(end) = farc[at..].iter().position(|&b| b == 0).map(|n| at + n) else { break };
+            let name = String::from_utf8_lossy(&farc[at..end]).into_owned();
+            let (Some(off), Some(size)) = (be(end + 1), be(end + 5)) else { break };
+            at = end + 9;
+            if name.ends_with(".fp") && families.iter().any(|f| name.split('.').next() == Some(f)) {
+                if let Some(body) = farc.get(off..off + size) {
+                    set.insert(program_key(body));
+                }
+            }
+        }
+        log!("cg: texture color: {} programs of {families:?}", set.len());
+        set
+    })
+}
+
+/// A program's text without trailing NULs and white space.
+fn program_key(text: &[u8]) -> Vec<u8> {
+    let end = text.iter().rposition(|&b| b != 0 && !b.is_ascii_whitespace()).map_or(0, |n| n + 1);
+    text[..end].to_vec()
+}
+
 unsafe extern "system" fn program_string(target: u32, format: u32, len: i32, text: *const u8) {
     let original = unsafe { std::slice::from_raw_parts(text, len.max(0) as usize) };
+    // WAL_RINGEDGE_CG_TEXTURE_COLOR: the color the base texture's (Shining Force Cross Exlesia's
+    // characters and plants: their lit color black on Mesa, unexplained; the same line its
+    // predecessor Elysion's dumped shader.farc carries), the computed alpha kept
+    let textured: Option<Vec<u8>> = (target == 0x8804 && texture_color_programs().contains(&program_key(original))).then(|| {
+        let key = program_key(original);
+        let at = key.windows(3).rposition(|w| w == b"END").unwrap_or(key.len());
+        let mut t = key[..at].to_vec();
+        t.extend_from_slice(b"TEX oCol.xyz, fragment.texcoord[0], texture[0], 2D;\nEND\n");
+        t
+    });
+    let original: &[u8] = textured.as_deref().unwrap_or(original);
+    let (text, len) = (original.as_ptr(), original.len() as i32);
     {
         let program = (target, BOUND[(target == 0x8804) as usize].load(Ordering::Relaxed) as u32);
         let mut reads = READS_ENV.lock().unwrap();
@@ -1100,8 +1194,18 @@ unsafe extern "system" fn program_string(target: u32, format: u32, len: i32, tex
             }
             // a fragment program not translated (Project DIVA Arcade's blurs without
             // WAL_RINGEDGE_CG_REPEAT, loops of a parameter's length): its first texture
-            // as is (a blur without radius), not an invalid program (nothing drawn)
-            fixed.or_else(|| (target == 0x8804).then(|| "!!ARBfp1.0\nTEMP c;\nTEX c, fragment.texcoord[0], texture[0], 2D;\nMOV result.color, c;\nEND\n".to_string()))
+            // as is (a blur without radius), not an invalid program (nothing drawn); one that
+            // doesn't read texture 0, 1 (Border Break X's ambient occlusion, a loop over 16
+            // samples with CONT: no occlusion)
+            fixed.or_else(|| {
+                (target == 0x8804).then(|| {
+                    if t.contains("texture[0]") {
+                        "!!ARBfp1.0\nTEMP c;\nTEX c, fragment.texcoord[0], texture[0], 2D;\nMOV result.color, c;\nEND\n".to_string()
+                    } else {
+                        "!!ARBfp1.0\nMOV result.color, {1, 1, 1, 1};\nEND\n".to_string()
+                    }
+                })
+            })
         }
         _ => None,
     };
@@ -1228,6 +1332,11 @@ unsafe fn gl_shot(hdc: *mut c_void, n: usize) {
     let after = unsafe { error() };
     if before != 0 || after != 0 {
         log!("cg: shot: GL errors {before:#x} {after:#x}");
+    }
+    // opaque: the game leaves its 3D scene's alpha below 1 in the back buffer (its glow
+    // amount), which the screen ignores but viewers of the BMP composite (a white haze)
+    for p in pixels.chunks_mut(4) {
+        p[3] = 255;
     }
     // bottom-up rows
     let row = (w * 4) as usize;

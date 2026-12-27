@@ -30,6 +30,10 @@
 //!   played with the mouse (`mouse.rs`: TouchScript's Windows touches at the cursor, a dot where
 //!   it touches); its full screen at the portrait desktop's size (`screen.rs`).
 //!
+//! - Crazy Tower (Unity 2022.3, Mono, 64-bit): four players around a tabletop screen, one
+//!   button each, on the Kaboom Adrio four-feeder board, polled (`adrio.rs`); free play
+//!   (`freeplay.rs`) from its polls.
+//!
 //! - Fruit Ninja FX 2 (Halfbrick's native engine, 32-bit, Direct3D 9): Infinity Blade FX's
 //!   hardware (the touch frame's client and the dongle imported, the board on a serial port);
 //!   the fruit sliced with the mouse or a gun (`pqmt.rs`: a trigger pull draws a slice), its
@@ -46,6 +50,9 @@
 //!   speakers, its level).
 //! - Hot Wheels: Victory Lap (Unity 6, IL2CPP, 64-bit): the same steering board, on the game's
 //!   RS-232 library (`rs232.rs`: `RS_232_DLL.dll`); its webcam pictures off (`victorylap.rs`).
+//! - Disney Speedstorm Arcade (Unity 6, IL2CPP, 64-bit): the same steering board, on the same
+//!   library, the rest in a PC mode (`speedstorm.rs`): the other boards off, Rewired's actions by name answered from the
+//!   virtual stick.
 //!
 //! - Drakon: Realm Keepers (Unity 2021.3, IL2CPP, 64-bit): two turrets. `drakon.rs` replaces
 //!   its input code (the turrets' aim and triggers, the cabinet's keyboard keys) through
@@ -62,10 +69,12 @@ mod adrio;
 mod adrio2;
 #[cfg(target_pointer_width = "64")]
 mod drakon;
+mod freeplay;
 #[cfg(target_pointer_width = "64")]
 mod hdrp;
 #[cfg(target_pointer_width = "64")]
 mod nfsaudio;
+mod nfsboards;
 mod hotwheels;
 #[cfg(target_pointer_width = "32")]
 mod fruitninja;
@@ -80,6 +89,12 @@ mod screen;
 mod pqmt;
 mod rs232;
 mod sixense;
+#[cfg(target_pointer_width = "64")]
+mod speedstorm;
+#[cfg(target_pointer_width = "64")]
+mod speedstorm_binder;
+#[cfg(target_pointer_width = "64")]
+mod speedstorm_wide;
 mod steering;
 mod stick_keys;
 mod tombraider;
@@ -122,6 +137,11 @@ enum Native {
     /// Full brake, the nitro button (Need for Speed Heat Takedown).
     Brake,
     Nitro,
+    /// The handbrake (drift) and takedown buttons (Disney Speedstorm Arcade).
+    Drift,
+    Takedown,
+    /// The next racer card scanned (Disney Speedstorm Arcade).
+    Card,
     /// The player's joystick and attack button (Rampage).
     StickUp,
     StickDown,
@@ -155,6 +175,9 @@ const NATIVES: &[(&str, Native)] = &[
     ("boost", Native::Boost),
     ("brake", Native::Brake),
     ("nitro", Native::Nitro),
+    ("drift", Native::Drift),
+    ("takedown", Native::Takedown),
+    ("card", Native::Card),
     ("coin", Native::Coin),
     ("operator", Native::Operator),
     ("up", Native::Up),
@@ -279,8 +302,17 @@ unsafe extern "system" fn reg_open_key_ex_w(key: *mut c_void, sub: *const u16, o
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("adrenaline helper") {
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH {
         wal_payload_common::start("adrenaline");
+        // Disney Speedstorm Arcade (IL2CPP): its cabinet's devices off, its input answered,
+        // from the game's own start (a thread waiting for its GameAssembly.dll)
+        #[cfg(target_pointer_width = "64")]
+        speedstorm::start();
         // the profile's code patches (WAL_PATCHES)
         wal_payload_common::patches::apply();
         // Unity 2017: the player is UnityPlayer.dll; Unity 4.2: the executable
@@ -314,12 +346,14 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
         let native = native || jetpack::init();
         if !native {
             // Disney Crossy Road (64-bit): the dump's board and dongle libraries are 32-bit;
-            // Flappy Tickets: no dongle library in the dump
-            mono_imports::stand_in(&["kaboomadriofxplustwofeeders.dll", "matrix32.dll"]);
+            // Flappy Tickets: no dongle library in the dump; Crazy Tower (64-bit): its imports
+            // name the 32-bit libraries, the dump has the 64-bit ones (`...64.dll`)
+            mono_imports::stand_in(&["kaboomadriofxplustwofeeders.dll", "kaboomadriofxplusfourfeeders.dll", "matrix32.dll"]);
             mono_imports::hook(resolve);
         }
         if steering::enabled() {
             steering::init();
+            nfsboards::init();
         }
         // Skylanders Cloud Patrol: the common crosshair option (Direct3D 9; Rabbids Hollywood
         // draws its own), the board's and the touch frame's threads

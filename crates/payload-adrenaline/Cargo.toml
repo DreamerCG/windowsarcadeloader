@@ -10,13 +10,14 @@ name = "wal_adrenaline"
 crate-type = ["cdylib"]
 
 [dependencies]
-wal-payload-common = { path = "../payload-common" }
+wal-payload-common = { path = "../payload-common", features = ["card-ui"] }
 wal-easrv = { path = "../easrv" }
 wal-protocol = { path = "../protocol" }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Environment",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_UI_WindowsAndMessaging",
 ] }

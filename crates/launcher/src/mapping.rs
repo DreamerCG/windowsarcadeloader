@@ -32,6 +32,8 @@ pub enum RawKey {
     GunOffscreen,
     /// Mouse wheel: 0 = up (away from the player), 1 = down; held a while per notch (guns.rs).
     GunWheel(u8),
+    /// A calibrated wheel's H shifter: gear 1..=7, 0 = reverse (`wheels.rs`).
+    Gear(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,10 +137,22 @@ fn index(s: &str, prefix: &str) -> Option<u8> {
     s.strip_prefix(prefix)?.parse().ok()
 }
 
-/// Gamepad (SDL positional) source names, with `+`/`-` half axes.
+/// A calibrated wheel's H shifter gear: `gear1`..`gear7`, `gearr` (reverse, 0).
+fn gear(name: &str) -> Option<u8> {
+    match name.strip_prefix("gear")? {
+        "r" => Some(0),
+        n => n.parse().ok().filter(|g| (1..=7).contains(g)),
+    }
+}
+
+/// Gamepad (SDL positional) source names, with `+`/`-` half axes, and a calibrated wheel's
+/// shifter gears (`gear1`, `gearr`).
 pub fn parse_pad_source(name: &str) -> Option<Source> {
     let lower = name.to_ascii_lowercase();
     let (sign, base) = split_sign(&lower);
+    if let Some(g) = gear(base).filter(|_| sign.is_none()) {
+        return Some(Source { key: RawKey::Gear(g), range: Range::Digital(1) });
+    }
     if let Some(b) = pad_button(base).filter(|_| sign.is_none()) {
         return Some(Source { key: RawKey::PadButton(b as i32), range: Range::Digital(1) });
     }
@@ -172,8 +186,8 @@ pub fn parse_joy_source(name: &str) -> Option<Source> {
 
 /// Keyboard source names: evdev key names (`KEY_Z`).
 pub fn parse_key_source(name: &str) -> Option<Source> {
-    let code: evdev::KeyCode = name.to_ascii_uppercase().parse().ok()?;
-    Some(Source { key: RawKey::Key(code.code()), range: Range::Digital(1) })
+    let code = crate::keys::code(&name.to_ascii_uppercase())?;
+    Some(Source { key: RawKey::Key(code), range: Range::Digital(1) })
 }
 
 /// Gun and mouse source names: `x`, `y` (position), `offscreen`, `wheel_up`, `wheel_down`,
@@ -491,7 +505,7 @@ mod tests {
         let mut dev = DeviceState::new(0, compile(&table, parse_gun_source).unwrap());
         dev.raw.insert(RawKey::GunAxis(0), -32768);
         dev.raw.insert(RawKey::GunAxis(1), 12345);
-        dev.raw.insert(RawKey::Key(evdev::KeyCode::BTN_LEFT.code()), 1);
+        dev.raw.insert(RawKey::Key(crate::keys::BTN_LEFT), 1);
         dev.raw.insert(RawKey::GunOffscreen, 1);
         let c = dev.contribution(8000);
         assert_eq!(c.axis(Axis::LeftX), -32768);

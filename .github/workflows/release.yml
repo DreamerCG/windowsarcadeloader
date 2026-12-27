@@ -1,76 +1,255 @@
-# Builds the launcher and the payloads (./build.sh) into windows-arcade-loader-<version>.tar.gz,
-# the Batocera emulator folder's layout (tools/batocera/install.sh: arcade-launcher, payloads/,
-# systemprofiles/, launcher.yaml, the GUI wrapper and icon).
+# Builds the launcher and the payloads (./build.sh) into two release archives, each with a
+# folder openarcadeloader/ holding VERSION (<version>):
+# - open-arcade-loader.tar.gz: the Open Arcade loader for Linux / Batocera, the rgs
+#   openarcadeloader emulator folder's layout (arcade-loader, arcade-loader-gui and its
+#   icon, payloads/, systemprofiles/, launcher.yaml with the Linux loader's settings, the Linux
+#   loader in linuxloader/)
+# - open-arcade-loader-win64.zip: Windows 10/11 x64 (arcade-loader.exe, payloads/,
+#   systemprofiles/, tools/windows/launcher.yaml and README.txt, squashoverlay's mount.exe from
+#   github.com/aderumier/mount_squashfs_overlay for the .squashfs images, the Linux loader's
+#   Windows build in linuxloader/)
+# - open-arcade-loader-win64-full.zip: the same with runtimes/ filled (`arcade-loader
+#   windows-runtimes`: every DirectX / Visual C++ / XACT / XInput / LAV Filters / OpenAL /
+#   DirectPlay / .NET 1.1 / DXVK runtime the Windows launcher downloads, both architectures): no
+#   download at the first start, for offline PCs
+# The Linux loader is the latest release of github.com/openarcadeloader/linuxloader (its
+# linuxloader-linux.tar.gz and linuxloader-win32.zip; linuxloader/VERSION: its tag).
 # - a pushed tag: published as the GitHub release of that tag (<version> = the tag)
-# - run by hand (Actions tab, "Run workflow"): the tarball as the run's artifact only, no release
-#   (<version> = the branch and the commit's short hash)
+# - run by hand (Actions tab, "Run workflow"): the archives as the run's artifact only, no
+#   release (<version> = the branch and the commit's short hash)
+# - a push to master changing the dependencies (Cargo.lock, a Cargo.toml, this workflow), and
+#   every Monday (the caches unused for a week are dropped): the build only, to save the
+#   dependencies' cache (and the Windows runtimes' cache, when it has none). GitHub
+#   gives a tag's run the caches of its own tag and of the default branch only: the tags' runs
+#   restore master's cache and save none (each tag's own was never read again).
 name: release
 
 on:
   push:
     tags: ["*"]
+    branches: [master]
+    # tag pushes ignore it
+    paths: [Cargo.lock, "**/Cargo.toml", .github/workflows/release.yml]
+  schedule:
+    - cron: "0 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: write
+  # the master run of a tagged commit cancels itself
+  actions: write
+
+# a tag and master pushed together (the same commit): one build, the tag's. A tag's run cancels
+# master's run of its commit; master's run, if it starts after the tag's (queued in the group),
+# finds the tag and cancels itself
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: ${{ github.ref_type == 'tag' }}
 
 jobs:
   release:
     # glibc 2.39: the launcher must run on Batocera (glibc 2.40)
     runs-on: ubuntu-24.04
+    env:
+      # the archives (a tag, or run by hand); else the cache's build only
+      PACKAGE: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # the whole history and tags: the release's changelog since the previous tag
+          fetch-depth: 0
+
+      - name: Tagged commit
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch -q --tags origin
+          tag=$(git tag --points-at HEAD | head -1)
+          [ -z "$tag" ] && exit 0
+          echo "commit tagged $tag: its run builds it"
+          gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY"
+          sleep 60
 
       - name: Build dependencies
         run: |
           sudo apt-get update
           # mingw: the Windows payloads; mono: TMNT's input bridge (mcs -sdk:2); cmake and the
           # libraries' headers: SDL3 (its build fails on any missing one: SDL's README-linux list)
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64 mono-mcs mono-devel cmake pkg-config \
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64 g++-mingw-w64 zip mono-mcs mono-devel cmake pkg-config \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libxkbcommon-dev libdrm-dev libgbm-dev libgl-dev libegl-dev libgles-dev libdbus-1-dev libibus-1.0-dev \
             libudev-dev libwayland-dev wayland-protocols libdecor-0-dev libasound2-dev libpulse-dev \
             libpipewire-0.3-dev libjack-jackd2-dev libsndio-dev libusb-1.0-0-dev liburing-dev
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          # pinned: from 1.101 Rust uses native thread-locals on windows-gnu, and Ubuntu 24.04's
+          # mingw ld (2.41.90) writes a base relocation on each of their section offsets: every
+          # .exe/.dll loaded away from its preferred base has its code corrupted (v0.32: the
+          # launcher crashed at start, issues #15 #31). binutils 2.47 links them right
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
           rustup target add i686-pc-windows-gnu x86_64-pc-windows-gnu
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # saved by master's runs only: the only cache a tag's run can read
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # squashoverlay's mount.exe (the Windows launcher's SquashFS mounts, WinFsp)
+      - uses: actions/checkout@v5
+        if: env.PACKAGE == 'true'
+        with:
+          repository: aderumier/mount_squashfs_overlay
+          path: squashoverlay
+
+      - uses: actions/setup-go@v5
+        if: env.PACKAGE == 'true'
+        with:
+          go-version-file: squashoverlay/go.mod
+          cache: false
+
+      - name: Build mount.exe
+        if: env.PACKAGE == 'true'
+        working-directory: squashoverlay
+        # the Makefile's build (vendor/ patched and committed, the Windows resources too)
+        run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -tags "xz zstd" -ldflags="-s -w" -trimpath -o mount.exe .
+
+      # the Linux loader: its latest release's builds (Batocera/Linux, Windows)
+      - name: Linux loader
+        if: env.PACKAGE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view -R openarcadeloader/linuxloader --json tagName --jq .tagName)
+          echo "Linux loader $tag"
+          echo "LINUXLOADER_VERSION=$tag" >> "$GITHUB_ENV"
+          gh release download "$tag" -R openarcadeloader/linuxloader -D linuxloader-release \
+            -p linuxloader-linux.tar.gz -p linuxloader-win32.zip
+          # the launcher runs linuxloader/linuxloader (.exe on Windows)
+          tar -tzf linuxloader-release/linuxloader-linux.tar.gz | grep -x './linuxloader' >/dev/null
+          unzip -l linuxloader-release/linuxloader-win32.zip | grep ' linuxloader.exe$' >/dev/null
 
       - name: Build
         env:
           # Ubuntu 24.04 has no SDL3 package: built from source, still linked as libSDL3.so.0
           LAUNCHER_FEATURES: sdl3/build-from-source
+          # the Windows launcher too (dist/arcade-loader.exe, SDL3 static)
+          WINDOWS_LAUNCHER: "1"
         run: ./build.sh
+
+      # 32-bit base relocations in a 64-bit image: thread-local offsets relocated by ld (the Rust
+      # version's comment above), a crash at the first one used
+      - name: Check the Windows binaries' relocations
+        run: |
+          bad=0
+          for f in dist/arcade-loader.exe dist/payloads/*.exe dist/payloads/*.dll; do
+            info=$(x86_64-w64-mingw32-objdump -p "$f")
+            grep -q 'file format pei-x86-64' <<< "$info" || continue
+            n=$(grep -c HIGHLOW <<< "$info" || true)
+            [ "$n" = 0 ] || { echo "$f: $n 32-bit relocations"; bad=1; }
+          done
+          [ "$bad" = 0 ]
 
       - name: Check the launcher's glibc
         run: |
-          glibc=$(objdump -T dist/arcade-launcher | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          glibc=$(objdump -T dist/arcade-loader | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
           echo "launcher needs $glibc"
           [ "$(printf '%s\nGLIBC_2.40\n' "$glibc" | sort -V | tail -1)" = GLIBC_2.40 ]
 
+      # the full Windows package's runtimes folder (`arcade-loader windows-runtimes`: the Microsoft
+      # redistributables, two of them from the Internet Archive only), cached: downloaded once.
+      # Saved by master's runs (the cache a tag's run can read), restored by every run; the
+      # launcher fills only the runtimes the folder lacks (a runtime added: downloaded then)
+      - name: Restore the Windows runtimes
+        id: runtimes
+        uses: actions/cache/restore@v4
+        with:
+          path: runtimes-cache
+          key: windows-runtimes-v2
+          # v1 (before DXVK): its downloads kept, only the new runtimes fetched, saved as v2
+          restore-keys: windows-runtimes-v1
+
+      - name: Windows runtimes
+        run: |
+          # (the runner has no libSDL3: the one built from source, in cargo's build folder)
+          sdl=$(find target/release/build -name libSDL3.so.0 -printf '%T@ %h\n' | sort -n | tail -1 | cut -d' ' -f2)
+          [ -n "$sdl" ] || { echo "libSDL3.so.0 not found in target/release/build"; exit 1; }
+          # (curl's progress meters in the log, printed on a failure only)
+          LD_LIBRARY_PATH="$sdl" dist/arcade-loader windows-runtimes runtimes-cache > runtimes.log 2>&1 || { cat runtimes.log; exit 1; }
+          grep '^runtimes:' runtimes.log || echo "runtimes: all from the cache"
+
+      - name: Save the Windows runtimes
+        if: steps.runtimes.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v4
+        with:
+          path: runtimes-cache
+          key: windows-runtimes-v2
+
       - name: Package
+        if: env.PACKAGE == 'true'
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=$GITHUB_REF_NAME-${GITHUB_SHA::7}; fi
-          name=windows-arcade-loader-${version//\//-}
-          echo "NAME=$name" >> "$GITHUB_ENV"
-          tools/batocera/install.sh "staging/$name"
-          tar -C staging -czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "VERSION=${version//\//-}" >> "$GITHUB_ENV"
+          # Linux / Batocera (Windows and Linux loader games)
+          dir=staging-linux/openarcadeloader
+          mkdir -p "$dir/linuxloader"
+          cp dist/arcade-loader dist/squashfs-mount tools/batocera/arcade-loader-gui tools/batocera/icon.png "$dir/"
+          cp -r dist/payloads "$dir/payloads"
+          cp -r systemprofiles "$dir/systemprofiles"
+          cp tools/batocera/launcher-openarcadeloader.yaml "$dir/launcher.yaml"
+          tar -xzf linuxloader-release/linuxloader-linux.tar.gz -C "$dir/linuxloader"
+          echo "$LINUXLOADER_VERSION" > "$dir/linuxloader/VERSION"
+          echo "$version" > "$dir/VERSION"
+          tar -C staging-linux -czf open-arcade-loader.tar.gz openarcadeloader
+          sha256sum open-arcade-loader.tar.gz > open-arcade-loader.tar.gz.sha256
+          # Windows 10/11 x64
+          win=staging-windows/openarcadeloader
+          mkdir -p "$win/linuxloader"
+          cp dist/arcade-loader.exe squashoverlay/mount.exe tools/windows/launcher.yaml tools/windows/README.txt "$win/"
+          cp -r dist/payloads "$win/payloads"
+          cp -r systemprofiles "$win/systemprofiles"
+          # with the Unity games' launchers (mcoc/, nerf/, sb3/): linuxloader.exe runs these on the
+          # game's folder
+          unzip -q linuxloader-release/linuxloader-win32.zip -d "$win/linuxloader"
+          for f in mcoc/mcoc2.exe mcoc/mcocwin.dll nerf/Nerf.exe nerf/nerfwin.dll sb3/fnfmega.exe sb3/sb3win.dll; do
+            test -s "$win/linuxloader/$f"
+          done
+          echo "$LINUXLOADER_VERSION" > "$win/linuxloader/VERSION"
+          echo "$version" > "$win/VERSION"
+          (cd staging-windows && zip -qr ../open-arcade-loader-win64.zip openarcadeloader)
+          sha256sum open-arcade-loader-win64.zip > open-arcade-loader-win64.zip.sha256
+          # Windows full package: the runtimes folder filled (step "Windows runtimes")
+          cp -r runtimes-cache "$win/runtimes"
+          (cd staging-windows && zip -qr ../open-arcade-loader-win64-full.zip openarcadeloader)
+          sha256sum open-arcade-loader-win64-full.zip > open-arcade-loader-win64-full.zip.sha256
 
       - name: Artifact
-        if: github.ref_type != 'tag'
+        if: env.PACKAGE == 'true' && github.ref_type != 'tag'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.NAME }}
+          name: open-arcade-loader-${{ env.VERSION }}
           path: |
-            ${{ env.NAME }}.tar.gz
-            ${{ env.NAME }}.tar.gz.sha256
+            open-arcade-loader.tar.gz
+            open-arcade-loader.tar.gz.sha256
+            open-arcade-loader-win64.zip
+            open-arcade-loader-win64.zip.sha256
+            open-arcade-loader-win64-full.zip
+            open-arcade-loader-win64-full.zip.sha256
 
       - name: Release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$NAME.tar.gz" "$NAME.tar.gz.sha256" \
-            --title "$GITHUB_REF_NAME" --generate-notes
+          # the changelog: the commits since the previous tag (their subjects, oldest first)
+          prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          {
+            echo "Linux loader: $LINUXLOADER_VERSION (github.com/openarcadeloader/linuxloader)"
+            echo
+            echo "## Changes${prev:+ since $prev}"
+            echo
+            git log --no-merges --reverse --format='- %s' ${prev:+"$prev.."}"$GITHUB_REF_NAME"
+          } > release-notes.md
+          gh release create "$GITHUB_REF_NAME" open-arcade-loader.tar.gz open-arcade-loader.tar.gz.sha256 \
+            open-arcade-loader-win64.zip open-arcade-loader-win64.zip.sha256 \
+            open-arcade-loader-win64-full.zip open-arcade-loader-win64-full.zip.sha256 \
+            --title "$GITHUB_REF_NAME" --notes-file release-notes.md --generate-notes

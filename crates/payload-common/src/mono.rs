@@ -185,9 +185,12 @@ impl Mono {
         if code.is_null() || size == 0 {
             return None;
         }
-        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+        use windows_sys::Win32::System::Memory::VirtualProtect;
         let mut old = 0;
-        if unsafe { VirtualProtect(code.cast(), size as usize, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        // native Windows: Mono maps the assemblies read-only, copy-on-write (`MapViewOfFile`):
+        // no execute right there, read-write or write-copy only (Hot Wheels Kings of the Road's
+        // camera check left on); Wine takes the first
+        if !IL_PROTECTIONS.iter().any(|&p| unsafe { VirtualProtect(code.cast(), size as usize, p, &mut old) } != 0) {
             return None;
         }
         Some(unsafe { std::slice::from_raw_parts_mut(code, size as usize) })
@@ -254,6 +257,10 @@ impl Mono {
     /// Calls `method` on `obj` (null: a static method); `args` point to the values (objects
     /// are passed as the object pointer itself). `None`: the method threw.
     pub fn invoke(&self, method: P, obj: P, args: &mut [P]) -> Option<P> {
+        // mono_runtime_invoke dereferences the method: a failed lookup crashes the game
+        if method.is_null() {
+            return None;
+        }
         let mut exc: P = std::ptr::null_mut();
         let r = unsafe { (self.runtime_invoke)(method, obj, args.as_mut_ptr(), &mut exc) };
         exc.is_null().then_some(r)
@@ -337,6 +344,34 @@ impl Mono {
         true
     }
 
+    /// Marks `method` `NoInlining` (its implementation flags), before any caller is compiled: a
+    /// small method then stays a call, which [`Mono::replace`] reaches. The flags are
+    /// `MonoMethod`'s second `u16` (after `flags`), checked against `mono_method_get_flags`
+    /// before the write; `false` when they differ or the export is missing.
+    pub fn no_inlining(&self, method: P) -> bool {
+        if method.is_null() {
+            return false;
+        }
+        let mut module = unsafe { GetModuleHandleW(windows_sys::w!("mono-2.0-bdwgc.dll")) };
+        if module.is_null() {
+            module = unsafe { GetModuleHandleW(windows_sys::w!("mono.dll")) };
+        }
+        let Some(get_flags) = (unsafe { GetProcAddress(module, c"mono_method_get_flags".as_ptr().cast()) }) else {
+            return false;
+        };
+        let get_flags: unsafe extern "C" fn(P, *mut u32) -> u32 = unsafe { std::mem::transmute(get_flags) };
+        let mut iflags = 0u32;
+        let flags = unsafe { get_flags(method, &mut iflags) };
+        let at = method as *mut u16;
+        if unsafe { (*at as u32, *at.add(1) as u32) } != (flags, iflags) {
+            crate::log!("mono: method flags {flags:#x} / {iflags:#x} not where expected: inlining unchanged");
+            return false;
+        }
+        // METHOD_IMPL_ATTRIBUTE_NOINLINING
+        unsafe { *at.add(1) |= 0x0008 };
+        true
+    }
+
     /// Calls `hook(first argument)` (the instance of an instance method) at each call of
     /// `method`, before its own code, which then runs (Harmony's prefix): the compiled method's
     /// first instructions (Mono's prologue: `push`, `mov rbp, rsp`, `sub rsp`, register saves to
@@ -350,6 +385,28 @@ impl Mono {
         }
         let code = unsafe { (self.compile_method)(method) } as *mut u8;
         prefix_at(code, hook as usize)
+    }
+
+    /// Loads the assembly at `path` (a Windows path) into the domain: its image, null when Mono
+    /// cannot (logged).
+    pub fn load_assembly(&self, path: &str) -> P {
+        let mut module = unsafe { GetModuleHandleW(windows_sys::w!("mono-2.0-bdwgc.dll")) };
+        if module.is_null() {
+            module = unsafe { GetModuleHandleW(windows_sys::w!("mono.dll")) };
+        }
+        let get = |name: &std::ffi::CStr| unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+        let (Some(open), Some(image)) = (get(c"mono_domain_assembly_open"), get(c"mono_assembly_get_image")) else {
+            return std::ptr::null_mut();
+        };
+        let open: unsafe extern "C" fn(P, *const i8) -> P = unsafe { std::mem::transmute(open) };
+        let image: unsafe extern "C" fn(P) -> P = unsafe { std::mem::transmute(image) };
+        let path_c = c(path);
+        let assembly = unsafe { open(self.domain(), path_c.as_ptr()) };
+        if assembly.is_null() {
+            crate::log!("mono: {path} not loaded");
+            return std::ptr::null_mut();
+        }
+        unsafe { image(assembly) }
     }
 
     /// A new `byte[len]`.
@@ -424,6 +481,199 @@ pub fn prefix_at(code: *mut u8, hook: usize) -> bool {
     true
 }
 
+/// Sends every call of the native `code` to `target` (a jump over its first instructions) and
+/// returns the original's entry: a trampoline with those instructions (a prologue's, as
+/// [`prefix_at`] takes them) then a jump to the rest. `target` takes the same arguments with the
+/// same convention (a compiled managed method of the same signature: Harmony's detour), and may
+/// call the trampoline for the original. `None` (the code unchanged) for another prologue.
+#[cfg(target_arch = "x86_64")]
+pub fn detour_at(code: *mut u8, target: usize) -> Option<usize> {
+    let (original, len) = trampoline(code)?;
+    jump(code, len, target).then_some(original)
+}
+
+/// The trampoline of the native `code`'s original: its first instructions (14 bytes at least, a
+/// prologue's) then a jump to the rest; with their length.
+#[cfg(target_arch = "x86_64")]
+fn trampoline(code: *mut u8) -> Option<(usize, usize)> {
+    if code.is_null() || !crate::crash::readable(code as usize, 32) {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(code, 32) };
+    let Some(len) = prologue_length_in(bytes, 14, true) else {
+        crate::log!("detour: unknown prologue {:02x?}", &bytes[..16]);
+        return None;
+    };
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+    let t = unsafe { VirtualAlloc(std::ptr::null(), 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as *mut u8;
+    if t.is_null() {
+        return None;
+    }
+    // the original's first instructions (`cmp byte [rip + disp32], imm8` made absolute:
+    // push rax; mov rax, address; cmp byte [rax], imm8; pop rax: the flags are the cmp's);
+    // jmp [rip + 0]; the rest of the method
+    let mut c = Vec::with_capacity(len + 32);
+    let mut at = 0;
+    while at < len {
+        let n = prologue_length_in(&bytes[at..], 1, true)?;
+        if bytes[at] == 0x80 && bytes[at + 1] == 0x3D {
+            let disp = i32::from_le_bytes(bytes[at + 2..at + 6].try_into().unwrap());
+            let address = (code as usize + at + 7).wrapping_add_signed(disp as isize);
+            c.extend_from_slice(&[0x50, 0x48, 0xB8]);
+            c.extend_from_slice(&(address as u64).to_le_bytes());
+            c.extend_from_slice(&[0x80, 0x38, bytes[at + 6], 0x58]);
+        } else if bytes[at] == 0x75 {
+            // je over; jmp [rip + 0]; the branch's target
+            let target = (code as usize + at + 2).wrapping_add_signed(bytes[at + 1] as i8 as isize);
+            c.extend_from_slice(&[0x74, 0x0E, 0xFF, 0x25, 0, 0, 0, 0]);
+            c.extend_from_slice(&(target as u64).to_le_bytes());
+        } else {
+            c.extend_from_slice(&bytes[at..at + n]);
+        }
+        at += n;
+    }
+    c.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    c.extend_from_slice(&(code as u64 + len as u64).to_le_bytes());
+    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), t, c.len()) };
+    Some((t as usize, len))
+}
+
+/// `code`'s first `len` bytes made a jump to `target` (the rest nops).
+#[cfg(target_arch = "x86_64")]
+fn jump(code: *mut u8, len: usize, target: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = vec![0x90u8; len];
+    bytes[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    bytes[6..14].copy_from_slice(&(target as u64).to_le_bytes());
+    let mut old = 0;
+    unsafe {
+        if VirtualProtect(code.cast(), len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), code, len);
+        VirtualProtect(code.cast(), len, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), code.cast(), len);
+    }
+    true
+}
+
+/// The address of argument `index` in a [`hook_at`] prefix's frame: the four first (integer
+/// registers) below it, the stack ones above (a float register argument: `frame - 48 - 16 *
+/// index`).
+pub fn hook_arg(frame: usize, index: usize) -> usize {
+    if index < 4 { frame - 8 * (index + 1) } else { frame + 0x30 + 8 * (index - 4) }
+}
+
+/// What a [`hook_at`] prefix returns to let the original run (any other value: the original is
+/// skipped, the value returned in its place).
+pub const RUN_ORIGINAL: i64 = i64::MIN;
+
+/// Harmony's prefix and postfix around the native `code` (a compiled managed method), without
+/// dynamic code: a stub saves the arguments (rcx, rdx, r8, r9, xmm0..3, `stack_args` more on
+/// the stack), calls `prefix` (0: none) with them and one more, the saved arguments' frame (see
+/// [`hook_arg`]: the prefix may change them), and returns its value unless it is
+/// [`RUN_ORIGINAL`]; then calls the original (its trampoline) with the (changed) arguments, and
+/// `postfix` (0: none) with them and the original's result (`rax`) as one more, the postfix's
+/// value returned. `args`: the method's argument count, the instance (and a hidden return
+/// buffer) included. The hooks are compiled managed methods (or native functions) of those
+/// parameters returning an `i64`; they must not throw (no unwind information crosses the stub).
+#[cfg(target_arch = "x86_64")]
+pub fn hook_at(code: *mut u8, prefix: usize, postfix: usize, args: usize, stack_args: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+    if code.is_null() || (prefix == 0 && postfix == 0) || stack_args > 8 || args != stack_args + 4.min(args) {
+        return false;
+    }
+    let stub = unsafe { VirtualAlloc(std::ptr::null(), 1024, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as *mut u8;
+    if stub.is_null() {
+        return false;
+    }
+    let Some((original, len)) = trampoline(code) else { return false };
+    // the outgoing area: the shadow space, the stack arguments and the extra one
+    let frame = (0x20 + 8 * (stack_args + 1) + 112).div_ceil(16) * 16;
+    let mut c: Vec<u8> = vec![0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC];
+    c.extend_from_slice(&(frame as u32).to_le_bytes());
+    // the arguments kept below rbp: rcx -8, rdx -16, r8 -24, r9 -32, xmm0..3 -48..-96
+    c.extend_from_slice(&[0x48, 0x89, 0x4D, 0xF8, 0x48, 0x89, 0x55, 0xF0, 0x4C, 0x89, 0x45, 0xE8, 0x4C, 0x89, 0x4D, 0xE0]);
+    for disp in [0xD0u8, 0xC0, 0xB0, 0xA0] {
+        let reg = (0xD0 - disp) / 0x10;
+        c.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x45 | (reg << 3), disp]);
+    }
+    // restores the registers and copies the stack arguments to the outgoing area
+    let restore = |c: &mut Vec<u8>| {
+        for i in 0..stack_args as u32 {
+            c.extend_from_slice(&[0x48, 0x8B, 0x85]);
+            c.extend_from_slice(&(0x30 + 8 * i).to_le_bytes());
+            c.extend_from_slice(&[0x48, 0x89, 0x84, 0x24]);
+            c.extend_from_slice(&(0x20 + 8 * i).to_le_bytes());
+        }
+        c.extend_from_slice(&[0x48, 0x8B, 0x4D, 0xF8, 0x48, 0x8B, 0x55, 0xF0, 0x4C, 0x8B, 0x45, 0xE8, 0x4C, 0x8B, 0x4D, 0xE0]);
+        for disp in [0xD0u8, 0xC0, 0xB0, 0xA0] {
+            let reg = (0xD0 - disp) / 0x10;
+            c.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x45 | (reg << 3), disp]);
+        }
+    };
+    let call = |c: &mut Vec<u8>, f: usize| {
+        c.extend_from_slice(&[0x48, 0xB8]);
+        c.extend_from_slice(&(f as u64).to_le_bytes());
+        c.extend_from_slice(&[0xFF, 0xD0]);
+    };
+    // mov [rbp - 104], rax / mov rax, [rbp - 104]; mov rsp, rbp; pop rbp; ret
+    let store = [0x48, 0x89, 0x45, 0x98];
+    let leave = [0x48, 0x89, 0xEC, 0x5D, 0xC3];
+    if prefix != 0 {
+        restore(&mut c);
+        // the frame (rbp) as the argument after the method's own
+        match args {
+            0 => c.extend_from_slice(&[0x48, 0x89, 0xE9]),
+            1 => c.extend_from_slice(&[0x48, 0x89, 0xEA]),
+            2 => c.extend_from_slice(&[0x49, 0x89, 0xE8]),
+            3 => c.extend_from_slice(&[0x49, 0x89, 0xE9]),
+            n => {
+                c.extend_from_slice(&[0x48, 0x89, 0xAC, 0x24]);
+                c.extend_from_slice(&(0x20 + 8 * (n as u32 - 4)).to_le_bytes());
+            }
+        }
+        call(&mut c, prefix);
+        // mov r10, RUN_ORIGINAL; cmp rax, r10; je +6 (past the leave)
+        c.extend_from_slice(&[0x49, 0xBA]);
+        c.extend_from_slice(&(RUN_ORIGINAL as u64).to_le_bytes());
+        c.extend_from_slice(&[0x4C, 0x39, 0xD0, 0x74, leave.len() as u8]);
+        c.extend_from_slice(&leave);
+    }
+    restore(&mut c);
+    call(&mut c, original);
+    c.extend_from_slice(&store);
+    if postfix != 0 {
+        restore(&mut c);
+        // the result as the argument after the method's own
+        match args {
+            0 => c.extend_from_slice(&[0x48, 0x8B, 0x4D, 0x98]),
+            1 => c.extend_from_slice(&[0x48, 0x8B, 0x55, 0x98]),
+            2 => c.extend_from_slice(&[0x4C, 0x8B, 0x45, 0x98]),
+            3 => c.extend_from_slice(&[0x4C, 0x8B, 0x4D, 0x98]),
+            n => {
+                c.extend_from_slice(&[0x48, 0x8B, 0x45, 0x98, 0x48, 0x89, 0x84, 0x24]);
+                c.extend_from_slice(&(0x20 + 8 * (n as u32 - 4)).to_le_bytes());
+            }
+        }
+        call(&mut c, postfix);
+        c.extend_from_slice(&store);
+    }
+    c.extend_from_slice(&[0x48, 0x8B, 0x45, 0x98]);
+    c.extend_from_slice(&leave);
+    if c.len() > 1024 {
+        return false;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), stub, c.len()) };
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe { FlushInstructionCache(GetCurrentProcess(), stub.cast(), c.len()) };
+    // the stub complete before any call reaches it
+    jump(code, len, stub as usize)
+}
+
 /// Reads the `T` at `offset` of the object (or static data) at `base`.
 ///
 /// # Safety
@@ -434,10 +684,21 @@ pub fn prefix_at(code: *mut u8, hook: usize) -> bool {
 /// disp8], reg / imm32; `None` otherwise.
 #[cfg(target_arch = "x86_64")]
 fn prologue_length(code: &[u8], at_least: usize) -> Option<usize> {
+    prologue_length_in(code, at_least, false)
+}
+
+/// [`prologue_length`]; with `rip`, also `cmp byte [rip + disp32], imm8` and its `jne` (IL2CPP's
+/// class initialisation check at the start of its methods), which [`trampoline`] relocates.
+#[cfg(target_arch = "x86_64")]
+fn prologue_length_in(code: &[u8], at_least: usize, rip: bool) -> Option<usize> {
     let mut i = 0;
     while i < at_least {
         let c = &code[i..];
         let n = match c {
+            [0x80, 0x3D, _, _, _, _, _, ..] if rip => 7,
+            // the check's jne (its target after the bytes the hook writes over: always so for
+            // a check, it skips the initialisation that follows)
+            [0x75, 0x0E..=0x7F, ..] if rip => 2,
             [0x50..=0x57, ..] => 1,
             [0x40 | 0x41, 0x50..=0x57, ..] => 2,
             // lea rbp, [rsp + disp8 / disp32]
@@ -458,6 +719,18 @@ fn prologue_length(code: &[u8], at_least: usize) -> Option<usize> {
             // mov [rbp + disp8], reg; mov qword [rbp + disp8], imm32
             [0x48 | 0x4C, 0x89, modrm, _, ..] if modrm >> 6 == 1 && modrm & 7 == 5 => 4,
             [0x48, 0xC7, modrm, _, ..] if modrm >> 6 == 1 && modrm & 7 == 5 => 8,
+            // mov byte [reg + disp8 / disp32], imm8 (no SIB)
+            [0xC6, modrm, ..] if modrm >> 6 == 1 && modrm & 7 != 4 => 4,
+            [0xC6, modrm, ..] if modrm >> 6 == 2 && modrm & 7 != 4 => 7,
+            // mov r32, imm32
+            [0xB8..=0xBF, ..] => 5,
+            // lea rsp, [rsp + disp8] (Mono's padding)
+            [0x48, 0x8D, 0x64, 0x24, ..] => 5,
+            // nops
+            [0x90, ..] => 1,
+            [0x66, 0x90, ..] => 2,
+            [0x0F, 0x1F, 0x40, ..] => 4,
+            [0x0F, 0x1F, 0x44, 0x00, ..] => 5,
             _ => return None,
         };
         i += n;
@@ -475,7 +748,7 @@ pub unsafe fn array_items(array: *const u8) -> Vec<*const u8> {
         return Vec::new();
     }
     let ptr = size_of::<usize>();
-    let len = unsafe { read::<usize>(array, 3 * ptr) }.min(64);
+    let len = unsafe { read::<usize>(array, 3 * ptr) }.min(4096);
     (0..len).map(|i| unsafe { read::<*const u8>(array, 4 * ptr + i * ptr) }).collect()
 }
 
@@ -491,3 +764,116 @@ pub unsafe fn write<T: Copy>(base: *mut u8, offset: usize, value: T) {
     unsafe { (base.add(offset) as *mut T).write_unaligned(value) }
 }
 
+
+/// The protections tried to write a method's IL, in order: `PAGE_EXECUTE_READWRITE`,
+/// `PAGE_READWRITE`, `PAGE_WRITECOPY`.
+const IL_PROTECTIONS: [u32; 3] = [0x40, 0x04, 0x08];
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod trampoline_tests {
+    use super::{prologue_length, prologue_length_in, trampoline};
+
+    /// Prologues the hooks took before IL2CPP's `cmp byte [rip + disp32], imm8` was known (the
+    /// Mono games'): same length, and a trampoline holding the same bytes, then the jump back.
+    const OLD: &[&[u8]] = &[
+        &[
+            0x55, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0x75, 0xF8, 0x48, 0x89,
+            0x7D, 0xF0,
+        ],
+        &[
+            0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0xF1, 0x48, 0x8B,
+            0xC2, 0x90,
+        ],
+        &[
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x90,
+            0x90, 0x90,
+        ],
+    ];
+
+    fn padded(code: &[u8]) -> Vec<u8> {
+        let mut v = code.to_vec();
+        v.resize(64, 0xCC);
+        v
+    }
+
+    #[test]
+    fn old_prologues_unchanged() {
+        for code in OLD {
+            let code = padded(code);
+            let len = prologue_length(&code, 14).expect("an old prologue");
+            assert_eq!(prologue_length_in(&code, 14, true), Some(len));
+            let (t, n) = trampoline(code.as_ptr() as *mut u8).expect("a trampoline");
+            assert_eq!(n, len);
+            let made = unsafe { std::slice::from_raw_parts(t as *const u8, len + 14) };
+            assert_eq!(
+                &made[..len],
+                &code[..len],
+                "the original's bytes, as they were"
+            );
+            assert_eq!(&made[len..len + 6], &[0xFF, 0x25, 0, 0, 0, 0]);
+            assert_eq!(
+                u64::from_le_bytes(made[len + 6..len + 14].try_into().unwrap()),
+                code.as_ptr() as u64 + len as u64
+            );
+        }
+    }
+
+    #[test]
+    fn rip_compare_only_in_trampolines() {
+        // Speedstorm's: push rbx; sub rsp, 0x20; cmp byte [rip + 0x43b9851], 0; mov rbx, rcx
+        let code = padded(&[
+            0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x3D, 0x51, 0x98, 0x3B, 0x04, 0x00, 0x48,
+            0x8B, 0xD9,
+        ]);
+        assert_eq!(
+            prologue_length(&code, 14),
+            None,
+            "the other hooks: as before"
+        );
+        assert_eq!(prologue_length_in(&code, 14, true), Some(16));
+        let (t, n) = trampoline(code.as_ptr() as *mut u8).expect("a trampoline");
+        assert_eq!(n, 16);
+        let made = unsafe { std::slice::from_raw_parts(t as *const u8, 40) };
+        let target = code.as_ptr() as u64 + 13 + 0x043B_9851;
+        let mut want = vec![0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x50, 0x48, 0xB8];
+        want.extend_from_slice(&target.to_le_bytes());
+        want.extend_from_slice(&[
+            0x80, 0x38, 0x00, 0x58, 0x48, 0x8B, 0xD9, 0xFF, 0x25, 0, 0, 0, 0,
+        ]);
+        want.extend_from_slice(&(code.as_ptr() as u64 + 16).to_le_bytes());
+        assert_eq!(&made[..want.len()], &want[..]);
+    }
+
+    #[test]
+    fn check_branch_relocated() {
+        // OperatorUtil.get_CreditsPerSession: push rbx; sub rsp, 0x20; cmp byte [rip + ..], 0;
+        // jne +0x1F
+        let code = padded(&[
+            0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x3D, 0x57, 0x3F, 0x11, 0x04, 0x00, 0x75,
+            0x1F, 0x48,
+        ]);
+        assert_eq!(prologue_length(&code, 14), None);
+        let (t, n) = trampoline(code.as_ptr() as *mut u8).expect("a trampoline");
+        assert_eq!(n, 15);
+        // 6 bytes, the check (15), then the branch
+        let made = unsafe { std::slice::from_raw_parts((t as *const u8).add(21), 30) };
+        let mut want = vec![0x74, 0x0E, 0xFF, 0x25, 0, 0, 0, 0];
+        want.extend_from_slice(&(code.as_ptr() as u64 + 15 + 0x1F).to_le_bytes());
+        want.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        want.extend_from_slice(&(code.as_ptr() as u64 + 15).to_le_bytes());
+        assert_eq!(made, &want[..]);
+    }
+}
+
+#[cfg(test)]
+mod il_protection_tests {
+    use super::IL_PROTECTIONS;
+
+    #[test]
+    fn writable_without_execute_tried() {
+        // a read-only file view takes read-write or write-copy, never execute
+        assert_eq!(IL_PROTECTIONS[0], windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE);
+        assert!(IL_PROTECTIONS.contains(&windows_sys::Win32::System::Memory::PAGE_READWRITE));
+        assert!(IL_PROTECTIONS.contains(&windows_sys::Win32::System::Memory::PAGE_WRITECOPY));
+    }
+}

@@ -227,6 +227,32 @@ fn replace_tracking() {
     log!("boys: the camera's tracking not found");
 }
 
+/// `HASP.EnvConfig.IsBoys()` (static, no argument): the developer's switch present.
+extern "C" fn is_boys() -> i32 {
+    1
+}
+
+/// `HASP.EnvConfig.IsBoys` replaced as soon as the game's assembly is loaded (its licence
+/// screens ask it at the first scene).
+fn replace_is_boys() {
+    use wal_payload_common::mono::mono;
+    for _ in 0..60_000 {
+        std::thread::sleep(Duration::from_millis(2));
+        let Some(m) = mono() else { continue };
+        if !m.attach() {
+            continue;
+        }
+        let config = m.class(m.image("Assembly-CSharp"), "HASP", "EnvConfig");
+        if config.is_null() {
+            continue;
+        }
+        let ok = m.replace(m.method(config, "IsBoys", 0), is_boys as *const () as usize);
+        log!("boys: EnvConfig.IsBoys answers true ({ok})");
+        return;
+    }
+    log!("boys: EnvConfig not found");
+}
+
 fn resolve(name: &str, module: &str) -> Option<usize> {
     let f = |f: usize| Some(f);
     match module {
@@ -251,12 +277,27 @@ fn resolve(name: &str, module: &str) -> Option<usize> {
     }
 }
 
+/// The developer's switch file.
+const SWITCH: &str = "C:\\Boys";
+
 pub fn init() {
     // the developer's switch: no dongle, no licence time
-    if std::fs::metadata("C:\\Boys").is_err() {
-        match std::fs::write("C:\\Boys", b"") {
+    if std::fs::metadata(SWITCH).is_err() {
+        match std::fs::write(SWITCH, b"") {
             Ok(()) => log!("boys: C:\\Boys created"),
-            Err(e) => log!("boys: C:\\Boys: {e}"),
+            // native Windows: a user makes no file in C:'s root (the licence screen, "Identity
+            // Check", stayed): the run directory's, opened as C:\Boys
+            Err(e) => match std::env::current_dir().map(|d| d.join("Boys")) {
+                Ok(local) if std::fs::metadata(&local).is_ok() || std::fs::write(&local, b"").is_ok() => {
+                    log!("boys: C:\\Boys: {e}: {} instead", local.display());
+                    wal_payload_common::drive::redirect_file(SWITCH, &local.display().to_string());
+                    // EnvConfig.IsBoys's File.Exists answered without the redirected file
+                    // functions (the box: no C:\Boys query in the file trace): the method
+                    // itself answers true
+                    std::thread::spawn(replace_is_boys);
+                }
+                _ => log!("boys: C:\\Boys: {e}"),
+            },
         }
     }
     mono_imports::hook(resolve);
@@ -267,6 +308,16 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_in_drive_c_root() {
+        assert_eq!(SWITCH, "C:\\Boys");
+    }
+
+    #[test]
+    fn developer_switch_on() {
+        assert_eq!(is_boys(), 1);
+    }
 
     #[test]
     fn checksum() {

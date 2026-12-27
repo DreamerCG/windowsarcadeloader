@@ -2,7 +2,7 @@
 //! a symbolized stack scan (`module+offset` of every stack value pointing into a module).
 //! Wine's own traces only give the faulting address; this shows which game code led there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
@@ -83,14 +83,218 @@ fn dump_image() {
 
 pub fn init() {
     unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+    let wine = crate::registry::under_wine();
+    if !wine {
+        unsafe { AddVectoredExceptionHandler(1, Some(thread_name_handler)) };
+    }
+    // (under Wine on request, `WAL_EXIT_TRACE=1`: a game ending silently)
+    if !wine || std::env::var("WAL_EXIT_TRACE").is_ok_and(|v| v.trim() == "1") {
+        // who ends the game, with which code (an old C runtime's abort() is a silent
+        // ExitProcess(3): Arctic Thunder, Ultimate Arctic Thunder on native Windows)
+        STARTED.get_or_init(std::time::Instant::now);
+        // (a second later: the game module and its folder set by the system payload first)
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            crate::late_hooks::hook("kernel32.dll", "ExitProcess", exit_process as *const () as usize, &ORIG_EXIT_PROCESS);
+        });
+    }
+}
+
+static ORIG_EXIT_PROCESS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn exit_process(code: u32) {
+    if logged_exit(code, STARTED.get().map_or(0, |t| t.elapsed().as_secs())) {
+        let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 12];
+        let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        let callers: Vec<String> = frames[..n].iter().map(|&f| symbolize(f as usize).unwrap_or_else(|| format!("{f:?}"))).collect();
+        log!("exit: ExitProcess({code:#x}) from {}", callers.join(" < "));
+    }
+    let orig: unsafe extern "system" fn(u32) = unsafe { std::mem::transmute(ORIG_EXIT_PROCESS.load(Ordering::Relaxed)) };
+    unsafe { orig(code) }
+}
+
+/// The payload unloaded at the process' end (its `DLL_PROCESS_DETACH`, `reserved` set): in the
+/// first minute, who ended it (any way but TerminateProcess: the C runtime DLL's exit, which
+/// the executable's ExitProcess import hook misses: ReVolt on native Windows).
+pub fn at_process_exit() {
+    let secs = STARTED.get().map_or(u64::MAX, |t| t.elapsed().as_secs());
+    // ExitProcess sets the status before the DLLs are detached (STILL_ACTIVE: not known)
+    let mut code = 0u32;
+    unsafe { windows_sys::Win32::System::Threading::GetExitCodeProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut code) };
+    let code = if code == 259 { 0 } else { code };
+    if !logged_exit(code, secs) {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 24];
+    let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let callers: Vec<String> = frames[..n].iter().map(|&f| symbolize(f as usize).unwrap_or_else(|| format!("{f:?}"))).collect();
+    log!("exit: process ending with code {code:#x} after {secs} s, from {}", callers.join(" < "));
+}
+
+/// When the payload started (early clean exits are failures to start: ReVolt's exit 0 after
+/// its display mode change, native Windows).
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// An exit worth its callers in the log: a failure (not 0), or a clean one in the first minute.
+fn logged_exit(code: u32, secs: u64) -> bool {
+    code != 0 || secs < 60
+}
+
+#[cfg(test)]
+mod exit_tests {
+    #[test]
+    fn failures_logged() {
+        assert!(super::logged_exit(3, 600));
+        assert!(super::logged_exit(0xC000_0005, 600));
+        assert!(super::logged_exit(0, 5));
+        assert!(!super::logged_exit(0, 600));
+    }
+}
+
+/// The Visual C++ "set thread name" exception (`RaiseException(0x406D1388)`, for a debugger).
+const MS_VC_THREAD_NAME: u32 = 0x406D_1388;
+
+/// Native Windows: the thread name exception continued (its `RaiseException` returns), as
+/// Wine does without a debugger. Arctic Thunder raises it with no handler of its own: Windows
+/// ended the process at once (exit code 0x406D1388).
+unsafe extern "system" fn thread_name_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode } as u32;
+    if continued_exception(code) {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log!("crash: thread name exception (0x406D1388) continued");
+        }
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+static OTHER_REPORTS: AtomicUsize = AtomicUsize::new(0);
+
+/// An exception code worth logging: not a system status of its own report (access violation,
+/// ...), not the debugger notifications programs raise routinely (OutputDebugString, thread
+/// names, breakpoints, C++ / CLR / Delphi exceptions).
+fn unusual_exception(code: u32) -> bool {
+    // system codes that end a process (stack buffer overrun, stack overflow, heap corruption)
+    if matches!(code, 0xC000_0409 | 0xC000_00FD | 0xC000_0374) {
+        return true;
+    }
+    // `WAL_CRASH_ALL=1`: every code but the thread name's and the debug strings' (logged as
+    // text, `debug_string`): an engine's own crash handler catching what the others skip
+    // (JoJo's Last Survivor's "Fatal error!" box)
+    if all_exceptions() {
+        return !matches!(code, MS_VC_THREAD_NAME | 0x4001_0006 | 0x4001_000A) && code != EXCEPTION_ACCESS_VIOLATION as u32 && code != EXCEPTION_MSVC_CPP as u32;
+    }
+    !matches!(code, 0x4001_0006 | 0x4001_000A | MS_VC_THREAD_NAME | 0x8000_0003 | 0x8000_0004 | 0xE06D_7363 | 0xE043_4352 | 0xE043_4F4D | 0x0EED_FADE | 0x0EED_FACE | 0xC000_0005 | 0xC000_001D)
+        && code & 0xF000_0000 != 0xC000_0000
+}
+
+#[cfg(test)]
+mod unusual_exception_tests {
+    #[test]
+    fn program_codes_only() {
+        assert!(super::unusual_exception(3));
+        assert!(super::unusual_exception(0x2000_0001));
+        assert!(!super::unusual_exception(0x4001_0006));
+        assert!(!super::unusual_exception(0xE06D_7363));
+        assert!(!super::unusual_exception(0xC000_0094));
+        assert!(!super::unusual_exception(0x406D_1388));
+        assert!(super::unusual_exception(0xC000_0409)); // stack buffer overrun
+        assert!(super::unusual_exception(0xC000_00FD)); // stack overflow
+    }
+}
+
+fn all_exceptions() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("WAL_CRASH_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `WAL_CRASH_ALL=1`: an OutputDebugStringA exception's text (parameters: length, string).
+fn debug_string(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) {
+    let (len, text) = (record.ExceptionInformation[0], record.ExceptionInformation[1]);
+    if len == 0 || len > 4096 || !readable(text, len) {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, len) };
+    log!("debug: {}", String::from_utf8_lossy(bytes).trim_end_matches(['\0', '\r', '\n']));
+}
+
+fn continued_exception(code: u32) -> bool {
+    code == MS_VC_THREAD_NAME
+}
+
+#[cfg(test)]
+mod thread_name_tests {
+    #[test]
+    fn only_the_thread_name_exception() {
+        assert!(super::continued_exception(0x406D_1388));
+        assert!(!super::continued_exception(0xC000_0005));
+        assert!(!super::continued_exception(0xE06D_7363));
+    }
 }
 
 /// `module+offset` for an address inside a loaded module.
+/// Memory outside every module: its allocation, and whether an image (MZ) is mapped there.
+fn region(addr: usize) -> Option<String> {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return None;
+    }
+    let base = mbi.AllocationBase as usize;
+    let image = readable(base, 2) && unsafe { std::ptr::read_volatile(base as *const u16) } == 0x5a4d;
+    Some(format!("[allocation {base:#x}+{:#x}{}, protect {:#x}]", addr - base, if image { " MZ" } else { "" }, mbi.Protect))
+}
+
+/// Code outside every module in a Mono game: the JIT-compiled managed method holding it.
+fn mono_symbol(addr: usize) -> Option<String> {
+    use std::ffi::{c_char, c_void, CStr};
+    let mono = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::w!("mono.dll")) };
+    if mono.is_null() {
+        return None;
+    }
+    let export = |name: &CStr| unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(mono, name.as_ptr().cast()) };
+    let (root, find, method, start, full) = (
+        export(c"mono_domain_get")?,
+        export(c"mono_jit_info_table_find")?,
+        export(c"mono_jit_info_get_method")?,
+        export(c"mono_jit_info_get_code_start")?,
+        export(c"mono_method_full_name")?,
+    );
+    unsafe {
+        let root: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(root);
+        let find: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(find);
+        let method: unsafe extern "C" fn(*mut c_void) -> *mut c_void = std::mem::transmute(method);
+        let start: unsafe extern "C" fn(*mut c_void) -> usize = std::mem::transmute(start);
+        let full: unsafe extern "C" fn(*mut c_void, i32) -> *const c_char = std::mem::transmute(full);
+        // the thread's domain (Unity's child domain), then the root domain
+        let mut ji = std::ptr::null_mut();
+        for domain in [root(), export(c"mono_get_root_domain").map_or(std::ptr::null_mut(), |f| {
+            let f: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(f);
+            f()
+        })] {
+            if !domain.is_null() {
+                ji = find(domain, addr as *mut c_void);
+                if !ji.is_null() {
+                    break;
+                }
+            }
+        }
+        if ji.is_null() {
+            return None;
+        }
+        let m = method(ji);
+        let name = if m.is_null() { std::ptr::null() } else { full(m, 1) };
+        let name = if name.is_null() { "?".into() } else { CStr::from_ptr(name).to_string_lossy().into_owned() };
+        Some(format!("[managed] {name}+{:#x}", addr - start(ji)))
+    }
+}
+
 pub fn symbolize(addr: usize) -> Option<String> {
     let mut module: HMODULE = std::ptr::null_mut();
     let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     if unsafe { GetModuleHandleExW(flags, addr as *const u16, &mut module) } == 0 || module.is_null() {
-        return None;
+        return mono_symbol(addr);
     }
     let mut name = [0u16; 260];
     let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
@@ -121,7 +325,18 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     } else if code == EXCEPTION_MSVC_CPP {
         &CPP_REPORTS
+    } else if code as u32 == 0x4001_0006 && all_exceptions() {
+        debug_string(record);
+        return EXCEPTION_CONTINUE_SEARCH;
     } else {
+        // a program's own exception code (RaiseException): Arctic Thunder ended by an unhandled
+        // exception 0x3 on native Windows, nothing in the log
+        if unusual_exception(code as u32) && OTHER_REPORTS.fetch_add(1, Ordering::Relaxed) < 4 {
+            let addr = record.ExceptionAddress as usize;
+            let params: Vec<String> = record.ExceptionInformation[..(record.NumberParameters as usize).min(4)].iter().map(|p| format!("{p:#x}")).collect();
+            log!("crash: [tid {:x}] exception {:#x} at {addr:#x} ({}), flags {:#x}, parameters [{}]", unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, code as u32, symbolize(addr).unwrap_or_default(), record.ExceptionFlags, params.join(", "));
+            log_context(info, false);
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     };
     if reports.fetch_add(1, Ordering::Relaxed) >= max_reports() {
@@ -219,6 +434,25 @@ fn log_cpp_exception(record: &windows_sys::Win32::System::Diagnostics::Debug::EX
         }
     }
     log!("crash: C++ exception {name} (object {object:#x}, throw info {throw_info:#x}) at {:#x}", record.ExceptionAddress as usize);
+    // `_com_error` {vtable, HRESULT, ...}: the failed call's result (Mario Kart Arcade GP DX's
+    // Direct3D 10 device refused on native Windows)
+    if is_com_error(&name) && readable(object + size_of::<usize>(), 4) {
+        let hr = unsafe { std::ptr::read_volatile((object + size_of::<usize>()) as *const u32) };
+        log!("crash: _com_error HRESULT {hr:#010x}");
+    }
+}
+
+fn is_com_error(type_name: &str) -> bool {
+    type_name.contains("_com_error@@")
+}
+
+#[cfg(test)]
+mod com_error_tests {
+    #[test]
+    fn com_error_type() {
+        assert!(super::is_com_error(".?AV_com_error@@"));
+        assert!(!super::is_com_error(".?AVexception@std@@"));
+    }
 }
 
 fn log_access_violation(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD, addr: usize) {
@@ -226,7 +460,7 @@ fn log_access_violation(record: &windows_sys::Win32::System::Diagnostics::Debug:
     log!(
         "crash: access violation ({} {target:#x}) at {addr:#x} {}",
         if op == 1 { "writing" } else { "reading" },
-        symbolize(addr).unwrap_or_default()
+        symbolize(addr).or_else(|| region(addr)).unwrap_or_default()
     );
     // write overrun: show what was being written just below the faulting address
     if op == 1 && target > 0x10000 && readable(target - 160, 160) {
@@ -422,19 +656,22 @@ pub fn dump_threads_at() {
                 std::thread::sleep(wait);
             }
             log!("hang: thread dump at {at} s");
+            log_loader_lock();
             // `WAL_DUMP_MAIN=1`: the process's first thread only (the game's main loop), its
             // waits included, a few stack scans showing what it waits on
             let main_only = std::env::var("WAL_DUMP_MAIN").is_ok_and(|v| v.trim() == "1");
+            // `WAL_DUMP_DEPTH=<n>`: code addresses logged per stack (default 24)
+            let depth = std::env::var("WAL_DUMP_DEPTH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(24);
             let mut threads = other_threads(0);
             if main_only {
                 threads.truncate(1);
                 for _ in 0..5 {
-                    dump_thread(threads[0], 24, false);
+                    dump_thread(threads[0], depth, false);
                     std::thread::sleep(std::time::Duration::from_millis(97));
                 }
             } else {
                 for &id in &threads {
-                    dump_thread(id, 24, false);
+                    dump_thread(id, depth, false);
                 }
             }
             // where the threads run between their waits: 2 s of instruction pointer samples
@@ -567,6 +804,8 @@ fn dump_thread(id: u32, max: usize, unwind_frames: bool) {
     // (the unwind looks the functions up too: the hang reporter's only, its thread stuck anyway)
     #[cfg(target_arch = "x86_64")]
     let frames = if ok && unwind_frames { unwind(context) } else { Vec::new() };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = unwind_frames;
     unsafe {
         ResumeThread(thread);
         CloseHandle(thread);
@@ -593,6 +832,75 @@ fn dump_thread(id: u32, max: usize, unwind_frames: bool) {
     log!("hang: thread {id} at {ip:#x} {} (sp {sp:#x})", symbolize(ip).unwrap_or_default());
     for (off, v, sym) in found {
         log!("hang:   [sp+{off:#06x}] {v:#x} {sym}");
+    }
+    // the locks its stack names (a wait's critical section is among the words near its top),
+    // with their owner: who a deadlocked thread waits for
+    let mut locks: Vec<usize> = Vec::new();
+    for &v in words.iter().take(256) {
+        if !locks.contains(&v)
+            && let Some((owner, recursion)) = critical_section(v)
+        {
+            locks.push(v);
+            let place = symbolize(v).unwrap_or_else(|| "heap".into());
+            log!("hang:   lock {v:#x} ({place}) held by thread {owner} (x{recursion})");
+        }
+    }
+}
+
+/// The process's loader lock's owner thread logged (`hang:`), when one holds it.
+fn log_loader_lock() {
+    let peb = peb();
+    // PEB.LoaderLock: x86 +0xa0, x64 +0x110
+    let at = peb + if cfg!(target_pointer_width = "64") { 0x110 } else { 0xa0 };
+    if peb == 0 || !readable(at, std::mem::size_of::<usize>()) {
+        return;
+    }
+    let lock = unsafe { std::ptr::read_volatile(at as *const usize) };
+    match critical_section(lock) {
+        Some((owner, recursion)) => log!("hang: loader lock held by thread {owner} (x{recursion})"),
+        None => log!("hang: loader lock free"),
+    }
+}
+
+fn peb() -> usize {
+    let peb: usize;
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        std::arch::asm!("mov {}, fs:[0x30]", out(reg) peb, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+    }
+    peb
+}
+
+/// A held critical section at `at`: (its owner thread, its recursion count). Recognized by its
+/// debug record pointing back to it (`RTL_CRITICAL_SECTION_DEBUG.CriticalSection`).
+fn critical_section(at: usize) -> Option<(usize, i32)> {
+    let word = std::mem::size_of::<usize>();
+    if at < 0x10000 || at % 4 != 0 || !readable(at, 4 * word) {
+        return None;
+    }
+    let read = |a: usize| unsafe { std::ptr::read_volatile(a as *const usize) };
+    let debug = read(at);
+    if debug < 0x10000 || debug == usize::MAX || !readable(debug, 2 * word) || read(debug + word) != at {
+        return None;
+    }
+    // DebugInfo, LockCount (i32), RecursionCount (i32), OwningThread (a pointer-sized id)
+    let recursion = unsafe { std::ptr::read_volatile((at + word + 4) as *const i32) };
+    let owner = read(at + word + 8);
+    (owner != 0).then_some((owner, recursion))
+}
+
+/// The calling thread's frames logged (`prefix` and module+offset per frame), from its caller:
+/// what led to a call (a message box shown by the game: its engine's fatal error). The system's
+/// own walk, which stops at a frame it cannot follow.
+pub fn log_caller_frames(prefix: &str) {
+    let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); 32];
+    let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    for &ip in &frames[..n as usize] {
+        log!("{prefix}   {:#x} {}", ip as usize, symbolize(ip as usize).unwrap_or_default());
     }
 }
 
@@ -858,5 +1166,24 @@ unsafe extern "system" fn hw_break_handler(info: *mut EXCEPTION_POINTERS) -> i32
         // an execution breakpoint: resume past it
         c.EFlags |= 0x10000;
         -1
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    #[test]
+    fn held_critical_section_found() {
+        use windows_sys::Win32::System::Threading::{
+            CRITICAL_SECTION, EnterCriticalSection, GetCurrentThreadId, InitializeCriticalSectionEx, LeaveCriticalSection,
+        };
+        let mut cs: Box<CRITICAL_SECTION> = Box::new(unsafe { std::mem::zeroed() });
+        // RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO: a debug record even on Windows 8+
+        unsafe { InitializeCriticalSectionEx(&mut *cs, 0, 0x1000_0000) };
+        let at = &*cs as *const CRITICAL_SECTION as usize;
+        assert_eq!(super::critical_section(at), None);
+        unsafe { EnterCriticalSection(&mut *cs) };
+        assert_eq!(super::critical_section(at), Some((unsafe { GetCurrentThreadId() } as usize, 1)));
+        unsafe { LeaveCriticalSection(&mut *cs) };
+        assert_eq!(super::critical_section(0x1234), None);
     }
 }

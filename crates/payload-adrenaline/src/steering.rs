@@ -1,15 +1,17 @@
 //! The steering board of Need for Speed Heat Takedown (Sarbakan's "AAG-04-0001" board: the
 //! wheel with its motor, the pedals, the nitro button, the operator's keypad, the coin door),
 //! emulated on a serial port (`WAL_NFS_FFB` set: the profile's force feedback strength). Hot
-//! Wheels: Victory Lap has the same board, opened with `RS_232_DLL.dll` (`rs232.rs`).
+//! Wheels: Victory Lap and Disney Speedstorm Arcade have the same board, opened with
+//! `RS_232_DLL.dll` (`rs232.rs`).
 //!
 //! - **Port.** `SteeringManager` lists the ports (`SerialPort.GetPortNames`: the registry's
 //!   `HARDWARE\DEVICEMAP\SERIALCOMM`, here a single [`PORT`]), skips COM1 and opens each
 //!   (Mono's `SerialPort`, 115200 bauds: `kernel32`'s serial functions through `DllImport`,
 //!   `payload-common`'s `serial`) until a board answers `GET_TARGET_INFO` with product 1, firmware
 //!   5.35 (else it flashes the firmware). The LED strips and spotlight boards' managers then try
-//!   the same port: refused while the steering board has it open, as a real port's exclusive
-//!   access (else their probes would read its stream).
+//!   every port: the steering board's refused while it is open, as a real port's exclusive
+//!   access (else their probes would read its stream); their boards are on COM4 and COM5
+//!   (`nfsboards.rs`).
 //! - **Frames.** `FE src cmd len(u16) payload.. sum`: `sum` makes the xor of `FE` and every
 //!   byte after it 0; the board escapes a `FE` byte as `FE FE` (the PC escapes only its sum).
 //! - **Board to PC.** Every poll (15 ms) `EVENT_STEERING_POSITION` (14: wheel -1..=1, positive
@@ -189,6 +191,11 @@ static COIN_HELD: AtomicBool = AtomicBool::new(false);
 
 /// The board's events: the wheel and pedals every poll, the keys and the coin counter on a change.
 fn idle() -> Vec<u8> {
+    // Disney Speedstorm Arcade's card binder open: player 1's inputs are its own
+    #[cfg(target_pointer_width = "64")]
+    if crate::speedstorm_binder::blocking() {
+        return frame(EVENT_STEERING_POSITION, &[0; 13]);
+    }
     let stick = wal_payload_common::input(0);
     let wheel = (f32::from(stick.axis(Axis::LeftX)) / 32767.0).clamp(-1.0, 1.0);
     let pedal = |a: Axis| (f32::from(stick.axis(a).max(0)) / 32767.0).clamp(0.0, 1.0);
@@ -253,23 +260,30 @@ pub fn init() {
     log!("steering: Need for Speed steering board on {PORT}, force feedback {}%", ffb_strength());
 }
 
-// The port, exclusive: refused while open.
+// The ports, exclusive: refused while open.
 
 type P = *mut c_void;
-static OPEN: AtomicBool = AtomicBool::new(false);
+/// Which of the emulated ports are open: the steering board's, then the other boards'
+/// (`nfsboards.rs`).
+static OPEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn is_board(h: P) -> bool {
-    serial::port_of(h).is_some_and(|p| p.eq_ignore_ascii_case(PORT))
+/// One of the emulated ports: the steering board's, the LED strips' or the spotlight's.
+fn emulated_port(name: &str) -> Option<&'static str> {
+    let name = name.strip_prefix("\\\\.\\").unwrap_or(name);
+    [PORT].into_iter().chain(crate::nfsboards::PORTS).find(|p| p.eq_ignore_ascii_case(name))
 }
 
-/// A second open of the board's port refused (the LED strips and spotlight managers try it
-/// again every few seconds: logged once).
+/// A second open of an emulated port refused, as a real port's exclusive access (the
+/// managers probe every listed port, again every few seconds: logged once per port).
 fn refused(name: &str) -> bool {
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    let refuse = OPEN.load(Ordering::Relaxed) && name.strip_prefix("\\\\.\\").unwrap_or(name).eq_ignore_ascii_case(PORT);
+    static LOGGED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let Some(port) = emulated_port(name) else { return false };
+    let refuse = OPEN.lock().unwrap().iter().any(|p| p == port);
     if refuse {
-        if !LOGGED.swap(true, Ordering::Relaxed) {
-            log!("steering: {PORT} already open: access denied");
+        let mut logged = LOGGED.lock().unwrap();
+        if !logged.contains(&port) {
+            logged.push(port);
+            log!("steering: {port} already open: access denied");
         }
         unsafe { windows_sys::Win32::Foundation::SetLastError(5) }; // ERROR_ACCESS_DENIED
     }
@@ -277,8 +291,8 @@ fn refused(name: &str) -> bool {
 }
 
 fn opened(h: P) -> P {
-    if is_board(h) {
-        OPEN.store(true, Ordering::Relaxed);
+    if let Some(port) = serial::port_of(h).and_then(|p| emulated_port(&p)) {
+        OPEN.lock().unwrap().push(port.to_string());
     }
     h
 }
@@ -307,8 +321,8 @@ unsafe extern "system" fn create_file_w(name: *const u16, a: u32, s: u32, sa: P,
 
 unsafe extern "system" fn close_handle(h: P) -> i32 {
     type F = unsafe extern "system" fn(P) -> i32;
-    if is_board(h) {
-        OPEN.store(false, Ordering::Relaxed);
+    if let Some(port) = serial::port_of(h).and_then(|p| emulated_port(&p)) {
+        OPEN.lock().unwrap().retain(|p| p != port);
     }
     let close: F = unsafe { std::mem::transmute(serial::replacement("CloseHandle").unwrap()) };
     unsafe { close(h) }
@@ -324,17 +338,80 @@ pub fn resolve_kernel32(name: &str) -> Option<usize> {
     }
 }
 
-// The serial port list (`HARDWARE\DEVICEMAP\SERIALCOMM`): the board's port only, or Hot
-// Wheels' three boards' ports.
+// The serial port list (`HARDWARE\DEVICEMAP\SERIALCOMM`): the three boards' ports (Need for
+// Speed's steering, LED strips and spotlight; Hot Wheels' three boards).
 
 /// The list's key handle, never a real one.
 pub const PORTS_KEY: usize = 0x5e71a1;
+
+/// The emulated port list's key: the payload's own handle, or the real
+/// `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` key opened by a `RegOpenKeyExW` Mono resolved before
+/// the payload's hook (native Windows, Need for Speed Heat Takedown: the box's real list read,
+/// "STEERING INITIALIZATION FAILED").
+fn is_ports_key(key: P) -> bool {
+    key as usize == PORTS_KEY || key_name(key).is_some_and(|name| is_serialcomm_path(&name))
+}
+
+/// A registry key's full name (`\REGISTRY\MACHINE\...`), from `NtQueryKey`.
+fn key_name(key: P) -> Option<String> {
+    type F = unsafe extern "system" fn(P, u32, *mut u8, u32, *mut u32) -> i32;
+    static QUERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let f = *QUERY.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        GetProcAddress(GetModuleHandleW(windows_sys::w!("ntdll.dll")), c"NtQueryKey".as_ptr().cast()).map_or(0, |f| f as usize)
+    });
+    // the predefined keys (HKEY_LOCAL_MACHINE...: 0x80000000.., sign-extended on 64-bit)
+    let v = key as isize;
+    let predefined = (v as i32) as isize == v && (0x8000_0000..=0x8000_0010).contains(&(v as i32 as u32));
+    if f == 0 || key.is_null() || predefined {
+        return None;
+    }
+    // KEY_NAME_INFORMATION: u32 byte length, then the UTF-16 name
+    let mut buf = [0u8; 600];
+    let mut len = 0u32;
+    if unsafe { std::mem::transmute::<usize, F>(f)(key, 3, buf.as_mut_ptr(), buf.len() as u32, &mut len) } != 0 {
+        return None;
+    }
+    let bytes = (u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize).min(buf.len() - 4);
+    let wide: Vec<u16> = buf[4..4 + bytes].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&wide))
+}
+
+fn is_serialcomm_path(name: &str) -> bool {
+    name.to_ascii_uppercase().trim_end_matches('\\').ends_with("\\HARDWARE\\DEVICEMAP\\SERIALCOMM")
+}
+
+#[cfg(test)]
+mod ports_key_tests {
+    use super::is_serialcomm_path;
+
+    #[test]
+    fn serialcomm_key_names() {
+        assert!(is_serialcomm_path("\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\SERIALCOMM"));
+        assert!(is_serialcomm_path("\\REGISTRY\\MACHINE\\hardware\\devicemap\\SerialComm"));
+        assert!(!is_serialcomm_path("\\REGISTRY\\MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO"));
+        assert!(!is_serialcomm_path("\\REGISTRY\\USER\\S-1\\Software\\SERIALCOMMX"));
+    }
+
+    #[test]
+    fn handle_names_read() {
+        // a real key's name comes back, the predefined ones are not queried
+        use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW};
+        let mut key = std::ptr::null_mut();
+        assert_eq!(unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, windows_sys::w!("HARDWARE"), 0, KEY_READ, &mut key) }, 0);
+        let name = super::key_name(key.cast()).unwrap();
+        unsafe { RegCloseKey(key) };
+        assert!(name.to_ascii_uppercase().ends_with("\\MACHINE\\HARDWARE"), "{name}");
+        assert!(super::key_name(HKEY_LOCAL_MACHINE.cast()).is_none());
+    }
+}
 
 /// The ports listed: [`PORT`] for the steering board; COM3 to COM5 for Hot Wheels: Kings of the
 /// Road (`KaboomManager` gives each of its boards the next port, COM1 skipped: its library is
 /// the payload's, no port opened).
 fn listed() -> &'static [&'static str] {
-    if enabled() { &[PORT] } else { &["COM3", "COM4", "COM5"] }
+    // Need for Speed: the steering board's, the LED strips' and the spotlight's (`nfsboards.rs`)
+    &["COM3", "COM4", "COM5"]
 }
 
 /// A port's value name.
@@ -349,7 +426,7 @@ fn wide(s: &str) -> Vec<u16> {
 /// `RegQueryInfoKeyW`: a value a port, no sub key.
 unsafe extern "system" fn reg_query_info_key_w(key: P, class: *mut u16, class_len: *mut u32, reserved: *mut u32, sub_keys: *mut u32, max_sub_key: *mut u32, max_class: *mut u32, values: *mut u32, max_value_name: *mut u32, max_value: *mut u32, security: *mut u32, last_write: *mut u64) -> i32 {
     type F = unsafe extern "system" fn(P, *mut u16, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32, *mut u32, *mut u64) -> i32;
-    if key as usize != PORTS_KEY {
+    if !is_ports_key(key) {
         return unsafe { advapi32::<F>(c"RegQueryInfoKeyW")(key, class, class_len, reserved, sub_keys, max_sub_key, max_class, values, max_value_name, max_value, security, last_write) };
     }
     let set = |p: *mut u32, v: u32| {
@@ -357,6 +434,10 @@ unsafe extern "system" fn reg_query_info_key_w(key: P, class: *mut u16, class_le
             unsafe { *p = v };
         }
     };
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log!("steering: serial port list read ({:?}, key {key:?})", listed());
+    }
     set(class_len, 0);
     set(sub_keys, 0);
     set(max_sub_key, 0);
@@ -375,12 +456,16 @@ unsafe extern "system" fn reg_query_info_key_w(key: P, class: *mut u16, class_le
 /// `RegEnumValueW`: a port's value.
 unsafe extern "system" fn reg_enum_value_w(key: P, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, kind: *mut u32, data: *mut u8, data_len: *mut u32) -> i32 {
     type F = unsafe extern "system" fn(P, u32, *mut u16, *mut u32, *mut u32, *mut u32, *mut u8, *mut u32) -> i32;
-    if key as usize != PORTS_KEY {
+    if !is_ports_key(key) {
         return unsafe { advapi32::<F>(c"RegEnumValueW")(key, index, name, name_len, reserved, kind, data, data_len) };
     }
     let Some(port) = listed().get(index as usize) else {
         return 259; // ERROR_NO_MORE_ITEMS
     };
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log!("steering: serial port {port} listed");
+    }
     let value = wide(&value_name(index as usize));
     if name_len.is_null() || (unsafe { *name_len } as usize) < value.len() {
         return 234; // ERROR_MORE_DATA
@@ -393,7 +478,7 @@ unsafe extern "system" fn reg_enum_value_w(key: P, index: u32, name: *mut u16, n
 /// `RegQueryValueExW`: a port's name (REG_SZ), by its value name.
 unsafe extern "system" fn reg_query_value_ex_w(key: P, name: *const u16, reserved: *mut u32, kind: *mut u32, data: *mut u8, data_len: *mut u32) -> i32 {
     type F = unsafe extern "system" fn(P, *const u16, *mut u32, *mut u32, *mut u8, *mut u32) -> i32;
-    if key as usize != PORTS_KEY {
+    if !is_ports_key(key) {
         return unsafe { advapi32::<F>(c"RegQueryValueExW")(key, name, reserved, kind, data, data_len) };
     }
     let name = if name.is_null() { String::new() } else { String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, (0..).take_while(|&i| *name.add(i) != 0).count()) }) };
@@ -448,5 +533,16 @@ pub fn resolve_advapi32(name: &str) -> Option<usize> {
         "RegQueryValueEx" => Some(reg_query_value_ex_w as *const () as usize),
         "RegCloseKey" => Some(reg_close_key as *const () as usize),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    #[test]
+    fn emulated_ports() {
+        assert_eq!(super::emulated_port("\\\\.\\COM3"), Some("COM3"));
+        assert_eq!(super::emulated_port("com4"), Some("COM4"));
+        assert_eq!(super::emulated_port("COM5"), Some("COM5"));
+        assert_eq!(super::emulated_port("COM6"), None);
     }
 }

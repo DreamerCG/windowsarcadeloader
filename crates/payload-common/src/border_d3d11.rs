@@ -221,7 +221,7 @@ const IID_FACTORY: GUID = GUID::from_u128(0x7b7166ec_21c7_44ae_b21a_c9ae321ae369
 unsafe extern "system" fn create_swap_chain_hwnd(factory: P, device: P, hwnd: P, desc: *mut u32, fullscreen: P, output: P, out: *mut P) -> HRESULT {
     let orig: unsafe extern "system" fn(P, P, P, *mut u32, P, P, *mut P) -> HRESULT =
         unsafe { std::mem::transmute(CREATE_SWAP_CHAIN_HWND.load(Ordering::Relaxed)) };
-    if !desc.is_null() && unsafe { *desc.add(8) } == 1 {
+    if !crate::dxgi_size::is_own() && !desc.is_null() && unsafe { *desc.add(8) } == 1 {
         unsafe { *desc.add(8) = 0 };
         log!("dxgi: swap chain {}x{} stretched to its window (Sinden frame)", unsafe { *desc }, unsafe { *desc.add(1) });
     }
@@ -229,8 +229,25 @@ unsafe extern "system" fn create_swap_chain_hwnd(factory: P, device: P, hwnd: P,
 }
 
 unsafe extern "system" fn present(swap: P, sync: u32, flags: u32) -> HRESULT {
+    if crate::dxgi_size::is_own() {
+        let orig: unsafe extern "system" fn(P, u32, u32) -> HRESULT = unsafe { std::mem::transmute(PRESENT.load(Ordering::Relaxed)) };
+        return unsafe { orig(swap, sync, flags) };
+    }
+    // a test of a picture not shown itself (composed into another window, or the split screen's):
+    // visible. Its hidden window answered occluded: Mario Party's center then drew nothing more,
+    // waiting for a test to pass
+    if flags & DXGI_PRESENT_TEST != 0 && (crate::split_capture::active() || crate::subwindow_d3d11::skip_present(swap)) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| log!("dxgi: test presents of a captured picture answered visible"));
+        return 0;
+    }
     if flags & DXGI_PRESENT_TEST == 0 {
         compose(swap);
+        // a second window's picture drawn into the main window: not shown itself
+        if crate::subwindow_d3d11::skip_present(swap) {
+            restore(swap);
+            return 0;
+        }
         // split screen: the picture to the launcher, not shown
         if crate::split_capture::present(swap) {
             restore(swap);
@@ -247,8 +264,25 @@ unsafe extern "system" fn present(swap: P, sync: u32, flags: u32) -> HRESULT {
 }
 
 unsafe extern "system" fn present1(swap: P, sync: u32, flags: u32, params: P) -> HRESULT {
+    if crate::dxgi_size::is_own() {
+        let orig: unsafe extern "system" fn(P, u32, u32, P) -> HRESULT = unsafe { std::mem::transmute(PRESENT1.load(Ordering::Relaxed)) };
+        return unsafe { orig(swap, sync, flags, params) };
+    }
+    // a test of a picture not shown itself (composed into another window, or the split screen's):
+    // visible. Its hidden window answered occluded: Mario Party's center then drew nothing more,
+    // waiting for a test to pass
+    if flags & DXGI_PRESENT_TEST != 0 && (crate::split_capture::active() || crate::subwindow_d3d11::skip_present(swap)) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| log!("dxgi: test presents of a captured picture answered visible"));
+        return 0;
+    }
     if flags & DXGI_PRESENT_TEST == 0 {
         compose(swap);
+        // a second window's picture drawn into the main window: not shown itself
+        if crate::subwindow_d3d11::skip_present(swap) {
+            restore(swap);
+            return 0;
+        }
         if crate::split_capture::present(swap) {
             restore(swap);
             return 0;
@@ -684,13 +718,46 @@ fn draw(r: &Resources, context: P, back: P, (w, h): (f32, f32), quads: &[Quad]) 
     release(rtv);
 }
 
+/// A swap chain whose window is hidden or parked off the screen: no frame drawn in it. Silent
+/// Scope: Bone Eater's Widescreen Edition reads its parked scope output's 800x480 picture for
+/// its lens; framed too, the one saved copy of the back buffer went from one swap chain's size
+/// to the other's at each present (recreated each time, the frame rate halved) and the main
+/// picture went 4:3 in the screen while the scope was used.
+fn not_shown(swap: P) -> bool {
+    let mut desc: SwapChainDesc = unsafe { std::mem::zeroed() };
+    // IDXGISwapChain::GetDesc
+    com!(swap, 12, fn(*mut SwapChainDesc) -> HRESULT, &mut desc) >= 0 && (crate::bezel::not_shown(desc.window as _) || auxiliary(desc.window as _))
+}
+
+/// A window of the game smaller than half the screen each way while a larger one of it is shown
+/// (the scope output back on the screen): the frame belongs to the picture covering the screen.
+fn auxiliary(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN};
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let small = |r: &windows_sys::Win32::Foundation::RECT| (r.right - r.left) * 2 < sw && (r.bottom - r.top) * 2 < sh;
+    if hwnd.is_null() || unsafe { GetWindowRect(hwnd, &mut r) } == 0 || !small(&r) {
+        return false;
+    }
+    let game = crate::bezel::game_window();
+    let mut g = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    !game.is_null() && game != hwnd && unsafe { GetWindowRect(game, &mut g) } != 0 && !small(&g)
+}
+
 fn compose(swap: P) {
     // Copy callbacks before calling them: callbacks may initialize another overlay.
     let callbacks = CALLBACKS.lock().unwrap().clone();
     for callback in callbacks {
         callback(swap);
     }
-    if crate::border::config().is_none() {
+    // `WAL_SHADER`: the picture (the Sinden frame around it) in the shader chain's swap chain
+    if crate::shader_d3d11::present(swap) {
+        if crate::border::config().is_some() {
+            crate::pointer_d3d11::capture(swap);
+        }
+        return;
+    }
+    if crate::border::config().is_none() || not_shown(swap) {
         return;
     }
     with_back(swap, |back, desc, device, context| {
@@ -797,7 +864,7 @@ fn compose(swap: P) {
 }
 
 fn restore(swap: P) {
-    if crate::border::config().is_none() {
+    if crate::border::config().is_none() || not_shown(swap) {
         return;
     }
     with_back(swap, |back, desc, device, context| {

@@ -22,7 +22,7 @@
 //! `WAL_NESICA_CARD_TAKE_OFF=<n>` from a button press until the end of the credit.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use wal_payload_common::jvs::{self, Encoder, REPORT_OK};
@@ -229,15 +229,52 @@ fn security_key() -> &'static [u8; 16] {
     static KEY: OnceLock<[u8; 16]> = OnceLock::new();
     KEY.get_or_init(|| {
         let path = std::env::var("WAL_NESICA_RFID_KEY_FILE").unwrap_or_else(|_| "C:\\TypeX3Temp.dat".into());
-        match std::fs::read(&path) {
+        if let Ok(d) = std::fs::read(&path)
+            && d.len() >= 16
+        {
+            return d[..16].try_into().unwrap();
+        }
+        let Err(e) = std::fs::write(&path, [0u8; 16]) else { return [0; 16] };
+        // native Windows: the root of drive C: is not writable for a user; the key in the
+        // game's folder, the game's reads of the path sent there
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+        let local = std::env::current_dir().map(|d| d.join(&name)).ok();
+        let Some(local) = local else {
+            log!("rfid: {path} not written: {e}");
+            return [0; 16];
+        };
+        let key = match std::fs::read(&local) {
             Ok(d) if d.len() >= 16 => d[..16].try_into().unwrap(),
             _ => {
-                if let Err(e) = std::fs::write(&path, [0u8; 16]) {
-                    log!("rfid: {path} not written: {e}");
+                if let Err(e2) = std::fs::write(&local, [0u8; 16]) {
+                    log!("rfid: {path} not written ({e}), nor {} ({e2})", local.display());
+                    return [0; 16];
                 }
                 [0; 16]
             }
-        }
+        };
+        let local = local.display().to_string();
+        log!("rfid: {path} not writable ({e}): the key in {local}");
+        wal_payload_common::drive::redirect_file(&path, &local);
+        key
+    })
+}
+
+/// The LCG `(multiplier, increment)` of the reader check: `WAL_NESICA_RFID_LCG=<hex>:<hex>`
+/// (for example `22AD:198F`), else the Type X3 default `0x2253:0x11D7`. Read once: the game
+/// repeats its challenge about every millisecond.
+fn lcg_constants() -> (u32, u32) {
+    static LCG: OnceLock<(u32, u32)> = OnceLock::new();
+    *LCG.get_or_init(|| {
+        const DEFAULT: (u32, u32) = (0x2253, 0x11D7);
+        let Ok(value) = std::env::var("WAL_NESICA_RFID_LCG") else { return DEFAULT };
+        let parsed = value.split_once(':').and_then(|(m, i)| {
+            Some((u32::from_str_radix(m.trim(), 16).ok()?, u32::from_str_radix(i.trim(), 16).ok()?))
+        });
+        parsed.unwrap_or_else(|| {
+            log!("rfid: bad WAL_NESICA_RFID_LCG {value:?}, using the default");
+            DEFAULT
+        })
     })
 }
 
@@ -256,10 +293,16 @@ fn security(node: u8, data: &[u8]) -> Vec<u8> {
     };
     let seed: u16 = 0x1234;
     let mut state = u32::from(seed);
+    let (multiplier, increment) = lcg_constants();
     for _ in 0..2 {
-        state = state.wrapping_mul(0x2253).wrapping_add(0x11D7);
+        state = state.wrapping_mul(multiplier).wrapping_add(increment);
     }
     let word = u16::from(key[(index & 15) as usize]) ^ (state >> 11) as u16;
+    // The game repeats the challenge about every millisecond while it waits: log the first few.
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+        log!("rfid: security node {node:#04x} index {index:#04x} lcg {multiplier:#06X}:{increment:#06X} -> word {word:#06X}");
+    }
     let mut r = Encoder::new();
     r.push(REPORT_OK);
     r.extend(&word.to_le_bytes());

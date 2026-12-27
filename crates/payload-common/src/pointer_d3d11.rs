@@ -59,6 +59,15 @@ pub fn more_players(count: usize, position: fn(usize) -> Option<(f32, f32)>) {
     let _ = PLAYERS.set((count.min(1 + COLORS.len()), position));
 }
 
+/// The window whose picture gets the dots (`None`: every swap chain's).
+static WINDOW: OnceLock<fn() -> Option<usize>> = OnceLock::new();
+
+/// Draws the dots in one window's picture only (Mobile Suit Gundam U.C. Card Builder: the main
+/// window, which shows the hidden touch screen window's picture too).
+pub fn only_window(window: fn() -> Option<usize>) {
+    let _ = WINDOW.set(window);
+}
+
 /// Draws `dot` over the game's picture from its first frame on.
 pub fn init(dot: Dot) {
     if DOT.set(dot).is_ok() {
@@ -190,7 +199,7 @@ impl Resources {
             return None;
         }
         let level = com!(device, 37, fn() -> u32);
-        let hr = com!(device1, 47, fn(u32, *const u32, u32, u32, *const GUID, *mut u32, *mut P) -> HRESULT, 0, &level, 1, 7, &IID_DEVICE, std::ptr::null_mut(), &mut r.state);
+        let hr = com!(device1, 47, fn(u32, *const u32, u32, u32, *const GUID, *mut u32, *mut P) -> HRESULT, crate::d3d11_state::device_context_state_flags(device), &level, 1, 7, &IID_DEVICE, std::ptr::null_mut(), &mut r.state);
         release(device1);
         if hr < 0 || com!(context, 0, fn(*const GUID, *mut P) -> HRESULT, &IID_CONTEXT1, &mut r.context1) < 0 {
             return None;
@@ -223,6 +232,13 @@ impl Drop for Resources {
 
 fn overlay(swap: P) {
     let Some(dot) = DOT.get() else { return };
+    if let Some(window) = WINDOW.get() {
+        // IDXGISwapChain::GetDesc: DXGI_SWAP_CHAIN_DESC, its OutputWindow at 48
+        let mut desc = [0u64; 9];
+        if com!(swap, 12, fn(*mut u64) -> HRESULT, desc.as_mut_ptr()) < 0 || window() != Some(desc[6] as usize) {
+            return;
+        }
+    }
     let mut dots: Vec<((f32, f32), [f32; 3])> = (dot.position)().map(|p| (p, dot.color)).into_iter().collect();
     if let Some((count, position)) = PLAYERS.get() {
         let now = Instant::now();
@@ -274,7 +290,7 @@ fn overlay(swap: P) {
 }
 
 /// `WAL_SCREENSHOT`: the back buffer written as a BMP when a screenshot is due.
-pub(crate) fn capture(swap: P) {
+pub fn capture(swap: P) {
     let Some(path) = crate::screenshot::screenshot_due() else { return };
     let mut back: P = std::ptr::null_mut();
     if com!(swap, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &IID_TEXTURE2D, &mut back) < 0 || back.is_null() {

@@ -105,6 +105,8 @@ pub(crate) fn init() {
         if let Some(o) = unsafe { iat::hook_module(base, "kernel32.dll", "CreateProcessW", create_process as *const () as usize) } {
             ORIG_CREATE_PROCESS.store(o, Ordering::Relaxed);
         }
+        // its picture settings for the cabinet's NVIDIA card not run
+        crate::nvcpl::hook();
     }
 }
 

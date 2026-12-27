@@ -1,7 +1,7 @@
 # Pokkén Tournament (Bandai Namco, 2015, Direct3D 11, 64-bit), updates 24.05 (online:
 # Banapassport cards) and 26.02 (offline) - template, override values in
 # userprofiles/namcoes3/pokken-tournament.yaml. English texts: the dump's
-# Win32/text/master/*.drp rebuilt with wal-pokken-text (docs/IMPLEMENTATION.md).
+# Win32/text/master/*.drp rebuilt with wal-game-translation pokken (docs/IMPLEMENTATION.md).
 system: namcoes3
 name: Pokken Tournament
 
@@ -25,6 +25,9 @@ args: [fullscreen, serverenv=production, verboseLevel=0]
 env:
   # The game reads DirectInput devices too (developer controls): none.
   WAL_DINPUT_DISABLE: "1"
+  # A movie's sound plays only on a stereo device (Windows' 5.1 / 7.1 outputs: the attract
+  # movies stayed black): the game gets a stereo mix format, Windows converts.
+  WAL_WASAPI_STEREO: "1"
   WAL_HIDE_CURSOR: "1"
   # Online: the Banapassport card on the reader (card button, F4 on the keyboard), the cabinet
   # authentication and a game server built into the payload, the players in the dump's

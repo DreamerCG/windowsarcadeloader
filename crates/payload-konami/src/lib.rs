@@ -50,6 +50,13 @@
 //! Steel Chronicle Victroopers (`sc.rs`) is `arkkgg.dll`, run by `wal-avs-boot.exe`: its
 //! `lib_acio.dll`'s `libacio.dll` (the HBHI board: two flight sticks, card reader).
 //!
+//! Monster Retsuden Oreca Battle (`kep.rs`) is `arkkep.dll`, run by `wal-avs-boot.exe`: its P4IO
+//! board (`kep_io.rs`), its card printer (this DLL as `CPUSBXPKM.dll`), its camera's QR decoder
+//! and the card binder (`kep_cards.rs`, `kep_binder.rs`, `kep_art.rs`).
+//!
+//! Otoca D'or (`ncg.rs`) is an older `arkkep.dll`, run by `wal-avs-boot.exe`: the same P4IO
+//! board (`kep_io.rs`, on its `p4io.dll`) and card printer, QR codes through `QRDecode.dll`.
+//!
 //! Hello! Pop'n Music (`hpm.rs`) is `popn.dll`, run by `wal-avs-boot.exe`: its `libacio.dll`
 //! (the HBHI board: two players' start and four buttons).
 //!
@@ -61,6 +68,12 @@
 //!
 //! Silent Hill: The Arcade loads it as `libbms.dll` too, from where `shg.rs` points the
 //! game's I/O library, shaiolib, at the payload.
+//!
+//! Horse Riders 2 loads it as `EloPubIf.dll` (`hr2.rs`: its MiCom I/O bus, card cameras, touch
+//! screen and center station).
+//!
+//! Mocap Sports loads it as `libacio.dll` (`ims.rs`: its two IMSI motion controllers) and as
+//! `dllibacio.dll` (its HBHI board), its libbms imports pointed at the payload.
 //!
 //! Gashaaaan loads it as `iob.dll` (its I/O board library, `f24.rs`), which also answers the
 //! game's camera board library, ballio.
@@ -81,8 +94,9 @@
 //! screen; `ccj_mono.rs`: game settings through Mono), Rainbow Bomber Girl's `winhttp.dll`
 //! (`bbg.rs`; `bbg_system.rs`: its BM-System library; `bbg_io.rs`: its I/O board and touch
 //! screen through Mono, `mono.rs`; `bbg_screen.rs`: its two monitors on one screen), and the
-//! `dxva2.dll` of Silent Scope: Bone Eater's widescreen runtime (`ndd.rs`: its keys, gun and
-//! scope); the modules above are the 32-bit games'. `ark.rs` is the ARK engine games' (Steel
+//! `libacio.dll` of Silent Scope: Bone Eater (`ndd.rs`: BMPU and NDDB boards, projector) and the
+//! `dxva2.dll` of its Widescreen Edition runtime (`ndd_ws.rs`: its keys, gun and scope); the
+//! modules above are the 32-bit games'. `ark.rs` is the ARK engine games' (Steel
 //! Chronicle, Bone Eater) shared fixes.
 
 #![allow(non_snake_case)]
@@ -91,6 +105,7 @@ mod acio;
 mod ark;
 #[cfg(target_arch = "x86")]
 mod avs;
+#[cfg(target_arch = "x86")]
 mod gun_outputs;
 #[cfg(target_arch = "x86")]
 mod bms;
@@ -104,9 +119,12 @@ mod eamuse;
 mod ddr;
 #[cfg(target_arch = "x86")]
 mod deka;
+#[cfg(target_arch = "x86")]
 mod e99;
 #[cfg(target_arch = "x86")]
 mod f24;
+#[cfg(target_arch = "x86")]
+mod fa5;
 #[cfg(target_arch = "x86")]
 mod f24_screen;
 #[cfg(target_arch = "x86")]
@@ -122,6 +140,8 @@ mod hgth;
 #[cfg(target_arch = "x86")]
 mod hpm;
 #[cfg(target_arch = "x86")]
+mod hr2;
+#[cfg(target_arch = "x86")]
 mod hypersports;
 #[cfg(target_arch = "x86")]
 mod i36i;
@@ -132,7 +152,21 @@ mod kbt;
 #[cfg(target_arch = "x86")]
 mod ig2;
 #[cfg(target_arch = "x86")]
+mod ims;
+#[cfg(target_arch = "x86")]
+mod kep;
+#[cfg(target_arch = "x86")]
+mod kep_art;
+#[cfg(target_arch = "x86")]
+mod kep_binder;
+#[cfg(target_arch = "x86")]
+mod kep_cards;
+#[cfg(target_arch = "x86")]
+mod kep_io;
+#[cfg(target_arch = "x86")]
 mod le3;
+#[cfg(target_arch = "x86")]
+mod ncg;
 #[cfg(target_arch = "x86")]
 mod mga;
 mod net;
@@ -188,6 +222,16 @@ mod ccj_trackball;
 use wal_payload_common::mono;
 #[cfg(target_arch = "x86_64")]
 mod ndd;
+#[cfg(target_arch = "x86_64")]
+mod ndd_card;
+#[cfg(target_arch = "x86_64")]
+mod ndd_screen;
+#[cfg(target_arch = "x86_64")]
+mod ndd_fit;
+#[cfg(target_arch = "x86_64")]
+mod ndd_text;
+#[cfg(target_arch = "x86_64")]
+mod ndd_ws;
 
 use std::ffi::c_void;
 
@@ -228,6 +272,11 @@ pub use ccj::*;
 #[cfg(target_arch = "x86")]
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("konami helper") {
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH {
         // Cooper's 9: the executable's imports are rebuilt before the common hooks look them up
         if coopers9::detected(module) {
@@ -248,16 +297,36 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
             sc::init(module);
             return TRUE;
         }
+        // Otoca D'or (an older arkkep.dll: P4IO through p4io.dll, QR codes through
+        // QRDecode.dll): the common payload starts on the game.dll copy whose gameMain runs
+        if ncg::ark_module() != 0 {
+            ncg::init(module);
+            return TRUE;
+        }
+        // Monster Retsuden Oreca Battle: the common payload starts when arkkep.dll loads game.dll
+        if kep::ark_module() != 0 {
+            kep::init(module);
+            return TRUE;
+        }
         // Road Fighters 3D: the game is jgt.dll (the common hooks go there), run by wal-avs-boot
         let jgt = rf3d::game_module();
         let we12 = we2012::game_module();
         let popn = hpm::game_module();
         let mga = mga::game_module();
         let mdx = ddr::game_module();
+        // Horse Riders 2: the station's role before the common payload (its drives, its link)
+        let horse_riders = hr2::detected(module);
+        if horse_riders {
+            hr2::pre_start();
+        }
         if jgt != 0 || we12 != 0 || popn != 0 || mga != 0 || mdx != 0 {
             wal_payload_common::iat::set_game_module(jgt.max(we12).max(popn).max(mga).max(mdx));
         }
         wal_payload_common::start("konami");
+        if horse_riders {
+            hr2::init();
+            return TRUE;
+        }
         if mdx != 0 {
             ddr::init(module, mdx);
             log!("konami: P3IO board, card readers, foot and satellite light boards emulated (Dance Dance Revolution)");
@@ -308,6 +377,11 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
             wal_payload_common::crosshair::init();
             return TRUE;
         }
+        if ims::detected() {
+            ims::init(module);
+            log!("konami: IMSI motion controllers, HBHI board, card readers and BM-System emulated (Mocap Sports)");
+            return TRUE;
+        }
         if e99::detected(module) {
             e99::init();
             return TRUE;
@@ -334,6 +408,10 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
         }
         if gti_club::detected() {
             gti_club::init(module);
+            // its CONF/NVRAM backup data survives a SquashFS image (whole seconds), else every
+            // boot from the image is "ERROR 5-2514-0000 ... BACKUP DATA IS INITIALIZED" (f24.rs:
+            // backup data)
+            f24::backup_times();
             // its cabinets on other PCs (WAL_LINK): its own CABINET ID
             gti_club::link();
             log!("konami: HBHI board, HGTH wheel board and card reader emulated (GTI Club)");
@@ -346,6 +424,17 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
         }
         if ygo::detected() {
             ygo::init();
+        }
+        // Nova Usagi: an AVS game (libacio.dll's default path) with the touch panel; its
+        // libtouchpanel.dll has ac_touchpanel_new2 too (Winning Eleven 2008's detection)
+        if fa5::detected() {
+            net::init();
+            screen::init();
+            avs::init();
+            eamuse::init();
+            fa5::init(module);
+            log!("konami: PJEI board, touch screen and card reader emulated (Nova Usagi)");
+            return TRUE;
         }
         if winning_eleven::detected() {
             winning_eleven::init(module);
@@ -372,6 +461,11 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("konami helper") {
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH && bbg::detected(module) {
         bbg_system::set_module(module as usize);
         bbg::init();
@@ -380,7 +474,9 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
     } else if reason == DLL_PROCESS_ATTACH && bsch::detected(module) {
         bsch::init(module);
     } else if reason == DLL_PROCESS_ATTACH && ndd::detected(module) {
-        ndd::init();
+        ndd::init(module);
+    } else if reason == DLL_PROCESS_ATTACH && ndd_ws::detected(module) {
+        ndd_ws::init();
     }
     TRUE
 }

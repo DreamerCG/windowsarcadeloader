@@ -209,21 +209,101 @@ fn is_strip(hwnd: HWND) -> bool {
     STRIPS.iter().any(|s| s.load(Ordering::Relaxed) == hwnd as usize)
 }
 
+/// Whether the window rectangle `r` lies wholly outside the virtual screen `screen` (left, top,
+/// width, height).
+fn off_screen(r: RECT, screen: (i32, i32, i32, i32)) -> bool {
+    let (x, y, w, h) = screen;
+    w > 0 && h > 0 && (r.right <= x || r.left >= x + w || r.bottom <= y || r.top >= y + h)
+}
+
+/// Whether `hwnd` is hidden, or parked wholly outside the virtual screen (Silent Scope: Bone
+/// Eater's scope output: its picture is read by the Widescreen Edition, never shown).
+pub(crate) fn not_shown(hwnd: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+    if hwnd.is_null() {
+        return false;
+    }
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return true;
+    }
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let screen = unsafe {
+        (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    };
+    (unsafe { GetWindowRect(hwnd, &mut r) } != 0) && off_screen(r, screen)
+}
+
 /// The game's window: a visible top-level window of this process, not a strip.
-fn game_window() -> HWND {
+pub(crate) fn game_window() -> HWND {
+    // (first visible window of the process, first one neither owned nor a dialog: PGA TOUR's
+    // HTML Help error box in front framed, the strips black over the whole page). A window parked
+    // off the screen only when there is no other (Silent Scope: Bone Eater's scope output, moved
+    // beside the screen by its Widescreen Edition: the strips covered the whole screen, black; a
+    // split screen instance's windows are all off the screen)
     unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> i32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+        let found = unsafe { &mut *(found as *mut [HWND; 3]) };
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         let ours = pid == unsafe { GetCurrentProcessId() };
-        if ours && !is_strip(hwnd) && unsafe { IsWindowVisible(hwnd) } != 0 {
-            unsafe { *(found as *mut HWND) = hwnd };
-            return 0;
+        if !ours || is_strip(hwnd) || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
         }
-        1
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let screen = unsafe {
+            (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        };
+        if unsafe { GetWindowRect(hwnd, &mut r) } != 0 && off_screen(r, screen) {
+            if found[2].is_null() {
+                found[2] = hwnd;
+            }
+            return 1;
+        }
+        if found[0].is_null() {
+            found[0] = hwnd;
+        }
+        let mut class = [0u16; 8];
+        let n = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, class.as_mut_ptr(), 8) }.max(0) as usize;
+        let dialog = String::from_utf16_lossy(&class[..n]) == "#32770";
+        let owned = !unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::GW_OWNER) }.is_null();
+        if dialog || owned {
+            return 1;
+        }
+        found[1] = hwnd;
+        0
     }
-    let mut found: HWND = std::ptr::null_mut();
-    unsafe { EnumWindows(Some(each), &mut found as *mut HWND as LPARAM) };
-    found
+    let mut found: [HWND; 3] = [std::ptr::null_mut(); 3];
+    unsafe { EnumWindows(Some(each), found.as_mut_ptr() as LPARAM) };
+    [found[1], found[0], found[2]].into_iter().find(|w| !w.is_null()).unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(test)]
+mod off_screen_tests {
+    use super::{RECT, off_screen};
+
+    #[test]
+    fn parked_beside_the_screen() {
+        let screen = (0, 0, 1920, 1200);
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        // the Widescreen Edition's parked scope window
+        assert!(off_screen(rect(2048, 0, 2806, 454), screen));
+        assert!(off_screen(rect(-800, 0, 0, 600), screen));
+        // the main window, a window partly on the screen
+        assert!(!off_screen(rect(0, 60, 1920, 1140), screen));
+        assert!(!off_screen(rect(1154, 35, 1980, 532), screen));
+        // no screen size known: kept
+        assert!(!off_screen(rect(5000, 0, 5100, 100), (0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn letterboxed_window_spans_the_screen() {
+        use super::spans_screen;
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        assert!(spans_screen(rect(0, 60, 1920, 1140), 1920, 1200));
+        assert!(spans_screen(rect(240, 0, 1680, 1080), 1920, 1080));
+        // the scope window on its way to its parking place
+        assert!(!spans_screen(rect(1154, 35, 1912, 532), 1920, 1200));
+    }
 }
 
 /// The strips around the game's window `game` (screen coordinates): left, right, top, bottom.
@@ -247,7 +327,9 @@ fn run(image: HBITMAP) {
     log!("bezel: game window {:?}", game_window());
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let class = windows_sys::w!("WalBezel");
-    let wc = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class, ..unsafe { std::mem::zeroed() } };
+    // no class cursor: Windows' arrow over the strips (WAL_HIDE_CURSOR: the transparent one)
+    let cursor = if crate::window::cursor_hidden() { crate::window::blank_cursor() } else { std::ptr::null_mut() };
+    let wc = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class, hCursor: cursor, ..unsafe { std::mem::zeroed() } };
     unsafe { RegisterClassW(&wc) };
     IMAGE.store(image as usize, Ordering::Relaxed);
     for strip in &STRIPS {
@@ -282,7 +364,12 @@ fn run(image: HBITMAP) {
         }
         // the desktop window in front: no program's (a game window Wine never activated)
         let desktop = front == unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
-        if !front.is_null() && !desktop && pid != unsafe { GetCurrentProcessId() } {
+        // native Windows: the strips stay with the game's window (just below it), whoever is in
+        // front; only a minimized game hides them (a frontend or the launcher's GUI in front
+        // showed the desktop beside a 4:3 game)
+        let native = !crate::registry::under_wine();
+        let minimized = native && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(game_window()) } != 0;
+        if minimized || (!native && !front.is_null() && !desktop && pid != unsafe { GetCurrentProcessId() }) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
                 let mut class = [0u16; 64];
@@ -306,6 +393,13 @@ fn run(image: HBITMAP) {
         }
         let same = placed.is_some_and(|p| (p.left, p.top, p.right, p.bottom) == (rect.left, rect.top, rect.right, rect.bottom));
         if same {
+            if !crate::registry::under_wine() {
+                // kept just below the game's window as other windows come and go
+                for strip in &STRIPS {
+                    let hwnd = strip.load(Ordering::Relaxed) as HWND;
+                    unsafe { SetWindowPos(hwnd, game, 0, 0, 0, 0, SWP_NOACTIVATE | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE) };
+                }
+            }
             continue;
         }
         GAME_L.store(rect.left.max(0) as usize, Ordering::Relaxed);
@@ -315,7 +409,12 @@ fn run(image: HBITMAP) {
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             unsafe {
                 if w > 0 && h > 0 {
-                    SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+                    if crate::registry::under_wine() {
+                        SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+                    } else {
+                        // just below the game's window
+                        SetWindowPos(hwnd, game, r.left, r.top, w, h, SWP_NOACTIVATE);
+                    }
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 } else {
@@ -324,19 +423,46 @@ fn run(image: HBITMAP) {
             }
         }
         log!("bezel: around the game's window ({},{})-({},{})", rect.left, rect.top, rect.right, rect.bottom);
+        // native Windows: a picture as wide or as high as the screen between the strips: the
+        // taskbar told it is a full screen window (kept over the bottom strip otherwise: Silent
+        // Scope: Bone Eater's 16:9 window on a 16:10 screen)
+        if !crate::registry::under_wine() && spans_screen(rect, sw, sh) {
+            crate::window::mark_fullscreen(game as _);
+        }
         placed = Some(rect);
     }
 }
+
+/// A window as wide or as high as the `sw`x`sh` screen, within it (letterboxed or pillarboxed).
+fn spans_screen(r: RECT, sw: i32, sh: i32) -> bool {
+    let inside = r.left >= 0 && r.top >= 0 && r.right <= sw && r.bottom <= sh;
+    inside && (r.right - r.left == sw || r.bottom - r.top == sh)
+}
+/// Black strips around the game's window from now on (once; nothing when the profile has a
+/// bezel of its own): the borderless picture's bars (`WAL_D3D_BORDERLESS`, DXGI).
+pub fn black_strips() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if std::env::var("WAL_BEZEL").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0") || crate::border::config().is_some() {
+        return;
+    }
+    STARTED.call_once(|| {
+        log!("bezel: black strips around the game's window");
+        std::thread::spawn(|| run(std::ptr::null_mut()));
+    });
+}
+
 pub fn init() {
-    // Native presentation composes the bezel and game before fitting them inside the frame.
-    if crate::border::config().is_some() { return; }
     // `WAL_ROTATE` draws the bezel around the turned picture itself (rotate_d3d8.rs)
-    if crate::rotate::angle().is_some() { return; }
+    if crate::rotate::angle().is_some() || crate::rotate_d3d9::screens().is_some() { return; }
     let Ok(path) = std::env::var("WAL_BEZEL") else { return };
     let path = path.trim().to_string();
     if path.is_empty() || path == "0" {
         return;
     }
+    // Native presentation composes a bezel image and the game before fitting them inside the
+    // Sinden frame; black strips beside a window not covering the screen stay (Silent Scope:
+    // Bone Eater's 16:9 window on a 16:10 screen: the desktop and the taskbar around the frame)
+    if crate::border::config().is_some() && path != "black" { return; }
     if path == "black" {
         // no image: the strips are only painted black
         log!("bezel: black");

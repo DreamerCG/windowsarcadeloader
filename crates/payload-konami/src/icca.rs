@@ -27,8 +27,24 @@ static COMPAT: AtomicBool = AtomicBool::new(false);
 /// touch lasts 2 s (the game then waits for the card to leave): the card key, or with a
 /// configured card (`auto_insert`) a press of START (the attract's START opens the player
 /// entry, which reads it).
+#[cfg_attr(not(target_arch = "x86"), allow(dead_code))]
 pub(crate) fn set_compat() {
     COMPAT.store(true, Ordering::Relaxed);
+}
+
+/// Silent Scope Bone Eater's wave reader (`set_touch_uid`, the `req_uid` API): a card counts
+/// when it comes onto the reader (arkndd: new = none seen before), so a card is touched like
+/// Metal Gear Arcade's (`touched`), never left in.
+static TOUCH_UID: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn set_touch_uid() {
+    TOUCH_UID.store(true, Ordering::Relaxed);
+}
+
+/// Player 1's card on the `req_uid` reader: touched, or in the slot.
+fn uid_card() -> bool {
+    if TOUCH_UID.load(Ordering::Relaxed) { touched() } else { inserted() }
 }
 
 const TOUCH: std::time::Duration = std::time::Duration::from_secs(2);
@@ -61,6 +77,7 @@ static PIN_FROM: [std::sync::Mutex<Option<std::time::Instant>>; 2] = [const { st
 static PIN_ON_POLL: AtomicBool = AtomicBool::new(false);
 static LAST_POLL: [std::sync::Mutex<Option<std::time::Instant>>; 2] = [const { std::sync::Mutex::new(None) }; 2];
 
+#[cfg_attr(not(target_arch = "x86"), allow(dead_code))]
 pub(crate) fn set_pin_on_poll() {
     PIN_ON_POLL.store(true, Ordering::Relaxed);
 }
@@ -125,10 +142,18 @@ fn keypad(reader: usize) -> (u32, u32) {
     }
 }
 
-/// A touch reader's card: on it for 2 s after the card key (or START, a configured card).
+/// The configured card touched by itself (Bone Eater's, when the game waits for one).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn touch() {
+    *TOUCHED.lock().unwrap() = Some(std::time::Instant::now());
+    log!("icca: configured card touched");
+}
+
+/// A touch reader's card: on it for 2 s after the card key (or START, a configured card; Bone
+/// Eater's touched when the game waits for it, `touch`).
 fn touched() -> bool {
     let stick = wal_payload_common::input(0);
-    let key = stick.pressed(wal_protocol::button::CARD) || (auto_insert() && stick.pressed(wal_protocol::button::START));
+    let key = stick.pressed(wal_protocol::button::CARD) || (auto_insert() && !TOUCH_UID.load(Ordering::Relaxed) && stick.pressed(wal_protocol::button::START));
     let mut touched = TOUCHED.lock().unwrap();
     if key && !TOUCH_KEYS_HELD.swap(true, Ordering::Relaxed) {
         let now = std::time::Instant::now();
@@ -173,7 +198,7 @@ fn card_pressed() -> bool {
 
 /// Whether the card starts inserted: a card configured (its PIN set), `WAL_KONAMI_CARD_AUTO`
 /// not `0`.
-fn auto_insert() -> bool {
+pub(crate) fn auto_insert() -> bool {
     let pin = std::env::var("WAL_KONAMI_CARD_PIN").is_ok_and(|p| !p.trim().is_empty());
     let auto = !std::env::var("WAL_KONAMI_CARD_AUTO").is_ok_and(|v| v.trim() == "0");
     pin && auto
@@ -267,7 +292,7 @@ pub extern "C" fn ac_io_icca_req_uid(_device: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn ac_io_icca_req_uid_isfinished(device: u32, status: *mut u32) -> bool {
     if !status.is_null() {
-        let card = if device == 2 { reader2_card().is_some() } else { inserted() };
+        let card = if device == 2 { reader2_card().is_some() } else { uid_card() };
         unsafe { *status = if card { CARD_PRESENT } else { NO_CARD } };
     }
     true
@@ -407,6 +432,7 @@ pub extern "C" fn ac_io_icca_get_uid_felica(device: u32, out: *mut u8) -> bool {
     }
     let id = match device {
         2 => reader2_card().unwrap_or_default(),
+        _ if TOUCH_UID.load(Ordering::Relaxed) => if touched() { card_id() } else { [0; 8] },
         _ if INSERTED.load(Ordering::Relaxed) => card_id(),
         _ => [0; 8],
     };
@@ -460,12 +486,14 @@ pub(crate) fn reader_card(reader: usize) -> Option<[u8; 8]> {
 }
 
 /// The digit down on player `reader`'s keypad (the numpad, or the configured PIN being typed).
+#[cfg_attr(not(target_arch = "x86"), allow(dead_code))]
 pub(crate) fn keypad_digit(reader: usize) -> Option<usize> {
     keypad_key(reader)
 }
 
 /// Types player `reader`'s configured PIN from `delay` on, once (a reader whose PIN screen
 /// follows its card's read: Dance Dance Revolution's).
+#[cfg_attr(not(target_arch = "x86"), allow(dead_code))]
 pub(crate) fn type_pin(reader: usize, delay: std::time::Duration) {
     PIN_ON_POLL.store(true, Ordering::Relaxed);
     *PIN_FROM[reader].lock().unwrap() = (std::time::Instant::now() + delay).checked_sub(PIN_DELAY);

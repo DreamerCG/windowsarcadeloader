@@ -7,11 +7,19 @@
 // the card binders' software canvas (Super Dragon Ball Heroes, Injustice Arcade)
 #[cfg(feature = "card-ui")]
 pub mod card_ui;
+pub mod file_cache;
+pub mod shell;
 // the ABAAS game server (player data, rankings) of Sega's APM3 and ALLS games
 pub mod abaas_gs;
 // AimeDB, the Aime card database (the card's Aime id)
 #[cfg(windows)]
 pub mod aimedb;
+pub mod icmp;
+#[cfg(windows)]
+pub mod iocp;
+// `WAL_MAX_CPUS`: the processors the game sees, at most
+#[cfg(windows)]
+pub mod cpus;
 // ALL.Net's server (PowerOn), the connections to it
 #[cfg(windows)]
 pub mod allnet;
@@ -47,9 +55,11 @@ pub mod billing;
 #[cfg(windows)]
 pub mod border;
 #[cfg(windows)]
-mod border_d3d11;
+pub mod border_d3d11;
 #[cfg(windows)]
 mod border_d3d8;
+#[cfg(windows)]
+pub mod overlay_d3d8;
 #[cfg(windows)]
 pub mod rotate;
 #[cfg(windows)]
@@ -58,6 +68,8 @@ pub mod rotate_d3d8;
 pub mod rotate_d3d9;
 #[cfg(all(windows, target_arch = "x86"))]
 pub mod border_ddraw;
+#[cfg(all(windows, target_arch = "x86"))]
+pub mod ddraw_overlay;
 #[cfg(windows)]
 pub mod crosshair;
 #[cfg(windows)]
@@ -67,6 +79,9 @@ pub mod desktop;
 // the cabinet's DNS: the store's router and ALL.Net's hosts, the virtual router
 #[cfg(windows)]
 pub mod dns;
+// Winsock started before the game's DLL loads (DLLs opening sockets under the loader lock)
+#[cfg(windows)]
+pub mod winsock_ready;
 pub mod dxgi_size;
 #[cfg(windows)]
 mod crypto_keys;
@@ -77,13 +92,28 @@ pub mod mouse_stick;
 #[cfg(windows)]
 pub mod drive;
 #[cfg(windows)]
+pub mod helper;
+#[cfg(windows)]
+pub mod registry;
+#[cfg(windows)]
 pub mod ini;
 #[cfg(windows)]
 pub mod joystick;
 #[cfg(windows)]
 pub mod font;
 #[cfg(windows)]
+pub mod jpfont;
+#[cfg(windows)]
+pub mod stdio;
+#[cfg(windows)]
+pub mod com_local;
+pub mod dsound_speakers;
+pub mod dsound_capture;
+pub mod peek;
 pub mod dshow;
+pub mod vmr_position;
+#[cfg(windows)]
+pub mod preload;
 #[cfg(windows)]
 pub mod mfcamera;
 #[cfg(windows)]
@@ -100,6 +130,13 @@ pub mod nvasm;
 // an OpenGL game drawn at its own size, scaled to the screen
 #[cfg(windows)]
 pub mod glscale;
+#[cfg(windows)]
+pub mod gl_fps;
+pub mod gl_exports;
+#[cfg(windows)]
+pub mod ds3d;
+#[cfg(windows)]
+pub mod pace;
 // Project DIVA Arcade's title server (DivaServlet) and touch panel (Elo 2701), RingEdge and Nu
 #[cfg(windows)]
 pub mod divaserver;
@@ -110,6 +147,12 @@ pub mod elo;
 pub mod nvgl;
 #[cfg(windows)]
 pub mod late_hooks;
+// the game's message boxes logged
+#[cfg(windows)]
+pub mod msgbox;
+// `WAL_D3D10_TRACE=1`: Direct3D 10 device creations logged
+#[cfg(windows)]
+pub mod d3d10_trace;
 // where the players' guns point in the game's window
 #[cfg(windows)]
 pub mod gun;
@@ -125,6 +168,7 @@ pub mod input_filter;
 /// Windows touch input (WM_TOUCH) for a game window without a touch screen (Unity `Input.touches`).
 #[cfg(windows)]
 pub mod wm_touch;
+pub mod wm_touch_screen;
 // JSON values (servers' requests and answers)
 pub mod json;
 pub mod jvs;
@@ -167,6 +211,8 @@ pub mod touch3m;
 pub mod icf;
 // images (elevator doors, a bezel) over Direct3D 11 pictures
 #[cfg(windows)]
+pub mod canvas_d3d11;
+pub mod d3d11_state;
 pub mod images_d3d11;
 // a touch screen's pointer over Direct3D 11 pictures
 #[cfg(windows)]
@@ -183,11 +229,20 @@ pub mod serial;
 // split screen: the game's pictures to the launcher's window
 #[cfg(windows)]
 pub mod split_capture;
+pub mod split_names;
 // Sega's Aime NFC card reader on a serial port
 #[cfg(windows)]
 pub mod sgreader;
 #[cfg(windows)]
 pub mod screenshot;
+// `WAL_SHADER`: FSR / CRT pixel shader passes where the picture is scaled to its window
+pub mod shader;
+#[cfg(windows)]
+pub mod shader_d3d9;
+#[cfg(windows)]
+pub mod shader_d3d11;
+#[cfg(windows)]
+pub mod shader_d3d8;
 #[cfg(windows)]
 pub mod sdl;
 pub mod unreal_ini;
@@ -196,6 +251,10 @@ pub mod vfw;
 #[cfg(windows)]
 pub mod volume;
 #[cfg(windows)]
+pub mod d3d11_trace;
+#[cfg(windows)]
+pub mod mf_trace;
+#[cfg(windows)]
 pub mod wasapi;
 #[cfg(windows)]
 pub mod wcase;
@@ -203,6 +262,8 @@ pub mod wcase;
 pub mod webcam;
 #[cfg(windows)]
 pub mod window;
+#[cfg(windows)]
+pub mod vsync;
 #[cfg(windows)]
 pub mod workarea;
 
@@ -242,7 +303,11 @@ pub fn start_helper(name: &'static str) {
         log::init();
         log!("{name}: payload loaded in a helper process");
         #[cfg(windows)]
-        crash::init();
+        {
+            crash::init();
+            // a daemon emulating a board (amdaemon's IO4) without a window: not slowed down
+            pace::init();
+        }
     });
 }
 
@@ -257,28 +322,71 @@ pub fn start(name: &'static str) {
         #[cfg(windows)]
         {
             crash::init();
+            // native Windows: full speed when the game's window is not in front
+            pace::init();
+            // native Windows: stdout / stderr usable before the game's first print
+            stdio::init();
             // this program's own options, before any is read
             exe_env::apply();
+            // native Windows: HKLM writes without rights redirected, before any is made
+            registry::init();
             // the profile's cabinet drives, before the system's own code opens files on them
             drive::init_drives();
             // before the X11 driver starts (its first window or screen query)
             desktop::unmanaged();
+            // native Windows: the screen's real size, not the one display scaling makes up
+            desktop::dpi_aware();
             crash::dump_threads_at();
             #[cfg(target_arch = "x86_64")]
             crash::hw_breaks();
             #[cfg(target_arch = "x86")]
             crash::trace_exit();
             dshow::init();
-            if border::config().is_some() { border_d3d11::init(); }
+            vmr_position::init();
+            // after dshow: its CoCreateInstance hook chained under this one
+            com_local::init();
+            com_local::track_directplay_peers();
+            dsound_speakers::init();
+            // native Windows: raw ICMP sockets (AVS's router ping) without administrator rights
+            icmp::install_avs();
+            // the files bound to completion ports (`WAL_TRACE_IOCP=1`: the ports traced)
+            iocp::init();
+            // `WAL_MAX_CPUS`: before the game counts the processors
+            cpus::init();
+            // `WAL_DS3D_HEAD_RELATIVE`: 3D sounds around the listener the game sets
+            ds3d::init();
+            peek::init();
+            peek::init_debug_strings();
+            peek::init_sampler();
+            if border::config().is_some() || shader::active() { border_d3d11::init(); }
             screenshot::init();
             window::init();
+            late_hooks::init_env();
+            msgbox::init();
+            d3d10_trace::init();
+            // the game folder's programs it starts: the cabinet's drives for them too
+            helper::hook_children();
+            shell::init();
+            #[cfg(target_arch = "x86")]
+            if std::env::var("WAL_DDRAW_SCALE").is_ok_and(|v| v.trim() == "1") {
+                border_ddraw::init();
+            }
+            // `WAL_DDRAW_OVERLAY=1`: DirectDraw overlays (Sofdec movies) over Direct3D 8
+            #[cfg(target_arch = "x86")]
+            ddraw_overlay::init();
+            // OpenGL pictures of the game's own size scaled to the window (`WAL_GL_SCALE`)
+            glscale::init_generic();
+            // `WAL_GL_MAX_FPS`: OpenGL swaps paced on native Windows
+            gl_fps::init();
             split_capture::init();
+            split_names::init();
             workarea::init();
             glview::init();
             desktop::init();
             dxgi_size::init();
             bezel::init();
             font::init();
+            jpfont::init();
             sdl::init();
             codepage::init();
             d3dx::init();
@@ -289,7 +397,11 @@ pub fn start(name: &'static str) {
             joystick::init();
             wcase::init();
             wasapi::init();
+            mf_trace::init();
+            d3d11_trace::init();
             volume::init();
+            // last: the hooks above already in place for the DLLs it loads
+            preload::init();
         }
         std::thread::spawn(move || connection_loop(name, port));
     });
@@ -329,6 +441,14 @@ fn read_loop(stream: &mut TcpStream) {
             }
             Message::Hello { version, name } => log!("launcher hello: {name} v{version}"),
             Message::Touch(points) => *TOUCHES.lock().unwrap() = points,
+            // the launcher ends the game: what must be told first, then the answer
+            Message::Quit => {
+                log!("launcher: the game is ended");
+                com_local::close_directplay();
+                if let Some(stream) = WRITER.lock().unwrap().as_mut() {
+                    let _ = stream.write_all(&Message::Quit.encode());
+                }
+            }
             Message::Output(_) | Message::Relaunch { .. } | Message::Named { .. } => {}
         }
     }

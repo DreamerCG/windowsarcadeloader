@@ -3,7 +3,10 @@
 with each game's latest regression test result (tools/regression/results/*/results.json), its
 network play (the cabinet link: the profile sets WAL_LINK) and its network outputs (MAME's,
 WAL_OUTPUTS: the games' own in OUTPUTS, the boards every game of a system goes through in
-SYSTEM_OUTPUTS, a RingEdge drive board from WAL_RINGEDGE_FFB).
+SYSTEM_OUTPUTS, a RingEdge drive board from WAL_RINGEDGE_FFB) and its status on native
+Windows (tools/windows-status.json: game id -> status, from the Windows box's batch runs) and
+its Linux regression retest (tools/linux-retest-status.json: game id -> "status (date)", every
+image of the roms share booted to attract mode on a Linux desktop).
 
 Only plain runs of this tree count: runs marked `experiment` (regression.py --profile, or by
 hand for a run with an uncommitted change), with an extra profile layer or another tree (--root)
@@ -28,6 +31,8 @@ RESULTS = ROOT / "tools/regression/results"
 ROMS_INDEX = ROOT / "tools/regression/roms-index.json"
 CHECKS = ["started", "running", "window", "picture", "audio"]
 PROFILES = ROOT / "systemprofiles"
+WINDOWS = ROOT / "tools/windows-status.json"
+LINUX_RETEST = ROOT / "tools/linux-retest-status.json"
 
 # The network outputs of the games that have their own (docs/IMPLEMENTATION.md §6.9); "not
 # seen": wired, not seen working in a test
@@ -222,17 +227,31 @@ def result_cell(res: dict) -> str:
     return "fail: " + ", ".join(failed)
 
 
+def windows_status() -> dict[str, str]:
+    """game id -> its status on native Windows ("_date": the batch run it comes from)."""
+    return json.loads(WINDOWS.read_text()) if WINDOWS.is_file() else {}
+
+
+def linux_retest() -> dict[str, str]:
+    """game id -> its Linux retest status, with the date of the run it comes from."""
+    return json.loads(LINUX_RETEST.read_text()) if LINUX_RETEST.is_file() else {}
+
+
 def table() -> str:
     latest = latest_results()
-    lines = ["| Game id | Game | System | Status | Network play | Outputs | Regression test | Run |",
-             "|---|---|---|---|---|---|---|---|"]
+    windows = windows_status()
+    linux = linux_retest()
+    lines = ["| Game id | Game | System | Status | Windows | Linux regression test | Network play | Outputs | Regression test | Run |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for g in doc_games():
         date, res = latest.get(g["id"], (None, None))
         test = result_cell(res) if res else "not in the test"
         run = f"{date[:4]}-{date[4:6]}-{date[6:]}" if date else ""
         text = profile(g["id"], g["system"])
         net, out = network_cell(text), outputs_cell(g["id"], g["system"], text)
-        lines.append(f"| `{g['id']}` | {g['game']} | {g['system']} | {g['result']} | {net} | {out} | {test} | {run} |")
+        win = windows.get(g["id"], "not tested")
+        lin = linux.get(g["id"], "not tested yet")
+        lines.append(f"| `{g['id']}` | {g['game']} | {g['system']} | {g['result']} | {win} | {lin} | {net} | {out} | {test} | {run} |")
     return "\n".join(lines)
 
 

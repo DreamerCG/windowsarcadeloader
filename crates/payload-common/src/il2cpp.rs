@@ -29,7 +29,12 @@ pub struct Il2Cpp {
     class_get_field_from_name: unsafe extern "C" fn(P, *const c_char) -> P,
     field_get_offset: unsafe extern "C" fn(P) -> usize,
     field_static_set_value: unsafe extern "C" fn(P, P),
+    field_static_get_value: unsafe extern "C" fn(P, P),
     resolve_icall: unsafe extern "C" fn(*const c_char) -> P,
+    string_new: unsafe extern "C" fn(*const c_char) -> P,
+    array_new: unsafe extern "C" fn(P, usize) -> P,
+    /// Absent from old versions.
+    set_field: Option<unsafe extern "C" fn(P, *mut P, P)>,
 }
 
 /// IL2CPP, once the game has loaded `GameAssembly.dll`.
@@ -57,7 +62,11 @@ pub fn il2cpp() -> Option<&'static Il2Cpp> {
             class_get_field_from_name: std::mem::transmute(get("il2cpp_class_get_field_from_name")?),
             field_get_offset: std::mem::transmute(get("il2cpp_field_get_offset")?),
             field_static_set_value: std::mem::transmute(get("il2cpp_field_static_set_value")?),
+            field_static_get_value: std::mem::transmute(get("il2cpp_field_static_get_value")?),
             resolve_icall: std::mem::transmute(get("il2cpp_resolve_icall")?),
+            string_new: std::mem::transmute(get("il2cpp_string_new")?),
+            array_new: std::mem::transmute(get("il2cpp_array_new")?),
+            set_field: get("il2cpp_gc_wbarrier_set_field").map(|f| std::mem::transmute(f)),
         }
     };
     Some(IL2CPP.get_or_init(|| i))
@@ -136,10 +145,49 @@ impl Il2Cpp {
         true
     }
 
+    /// A static field of a class (the field's type: a pointer for an object), None if absent.
+    pub fn get_static<T: Copy + Default>(&self, class: P, name: &str) -> Option<T> {
+        if class.is_null() {
+            return None;
+        }
+        let field = unsafe { (self.class_get_field_from_name)(class, c(name).as_ptr()) };
+        if field.is_null() {
+            return None;
+        }
+        let mut value = T::default();
+        unsafe { (self.field_static_get_value)(field, (&raw mut value).cast()) };
+        Some(value)
+    }
+
     /// An internal call's native function (`UnityEngine.Input::GetKeyInt(UnityEngine.KeyCode)`),
     /// 0 if unknown.
     pub fn icall(&self, signature: &str) -> usize {
         unsafe { (self.resolve_icall)(c(signature).as_ptr()) as usize }
+    }
+
+    /// A new managed string (UTF-8 `text`).
+    pub fn string(&self, text: &str) -> P {
+        unsafe { (self.string_new)(c(text).as_ptr()) }
+    }
+
+    /// A new managed array of `class` objects (null elements), `length` long.
+    pub fn array(&self, class: P, length: usize) -> P {
+        if class.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { (self.array_new)(class, length) }
+    }
+
+    /// Stores the reference `value` at `field`, inside `object`, as the game's own code does (its
+    /// incremental garbage collector is told).
+    ///
+    /// # Safety
+    /// `field` is a reference's place in the managed object `object`.
+    pub unsafe fn set_reference(&self, object: P, field: *mut P, value: P) {
+        match self.set_field {
+            Some(f) => unsafe { f(object, field, value) },
+            None => unsafe { field.write(value) },
+        }
     }
 
     /// Puts `target` in place of the compiled method at `code` ([`Il2Cpp::method`]): it starts

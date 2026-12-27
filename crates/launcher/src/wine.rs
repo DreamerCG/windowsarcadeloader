@@ -17,6 +17,11 @@ use anyhow::{Context, Result, bail};
 use crate::config::{Graphics, Profile};
 
 mod cabinet;
+pub mod downloads;
+// the Windows launcher's VC++ 2003 installer (win/runtimes.rs); its tests on Linux
+#[cfg_attr(unix, allow(dead_code))]
+pub mod nsis;
+pub mod runner;
 mod dotnet11;
 pub mod tricks;
 
@@ -38,6 +43,8 @@ pub struct Wine {
 /// Prefix setup progress.
 #[derive(Clone, Debug)]
 pub enum Progress {
+    /// The missing runner's install: its step, fraction done.
+    Runner { what: &'static str, fraction: f32 },
     /// The prefix archive unpacked: fraction of its bytes read.
     Unpack(f32),
     /// The verb `index` of `total` starts (`done` false) or is installed (`done` true).
@@ -119,12 +126,14 @@ fn join_paths(paths: &[PathBuf]) -> String {
     paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":")
 }
 
+/// A folder of the prefix holding only links (other games' nested C: folders), or empty.
+fn only_links(dir: &Path) -> bool {
+    dir.is_dir() && fs::read_dir(dir).is_ok_and(|entries| entries.flatten().all(|e| e.path().is_symlink()))
+}
+
 impl Wine {
     pub fn new(config: &Profile, dry_run: bool) -> Result<Wine> {
-        let runner = config.path(&config.runners_dir).join(&config.runner);
-        if !runner.join("bin/wine").exists() {
-            bail!("wine runner not found: {}", runner.display());
-        }
+        let runner = runner::ensure(config, dry_run, &|_| ())?;
         let prefix = config.path(&config.prefix);
         let archive = if config.prefix_archive.as_os_str().is_empty() { prefix.clone() } else { config.path(&config.prefix_archive) };
         let dxvk_runner = (!config.dxvk_from.is_empty()).then(|| config.path(&config.runners_dir).join(&config.dxvk_from));
@@ -188,6 +197,27 @@ impl Wine {
         wine.overrides.push("winemenubuilder.exe=".into());
         Ok(wine)
     }
+
+    /// `WAL_DIRS`: none, the `c_folders` are links of the prefix's drive C: (`map_c_folders`).
+    pub fn dir_redirects(&self, _folders: &std::collections::BTreeMap<String, PathBuf>, _run_dir: &Path) -> String {
+        String::new()
+    }
+
+    /// Graphics DLLs installed next to the executable: none, they are the prefix's.
+    /// Windows only (the runtimes a game imports): Wine has them built in.
+    pub fn scan_imports(&self, _exe: &Path) {}
+
+    /// A background program's own runtimes in its `PATH`: Windows only (Wine has them built in).
+    pub fn program_path(&self, _exe: &Path, _pe64: bool) -> Option<String> {
+        None
+    }
+
+    pub fn local_dlls(&self, _pe64: bool) -> Vec<(PathBuf, &'static str)> {
+        Vec::new()
+    }
+
+    /// A process of the game: nothing to do (`wineserver -k` ends them all).
+    pub fn adopt(&self, _child: &std::process::Child) {}
 
     pub fn set_env(&mut self, key: &str, value: &str) {
         self.env.retain(|(k, _)| k != key);
@@ -321,8 +351,19 @@ impl Wine {
             for entry in fs::read_dir(&parent)?.flatten() {
                 if entry.file_name().to_string_lossy().eq_ignore_ascii_case(&leaf) {
                     let link = entry.path();
-                    if !link.is_symlink() { bail!("C:\\{name} exists in the prefix and is not a link: {}", link.display()); }
-                    fs::remove_file(&link)?;
+                    if link.is_symlink() {
+                        fs::remove_file(&link)?;
+                    } else if only_links(&link) {
+                        // the prefix's folder holding another game's nested links (Project
+                        // DIVA's C:\Mount\Option, then crossbeats REV. SUNRiSE's whole C:\Mount):
+                        // its links removed (never their targets), the folder replaced by the link
+                        for inner in fs::read_dir(&link)?.flatten() {
+                            fs::remove_file(inner.path())?;
+                        }
+                        fs::remove_dir(&link)?;
+                    } else {
+                        bail!("C:\\{name} exists in the prefix and is not a link: {}", link.display());
+                    }
                 }
             }
             std::os::unix::fs::symlink(&target, parent.join(&leaf)).with_context(|| format!("linking C:\\{name}"))?;
@@ -346,6 +387,11 @@ impl Wine {
             link(&src, &dst.join(name))?;
         }
         Ok(())
+    }
+
+    /// The game's arguments: unchanged (the `c_folders` are folders of the prefix's drive C:).
+    pub fn game_args(&self, args: &[String]) -> Vec<String> {
+        args.to_vec()
     }
 
     /// Imports registry files (`regedit /S`, the 32-bit view of the games: WOW6432Node) before
@@ -612,41 +658,17 @@ impl Wine {
             fs::remove_dir_all(&tmp)?;
         }
         fs::create_dir_all(&tmp)?;
-        // files owned by whoever runs the launcher (root on Batocera), not the archive's user;
-        // the archive fed to tar here, its bytes read reported
-        let mut tar = Command::new("tar")
-            .arg("--no-same-owner")
-            .arg("-xzf")
-            .arg("-")
-            .arg("-C")
-            .arg(&tmp)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .context("running tar")?;
-        let fed = (|| -> std::io::Result<()> {
-            use std::io::{Read, Write};
-            let mut input = fs::File::open(&archive)?;
-            let total = input.metadata()?.len().max(1) as f32;
-            let mut stdin = tar.stdin.take().expect("tar stdin");
-            let (mut buf, mut read, mut shown) = (vec![0u8; 1 << 20], 0u64, -1i32);
-            loop {
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    return Ok(());
-                }
-                stdin.write_all(&buf[..n])?;
-                read += n as u64;
-                let percent = (read as f32 / total * 100.0) as i32;
-                if percent != shown {
-                    shown = percent;
-                    self.report(Progress::Unpack(read as f32 / total));
-                }
+        let mut shown = -1i32;
+        let unpacked = runner::untar(&archive, &tmp, &[], &mut |fraction| {
+            let percent = (fraction * 100.0) as i32;
+            if percent != shown {
+                shown = percent;
+                self.report(Progress::Unpack(fraction));
             }
-        })();
-        let status = tar.wait().context("running tar")?;
-        if fed.is_err() || !status.success() {
+        });
+        if let Err(e) = unpacked {
             let _ = fs::remove_dir_all(&tmp);
-            bail!("unpacking {} failed: {status}", archive.display());
+            return Err(e);
         }
         let _ = fs::remove_file(tmp.join(".wal-update-timestamp"));
         if update {
@@ -922,6 +944,33 @@ mod tests {
         // and back to Men In Black
         wine.map_c_folders(&[("Sega/ShellData".into(), PathBuf::from("ShellData"))].into(), &mib, &mib).unwrap();
         assert_eq!(fs::read_link(drive_c.join("sega/ShellData")).unwrap(), mib.join("ShellData"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn whole_c_folder_over_another_games_nested_one() {
+        let root = std::env::temp_dir().join(format!("wal-c-nested-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let prefix = root.join("prefix");
+        let drive_c = prefix.join("drive_c");
+        let (diva, xb) = (root.join("diva"), root.join("xb"));
+        fs::create_dir_all(diva.join("Option")).unwrap();
+        fs::create_dir_all(xb.join("Mount/Option")).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+        let wine = Wine { runner: PathBuf::new(), dxvk_runner: None, prefix: prefix.clone(), archive: prefix, dry_run: false, env: vec![], overrides: vec![], progress: None };
+        // Project DIVA: C:\Mount\Option, a folder of the prefix with its link
+        wine.map_c_folders(&[("Mount/Option".into(), PathBuf::from("Option"))].into(), &diva, &diva).unwrap();
+        assert_eq!(fs::read_link(drive_c.join("Mount/Option")).unwrap(), diva.join("Option"));
+        // crossbeats REV. SUNRiSE: the whole C:\Mount linked, DIVA's folder untouched
+        wine.map_c_folders(&[("Mount".into(), PathBuf::from("Mount"))].into(), &xb, &xb).unwrap();
+        assert_eq!(fs::read_link(drive_c.join("Mount")).unwrap(), xb.join("Mount"));
+        assert!(diva.join("Option").is_dir());
+        // a folder with real files is never removed
+        fs::remove_file(drive_c.join("Mount")).unwrap();
+        fs::create_dir(drive_c.join("Mount")).unwrap();
+        fs::write(drive_c.join("Mount/save.dat"), b"x").unwrap();
+        assert!(wine.map_c_folders(&[("Mount".into(), PathBuf::from("Mount"))].into(), &xb, &xb).is_err());
+        assert!(drive_c.join("Mount/save.dat").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 }

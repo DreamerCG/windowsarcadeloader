@@ -42,7 +42,36 @@ pub struct Layout {
     pub target_rect: Option<[f32; 4]>,
 }
 
+/// The source's picture cut to a shape (see [`cut`]).
+static CUT: OnceLock<&'static [[f32; 3]]> = OnceLock::new();
+
+/// The source's picture cut around, the main window's one seen there (a scope's opening instead
+/// of its black corners): kept where `a * x + b * y >= c` for each `[a, b, c]` (`a`, `b` of
+/// length 1), `x` and `y` the distances to the nearest left or right edge and top or bottom one,
+/// in heights of the picture. Before the first frame.
+pub fn cut(edges: &'static [[f32; 3]]) {
+    let _ = CUT.set(edges);
+}
+
 static LAYOUT: OnceLock<fn() -> Option<Layout>> = OnceLock::new();
+
+/// The source window's own presentation skipped ([`hide_source`]), and its swap chain once seen.
+static HIDE_SOURCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SOURCE_SWAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+
+/// The source window's swap chain not presented (its picture only drawn into the main window):
+/// a compositor showing one window at a time (gamescope) would otherwise alternate the two
+/// windows' frames, a flicker.
+pub fn hide_source() {
+    HIDE_SOURCE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this `Present` is the hidden source's, skipped (`border_d3d11`).
+pub(crate) fn skip_present(swap: P) -> bool {
+    use std::sync::atomic::Ordering;
+    HIDE_SOURCE.load(Ordering::Relaxed) && swap as usize != 0 && swap as usize == SOURCE_SWAP.load(Ordering::Relaxed)
+}
 
 /// Composes the source window `layout()` names into its main window each frame.
 pub fn init(layout: fn() -> Option<Layout>) {
@@ -132,9 +161,22 @@ V vs_main(uint id : SV_VertexID) {
     return v;
 }
 float4 ps_main(V v) : SV_Target {
-    return float4(image.Sample(linear_clamp, v.uv).rgb, 1);
+    return float4(image.Sample(linear_clamp, v.uv).rgb, cut_alpha(v.uv));
 }
 "#;
+
+/// The shaders' source: `cut_alpha` for the asked shape (its edge two pixels wide), then `SHADER`.
+fn source() -> String {
+    let mut edges = String::new();
+    for [a, b, c] in CUT.get().copied().unwrap_or_default() {
+        edges += &format!("    d = min(d, dot(p, float2({a:?}, {b:?})) - {c:?});\n");
+    }
+    if edges.is_empty() {
+        return format!("float cut_alpha(float2 uv) {{ return 1; }}\n{SHADER}");
+    }
+    let head = "Texture2D cut_image : register(t0);\nfloat cut_alpha(float2 uv) {\n    float w, h;\n    cut_image.GetDimensions(w, h);\n    float2 p = min(uv, 1 - uv) * float2(w / h, 1);\n    float d = 1;\n";
+    format!("{head}{edges}    return saturate(d / (2 * fwidth(uv.y)));\n}}\n{}", SHADER.replace("Texture2D image : register(t0);", "#define image cut_image"))
+}
 
 fn compile(entry: &std::ffi::CStr, target: &std::ffi::CStr) -> Option<Vec<u8>> {
     type Compile = unsafe extern "system" fn(*const u8, usize, *const i8, P, P, *const i8, *const i8, u32, u32, *mut P, *mut P) -> HRESULT;
@@ -142,7 +184,8 @@ fn compile(entry: &std::ffi::CStr, target: &std::ffi::CStr) -> Option<Vec<u8>> {
     let f = unsafe { GetProcAddress(module, c"D3DCompile".as_ptr() as *const u8) }?;
     let compile: Compile = unsafe { std::mem::transmute(f) };
     let (mut code, mut errors): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
-    let hr = unsafe { compile(SHADER.as_ptr(), SHADER.len(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), entry.as_ptr(), target.as_ptr(), 0, 0, &mut code, &mut errors) };
+    let source = source();
+    let hr = unsafe { compile(source.as_ptr(), source.len(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), entry.as_ptr(), target.as_ptr(), 0, 0, &mut code, &mut errors) };
     let blob = |b: P| -> Vec<u8> {
         let ptr = com!(b, 3, fn() -> *const u8);
         let len = com!(b, 4, fn() -> usize);
@@ -179,7 +222,7 @@ impl Resources {
             return None;
         }
         let level = com!(device, 37, fn() -> u32);
-        let hr = com!(device1, 47, fn(u32, *const u32, u32, u32, *const GUID, *mut u32, *mut P) -> HRESULT, 0, &level, 1, 7, &IID_DEVICE, std::ptr::null_mut(), &mut r.state);
+        let hr = com!(device1, 47, fn(u32, *const u32, u32, u32, *const GUID, *mut u32, *mut P) -> HRESULT, crate::d3d11_state::device_context_state_flags(device), &level, 1, 7, &IID_DEVICE, std::ptr::null_mut(), &mut r.state);
         release(device1);
         if hr < 0 || com!(context, 0, fn(*const GUID, *mut P) -> HRESULT, &IID_CONTEXT1, &mut r.context1) < 0 {
             return None;
@@ -189,6 +232,10 @@ impl Resources {
         // D3D11_BLEND_DESC: render target 0 not blended (one, zero), all written
         let mut blend = [0u32; 2 + 8 * 8];
         blend[2..10].copy_from_slice(&[0, 2, 1, 1, 2, 1, 1, 0xF]);
+        if CUT.get().is_some() {
+            // blended by the shape (source alpha, its inverse), the target's alpha kept
+            blend[2..10].copy_from_slice(&[1, 5, 6, 1, 1, 2, 1, 0xF]);
+        }
         // D3D11_SAMPLER_DESC: linear, clamped, comparison never, LOD 0..max
         let max = f32::MAX.to_bits();
         let sampler: [u32; 13] = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, max];
@@ -274,6 +321,11 @@ impl Resources {
             // ClearRenderTargetView: black
             com!(context, 50, fn(P, *const f32) -> (), rtv, [0.0f32, 0.0, 0.0, 1.0].as_ptr());
         }
+        // a screen not shown (an empty place): nothing drawn
+        if rect[2] <= 0.0 || rect[3] <= 0.0 {
+            release(rtv);
+            return;
+        }
         let viewport = [rect[0] * w, rect[1] * h, rect[2] * w, rect[3] * h, 0.0, 1.0];
         let mut previous: P = std::ptr::null_mut();
         com!(self.context1, 131, fn(P, *mut P) -> (), self.state, &mut previous);
@@ -352,7 +404,15 @@ fn presentation(swap: P) {
     if let Some(r) = guard.as_mut() {
         let size = (desc.width as f32, desc.height as f32);
         if source {
+            SOURCE_SWAP.store(swap as usize, std::sync::atomic::Ordering::Relaxed);
             r.capture(0, context, back, &desc);
+            // its `Present` skipped (`hide_source`): the frame's commands to the GPU all the same
+            // (DXVK submits them at `Present`; Mario Party's center then waited for its frames
+            // forever, its screens frozen on the boot logo)
+            if HIDE_SOURCE.load(std::sync::atomic::Ordering::Relaxed) {
+                // ID3D11DeviceContext::Flush
+                com!(context, 111, fn() -> ());
+            }
         } else if let Some(own) = layout.target_rect {
             r.capture(1, context, back, &desc);
             r.draw(1, true, context, back, size, own, None);

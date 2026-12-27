@@ -6,9 +6,19 @@
 system: nesica
 name: Dariusburst Another Chronicle (1.05)
 
+# The dump's dsound.dll is another loader's patcher (UPX, chains to the system DSOUND.dll):
+# on native Windows the game loads it from its folder and it rewrites the JVS check
+# (je -> jne at its init.ini JVS flag), so the game ignored the I/O board: no coin, start or test.
+# Wine's own dsound was used on Linux.
+hide: [dsound.dll]
+
 env:
   # encrypted data: crypto service with the Dariusburst key
   WAL_NESICA_KEY: darius
+  # the content key answered as a PLAINTEXTKEYBLOB encrypted with the game's RSA key: it
+  # decrypts the reply itself and imports it with no key (game.exe 0x81bb00); a SIMPLEBLOB
+  # failed its fcf.dat check on native Windows ("Crypt file is not found.", black screen)
+  WAL_NESICA_CRYPT_REPLY: plaintext
   # coin counters consumed by the game (as EX)
   WAL_FASTIO_COIN: counter
   # 4-player cabinet: a second FastIO board (players 3/4) must answer, else I/O error

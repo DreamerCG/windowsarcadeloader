@@ -84,6 +84,11 @@ pub struct Hub<'a> {
 }
 
 impl<'a> Hub<'a> {
+    /// The game's profile.
+    pub fn profile(&self) -> &'a Profile {
+        self.config
+    }
+
     pub fn new(config: &'a Profile) -> Result<Self> {
         // the left stick on the d-pad's directions when it drives nothing else
         let mut gamepad = config.input.gamepad.clone();
@@ -116,10 +121,8 @@ impl<'a> Hub<'a> {
             .exit_keys
             .iter()
             .map(|n| {
-                n.to_ascii_uppercase()
-                    .parse::<evdev::KeyCode>()
-                    .map(|k| k.code())
-                    .map_err(|_| anyhow::anyhow!("exit_keys: unknown key '{n}'"))
+                crate::keys::code(&n.to_ascii_uppercase())
+                    .ok_or_else(|| anyhow::anyhow!("exit_keys: unknown key '{n}'"))
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -150,13 +153,25 @@ impl<'a> Hub<'a> {
         let pointers = if config.input.guns_enabled {
             let m = mapping::compile(&config.input.gun, mapping::parse_gun_source).context("input.gun")?;
             let (tx, rx) = channel();
-            let found = guns::start(config.input.guns_mouse, config.input.guns_mice, config.input.mouse_screen, config.input.mouse_wrap, config.input.guns_grab, tx);
+            let priority = players::load_pointers(&config.root).unwrap_or_else(|e| {
+                eprintln!("input: {e:#}");
+                players::Priority::new()
+            });
+            let found = guns::start(
+                config.input.guns_mouse,
+                config.input.guns_mice,
+                config.input.mouse_screen,
+                config.input.mouse_wrap,
+                config.input.guns_grab,
+                &priority,
+                tx,
+            );
             if found.is_empty() {
                 eprintln!("input: no lightgun or mouse found");
             }
             for (i, p) in found.iter().enumerate() {
                 let kind = if p.is_gun { "lightgun" } else { "mouse" };
-                eprintln!("input: {kind} '{}' ({}) -> player {}", p.name, p.path.display(), p.player + 1);
+                eprintln!("input: {kind} '{}' [{}] ({}) -> player {}", p.name, p.id, p.path.display(), p.player + 1);
                 devices.insert(DevKey::Pointer(i), DeviceState::new(p.player, m.clone()));
             }
             Some(rx)
@@ -295,6 +310,16 @@ impl<'a> Hub<'a> {
                 }
             }
         }
+        // the launcher's centering spring (win/ffb.rs) follows the calibrated wheels
+        #[cfg(windows)]
+        for (id, wheel) in &mut self.wheels {
+            let steering = RawKey::PadAxis(sdl3::gamepad::Axis::LeftX as i32);
+            if let (Some(Handle::Wheel(..)), Some(dev)) = (self.handles.get(id), self.devices.get(&DevKey::Sdl(*id))) {
+                if let Some(pos) = dev.raw.get(&steering) {
+                    wheel.steer(*pos);
+                }
+            }
+        }
     }
 
     /// The virtual sticks. Keyboards' axes (sticks, pedals) move to a held key's full
@@ -430,12 +455,26 @@ impl<'a> Hub<'a> {
         };
         let calibration = dev_cfg.is_none().then(|| wheels::find(&self.calibrations, &joy_name).cloned()).flatten();
 
+        // a calibrated wheel's part of its travel the game's lock keeps (per mille)
+        let mut lock_keep = 1000;
         let (handle, mapping) = if let Some(cal) = calibration {
             let joy = match joy.map(Ok).unwrap_or_else(|| self.joysticks.open(id)) {
                 Ok(j) => j,
                 Err(e) => return eprintln!("input: cannot open wheel {joy_name}: {e}"),
             };
-            (Handle::Wheel(joy, cal), self.wheel_map.clone())
+            let lock = self.config.input.wheel_lock;
+            let driver = wheels::driver_rotation(&players::sdl_path(raw_id).unwrap_or_default());
+            let rotation = driver.or(cal.rotation);
+            lock_keep = wheels::lock_keep(lock, rotation);
+            match rotation {
+                Some(r) => eprintln!(
+                    "input: wheel lock {lock} of {r} degrees ({}){}",
+                    if driver.is_some() { "its driver's range" } else { "calibration" },
+                    if lock_keep < 1000 { "" } else { ": the whole turn" }
+                ),
+                None => eprintln!("input: wheel rotation unknown (calibrate it again): the whole turn steers"),
+            }
+            (Handle::Wheel(joy, cal.locked(lock, driver)), self.wheel_map.clone())
         } else if is_pad && !dev_cfg.is_some_and(|d| d.raw) {
             let pad = match self.gamepads.open(id) {
                 Ok(p) => p,
@@ -490,6 +529,12 @@ impl<'a> Hub<'a> {
                         state.raw.extend(cal.axis(i as u8, v as i32));
                     }
                 }
+                // an H shifter already in gear (held buttons send no event until released)
+                for i in 0..j.num_buttons().min(256) {
+                    if j.button(i).unwrap_or(false) {
+                        state.raw.extend(cal.buttons_of(RawKey::JoyButton(i as u8), 1));
+                    }
+                }
             }
             Handle::Pad(_) => {}
         }
@@ -502,7 +547,8 @@ impl<'a> Hub<'a> {
         eprintln!("input: {kind} '{name}' ({path}, {}) -> player {}", players::sdl_guid(raw_id), player + 1);
         if self.config.input.ffb.enabled {
             // the device's evdev node: a wheel when it supports a constant force
-            if let Some(wheel) = (!path.is_empty()).then(|| ffb::Wheel::open(&path, &self.config.input.ffb)).flatten() {
+            if let Some(mut wheel) = (!path.is_empty()).then(|| ffb::Wheel::open(&path, &self.config.input.ffb)).flatten() {
+                wheel.set_travel(lock_keep);
                 self.wheels.insert(raw_id, wheel);
             }
         }
@@ -651,8 +697,12 @@ pub fn hat_bits(state: HatState) -> i32 {
     }
 }
 
+#[cfg(windows)]
+pub use crate::keyboard::start_keyboards;
+
 /// Reads every keyboard with evdev (no grab: the game window still gets its keys): (key code,
 /// value) events, and the number of keyboards.
+#[cfg(unix)]
 pub fn start_keyboards() -> (Receiver<(u16, i32)>, usize) {
     let (tx, rx) = channel();
     let mut count = 0;
@@ -678,6 +728,7 @@ pub fn start_keyboards() -> (Receiver<(u16, i32)>, usize) {
     (rx, count)
 }
 
+#[cfg(unix)]
 fn read_keyboard(mut dev: evdev::Device, tx: Sender<(u16, i32)>) {
     while let Ok(events) = dev.fetch_events() {
         for ev in events {

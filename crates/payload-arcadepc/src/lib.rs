@@ -71,6 +71,9 @@
 //! Robin Hood (`WAL_ARCADEPC_BOARD=robinhood`, x86 build): `robinhood.rs` emulates its serial
 //! board (keys, coins, tickets); its crossbow is the common DirectInput joystick.
 //!
+//! Shell Game (`WAL_ARCADEPC_BOARD=shellgame`, x86 build): `shellgame.rs` emulates its serial
+//! board (the three buttons, coins, tickets), the same engine as Robin Hood.
+//!
 //! Bounty Hunter (`WAL_ARCADEPC_BOARD=bountyhunter`, x86 build): `bountyhunter.rs` emulates its
 //! COM1 board (the pads, coins), replaces its leak-tracking allocator and sets free play.
 //!
@@ -92,6 +95,35 @@
 //! mode (the coin targets aimed with the stick and fired, coins, the operator switches), drops
 //! SDL's real input events and stretches its picture.
 //!
+//! Monster Eye 5D (`WAL_ARCADEPC_BOARD=monstereye`, x86 build): `monstereye.rs` answers the
+//! Unity game's I/O plugins through Mono (HunterIO guns, coins and outputs, LightBoardIO,
+//! A36Controller, the motionlib dual camera: a motion is the action button).
+//!
+//! Afterlife Arcade (`WAL_ARCADEPC_BOARD=afterlife`): `afterlife.rs` gives the PC game two full
+//! XInput pads (sticks, triggers, buttons; the mouse turns the view) and a coin-op title through
+//! Mono (credits, the PC menu and pause menu never opened).
+//!
+//! Allied Tank Attack (`WAL_ARCADEPC_BOARD=tankattack`, x86 build): `tankattack.rs` takes the
+//! game's I/O layer over in Mono (the cabinet's `MemAPI32.dll` registers, `VectorUtility.dll`, the
+//! I/O program: controls, coins and credits, starts and continues).
+//!
+//! Dinosaur Era (`WAL_ARCADEPC_BOARD=dinosaurera`, x86 build): `dinosaurera.rs` takes the
+//! removed PC mod's calls out of the game's IL, emulates its `TOPUSB.dll` board (coins, starts,
+//! the operator's keys, outputs) and gives the guns' aim and triggers.
+//!
+//! Dinosaur Era X-Treme (`WAL_ARCADEPC_BOARD=dinosaurerax`, x86 build): `dinosaurerax.rs`
+//! emulates its board search (`BoysUSB.dll`) and its `TOPUSB.dll` board (coins, starts, the
+//! guns' potentiometers, the operator's keys, outputs), the triggers (the game's debug keys) and
+//! its free play; the dump's `Assembly-CSharp.dll` is the game's own (the PC mod removed).
+//!
+//! Master Sniper (`WAL_ARCADEPC_BOARD=mastersniper`, x86 build): `mastersniper.rs` takes the
+//! community mod's calls out of the game's IL and feeds the game's own key controller and gun
+//! positions (two guns, starts, coins, the operator's keys), its licence off, free play.
+//!
+//! Zombie Land (`WAL_ARCADEPC_BOARD=zombieland`, x86 build): `zombieland.rs` feeds its community
+//! package's TCP input bridge (four guns, start, coin, the operator's keys) and writes its
+//! display settings.
+//!
 //! Subway Surfers Arcade (`WAL_ARCADEPC_BOARD=subway`): `subway.rs` posts its cabinet's keys and
 //! the hoverboard's double tap, and is its lamps' silent Arduino.
 //!
@@ -104,8 +136,9 @@
 //! In The Groove 2 (`WAL_ARCADEPC_BOARD=itg`, x86 build): `itg.rs` is its DirectInput keyboard
 //! (both players' dance pads and menu buttons) and sets its preferences (free play, window).
 //!
-//! Galaxian 3 (`WAL_ARCADEPC_BOARD=mame`, a patched `mame.exe`): `mame.rs` is MAME's raw input
-//! devices (a keyboard and the players' guns, from the virtual sticks).
+//! Galaxian 3, Michael Jackson's Scramble Training, P's Attack (`WAL_ARCADEPC_BOARD=mame`, the
+//! dumps' `mame.exe`): `mame.rs` is MAME's raw input devices (a keyboard and the players' guns,
+//! from the virtual sticks) and its crosshairs option.
 //!
 //! Akuma Mortis Immortal (`WAL_ARCADEPC_BOARD=ngun`, x86 build): `ngun.rs` is its parallel port
 //! gun board (`inpout32.dll`'s `Inp32` / `Out32`); the common crosshair option draws the guns
@@ -120,8 +153,8 @@
 //! Hydro Thunder, Offroad Thunder (`WAL_ARCADEPC_BOARD=vcthunder`, x86 build): `vcthunder.rs`
 //! feeds the VCThunder runtime's keys and its DirectInput wheel, and sets free play.
 //!
-//! DCOP (`WAL_ARCADEPC_BOARD=dcop`): `dcop.rs` plays its mouse with the gun (its DemulShooter
-//! plugin only hides the game's cursor).
+//! DCOP (`WAL_ARCADEPC_BOARD=dcop`): `dcop.rs` plays its mouse with the gun and patches the
+//! unmodified game through Mono (Arduino ports, outputs, saves, cursor, resolution).
 //!
 //! Ballistics (`WAL_ARCADEPC_BOARD=ballistics`, x86 build): `ballistics.rs` posts its coin
 //! program's coin messages, accepts its display settings dialog and sets free play; its
@@ -135,9 +168,9 @@
 //! The House of the Dead 2: Remake (`WAL_ARCADEPC_BOARD=hotd2`, x64 build): `hotd2.rs` plays
 //! player 1's mouse with the gun, player 2 on a pad, and puts the crosshairs on the guns (Mono).
 //!
-//! The House of the Dead: Remake (`WAL_ARCADEPC_BOARD=hotdr`, x64 build): `hotdr.rs` writes
-//! both guns into its arcade plugin's DemulShooter shared memory, posts its keys and sets the
-//! plugin's settings.
+//! The House of the Dead: Remake (`WAL_ARCADEPC_BOARD=hotdr`, x64 build): `hotdr.rs` loads our
+//! arcade mode (`WAL.HotdArcade.dll`, C#) into the game's Mono, gives it both guns and its
+//! settings, posts its keys and sends its outputs.
 //!
 //! The House of the Dead: Overkill (`WAL_ARCADEPC_BOARD=hotdo`, x86 build): `hotdo.rs` plays its
 //! mouse (the cursor, DirectInput's buttons) and its DirectInput keyboard with the gun.
@@ -190,8 +223,16 @@
 //! Deathsmiles II (`WAL_ARCADEPC_BOARD=cave`, x86 build): `cave.rs` emulates its COM3 I/O
 //! board.
 //!
+//! Dino King Battle - King of Jurassic (`WAL_ARCADEPC_BOARD=dinoking`, x86 build): `dinoking.rs`
+//! emulates its COM1 board (buttons, coins, card dispenser); `dinoking_binder.rs` is each
+//! player's card binder drawn over the game, its cards scanned with the game's developer keys
+//! (no camera).
+//!
 //! Omatsuri Yasan Kingyo Sukui and Ganso Takoyaki (`WAL_ARCADEPC_BOARD=omatsuri`, x86 build):
 //! `omatsuri.rs` emulates their COM3 I/O board and plays their touch screen (the mouse).
+//!
+//! SuperSpeed (`WAL_ARCADEPC_BOARD=superspeed`, x86 build): `superspeed.rs` emulates its COM1
+//! I/O board (wheel, pedals, buttons, coins, the board's security answers) and its USB dongle.
 //!
 //! Quake: Arcade Tournament Edition (`WAL_ARCADEPC_BOARD=quakearcade`, x86 build):
 //! `quakearcade.rs` plays its keys and mouse look (its GCI board off) and shows its movies'
@@ -205,12 +246,19 @@
 //!
 //! Tatsunoko vs. Capcom (`WAL_ARCADEPC_BOARD=dolphin`, x64 build, a Dolphin with the RVA arcade
 //! board): `dolphin.rs` is Dolphin's DirectInput keyboard, its GameCube pads' keys.
+//!
+//! Mario Party Challenge World (`WAL_ARCADEPC_BOARD=mpr`, x86 build, Capcom's MT Framework):
+//! the satellite's I/O and LED boards (`WAL_MPR_IO_PORT`, `WAL_MPR_LED_PORT`, `mprio.rs`) and
+//! the center's, its roulette balls drawn (`mprball.rs`), its backup board (`WAL_ZEND_BACKUP`,
+//! `zendbackup.rs`), the second screen (`/multidisplay`, `mprscreens.rs`), the touch panels
+//! (`mprtouch.rs`) and the shaders a dump lost (`WAL_MTSHADER`, `mtshader`).
 //! 32-bit games get the x86 build (`wal_arcadepc32.dll`). Both: the common crosshair option
 //! (`WAL_CROSSHAIR`) draws player 1's crosshair (`pointer_d3d11`;
 //! the JX boards' other players' too).
 
 #![allow(non_snake_case)]
 
+mod afterlife;
 #[cfg(target_arch = "x86")]
 mod arcticthunder;
 mod gun_outputs;
@@ -229,6 +277,10 @@ mod commking;
 mod comeonbaby;
 mod cuttherope;
 mod dcop;
+#[cfg(target_arch = "x86")]
+mod dinosaurera;
+#[cfg(target_arch = "x86")]
+mod dinosaurerax;
 mod demul;
 #[cfg(target_arch = "x86_64")]
 mod dolphin;
@@ -244,6 +296,10 @@ mod felix;
 mod gameport;
 #[cfg(target_arch = "x86")]
 mod gamewax;
+#[cfg(target_arch = "x86")]
+mod dinoking;
+#[cfg(target_arch = "x86")]
+mod dinoking_binder;
 #[cfg(target_arch = "x86")]
 mod gogodrummerbabe;
 #[cfg(target_arch = "x86_64")]
@@ -267,7 +323,25 @@ mod jxcamera;
 mod mame;
 mod marssortie;
 #[cfg(target_arch = "x86")]
+mod mastersniper;
+#[cfg(target_arch = "x86")]
+mod mastersniper_wide;
+#[cfg(target_arch = "x86")]
 mod monsterous;
+#[cfg(target_arch = "x86")]
+mod mprball;
+#[cfg(target_arch = "x86")]
+mod mprio;
+#[cfg(target_arch = "x86")]
+mod mprscreens;
+#[cfg(target_arch = "x86")]
+mod mprtouch;
+#[cfg(target_arch = "x86")]
+mod mtshader;
+#[cfg(target_arch = "x86")]
+mod monstereye;
+#[cfg(target_arch = "x86")]
+mod monstereye_hud;
 #[cfg(target_arch = "x86")]
 mod music;
 #[cfg(target_arch = "x86")]
@@ -276,6 +350,8 @@ mod ngun;
 mod omatsuri;
 #[cfg(target_arch = "x86")]
 mod robinhood;
+#[cfg(target_arch = "x86")]
+mod shellgame;
 mod topgun2_landscape;
 mod pads;
 #[cfg(target_arch = "x86")]
@@ -295,6 +371,8 @@ mod radikalbikers;
 #[cfg(target_arch = "x86")]
 mod redgun;
 #[cfg(target_arch = "x86")]
+mod frostisland;
+#[cfg(target_arch = "x86")]
 mod rerave;
 #[cfg(target_arch = "x86")]
 mod sdc2;
@@ -307,6 +385,10 @@ mod segarally2;
 mod softkey;
 mod spacewarp;
 mod subway;
+#[cfg(target_arch = "x86")]
+mod superspeed;
+#[cfg(target_arch = "x86")]
+mod tankattack;
 mod teamplay;
 mod topgun;
 mod uaf;
@@ -316,11 +398,15 @@ mod vcthunder;
 #[cfg(target_arch = "x86")]
 mod vsioboard;
 #[cfg(target_arch = "x86")]
+mod zendbackup;
+#[cfg(target_arch = "x86")]
 mod wws;
 #[cfg(target_arch = "x86")]
 mod xio;
 mod xmlset;
 mod zombiecrisis;
+#[cfg(target_arch = "x86")]
+mod zombieland;
 
 use std::ffi::c_void;
 
@@ -334,20 +420,41 @@ pub use pads::*;
 pub use zombiecrisis::GetInstance;
 
 #[unsafe(no_mangle)]
-pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, reserved: *mut c_void) -> i32 {
+    // the process ending (not FreeLibrary): who ended it, when early or failing (Arctic Thunder's
+    // exit code 3)
+    if reason == windows_sys::Win32::System::SystemServices::DLL_PROCESS_DETACH && !reserved.is_null() {
+        wal_payload_common::crash::at_process_exit();
+    }
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("arcadepc helper") {
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH {
-        // Only Top Gun 2 changes its portrait setup and draws a dynamic landscape bezel.
+        // Top Gun 2 and Master Sniper change their portrait setup and draw a dynamic landscape
+        // bezel.
         let board = std::env::var("WAL_ARCADEPC_BOARD").unwrap_or_default();
-        if board.trim() == "jxcamera" {
+        if matches!(board.trim(), "jxcamera" | "mastersniper") {
             topgun2_landscape::prepare();
         }
         // DCOP on a screen other than 1920x1080: its 1920x1080 desktop
         if board.trim() == "dcop" {
             dcop::prepare();
         }
+        // Dinosaur Era X-Treme on a screen not 16:9: a 16:9 desktop
+        #[cfg(target_arch = "x86")]
+        if board.trim() == "dinosaurerax" {
+            dinosaurerax::prepare();
+        }
         #[cfg(target_arch = "x86")]
         if board.trim() == "bugbusters" {
             bugbusters::prepare();
+        }
+        // Mario Party: before the common hooks (`WAL_INI_KEYS` read there)
+        #[cfg(target_arch = "x86")]
+        if board.trim() == "mpr" {
+            mprscreens::windowed_split_on_windows();
         }
         wal_payload_common::start("arcadepc");
         gun_outputs::init(board.trim());
@@ -360,17 +467,19 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
         // the common crosshair option: player 1's gun on the picture (Direct3D 11; the
         // reflection packet plugins show the game's own, `WAL_DEMUL_FIELDS`)
         let demul_dot = std::env::var("WAL_DEMUL_PORT").is_ok() && std::env::var("WAL_DEMUL_FIELDS").is_err();
-        if (matches!(board.trim(), "syfire" | "jxboard" | "jxcamera" | "bullseye" | "dcop") || demul_dot) && wal_payload_common::crosshairs(false) {
+        if (matches!(board.trim(), "syfire" | "jxboard" | "jxcamera" | "bullseye" | "dcop" | "mastersniper" | "dinosaurerax") || demul_dot) && wal_payload_common::crosshairs(false) {
             wal_payload_common::pointer_d3d11::init(wal_payload_common::pointer_d3d11::Dot {
                 color: [1.0, 0.15, 0.15],
                 size: 0.06,
                 position: demul::gun_in_picture,
                 crosshair: true,
             });
-            // Top Gun 2's second gun, Mech Dinosaur's and Wisdom Zombies' guns 2 to 4
+            // Top Gun 2's and Master Sniper's second gun, Mech Dinosaur's, Wisdom Zombies' and
+            // Dinosaur Era X-Treme's guns 2 to 4
             match board.trim() {
                 "jxcamera" => wal_payload_common::pointer_d3d11::more_players(2, demul::gun_of_player_in_picture),
-                "jxboard" => wal_payload_common::pointer_d3d11::more_players(4, demul::gun_of_player_in_picture),
+                "jxboard" | "dinosaurerax" => wal_payload_common::pointer_d3d11::more_players(4, demul::gun_of_player_in_picture),
+                "mastersniper" => wal_payload_common::pointer_d3d11::more_players(2, demul::gun_of_player_in_picture),
                 _ => {}
             }
         }
@@ -449,6 +558,17 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
                 wal_payload_common::input_filter::init(exe, |_| false);
                 gamewax::init();
             }
+            // Monster Eye 5D (Unity 4.6: the player is the executable)
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "monstereye" => {
+                pads::disconnect();
+                let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+                wal_payload_common::input_filter::init(exe, |_| false);
+                // the HUD and the stage select (their pictures are in the lost files), the
+                // guns' crosshairs (the common option) drawn after them
+                monstereye_hud::init();
+                monstereye::init();
+            }
             #[cfg(target_arch = "x86")]
             _ if board.trim() == "eolith" => {
                 pads::disconnect();
@@ -475,6 +595,15 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
                 let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
                 wal_payload_common::input_filter::init(exe, |_| false);
                 robinhood::init();
+            }
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "shellgame" => {
+                pads::disconnect();
+                // the dongle's API
+                wal_payload_common::patches::apply();
+                let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+                wal_payload_common::input_filter::init(exe, |_| false);
+                shellgame::init();
             }
             #[cfg(target_arch = "x86")]
             _ if board.trim() == "bountyhunter" => {
@@ -619,6 +748,11 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
                 dolphin::init();
             }
             #[cfg(target_arch = "x86")]
+            _ if board.trim() == "frostisland" => {
+                pads::disconnect();
+                frostisland::init();
+            }
+            #[cfg(target_arch = "x86")]
             _ if board.trim() == "redgun" => {
                 pads::disconnect();
                 redgun::init();
@@ -663,6 +797,36 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
                 pads::disconnect();
                 subway::init();
             }
+            _ if board.trim() == "afterlife" => afterlife::init(unity),
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "tankattack" => tankattack::init(unsafe { GetModuleHandleW(std::ptr::null()) } as usize),
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "dinosaurera" => {
+                pads::disconnect();
+                // Unity 5.6: the player is the executable
+                wal_payload_common::input_filter::init(unsafe { GetModuleHandleW(std::ptr::null()) } as usize, |_| false);
+                dinosaurera::init();
+            }
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "dinosaurerax" => {
+                pads::disconnect();
+                // Unity 5.6: the player is the executable
+                wal_payload_common::input_filter::init(unsafe { GetModuleHandleW(std::ptr::null()) } as usize, |_| false);
+                dinosaurerax::init();
+            }
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "mastersniper" => {
+                pads::disconnect();
+                let player = if unity != 0 { unity } else { unsafe { GetModuleHandleW(windows_sys::w!("UnityPlayer.dll")) as usize } };
+                wal_payload_common::input_filter::init(player, |_| false);
+                mastersniper::init();
+            }
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "zombieland" => {
+                pads::disconnect();
+                // Unity 5.2: the player is the executable
+                zombieland::init(unsafe { GetModuleHandleW(std::ptr::null()) } as usize)
+            }
             _ if board.trim() == "mame" => {
                 pads::disconnect();
                 mame::init();
@@ -695,6 +859,10 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
                 pads::disconnect();
                 let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
                 wal_payload_common::input_filter::init(exe, |_| false);
+                // MUSASHI\'s DLLs (loaded by SR2.dll, not through a hooked LoadLibrary) hooked as
+                // they load: MGNetWk.dll's DirectPlay classes from the loader's DirectPlay
+                // (Windows' own: its "install DirectPlay" window, native Windows)
+                wal_payload_common::late_hooks::watch_all_loads();
                 segarally2::init();
             }
             #[cfg(target_arch = "x86")]
@@ -742,6 +910,30 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
             _ if board.trim() == "cuttherope" => {
                 pads::disconnect();
                 cuttherope::init();
+                // its OpenTK's glActiveTexture imported from opengl32.dll (native Windows)
+                wal_payload_common::gl_exports::init();
+            }
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "mpr" => {
+                pads::disconnect();
+                // the data folder (the center's backup, the shaders' cache)
+                wal_payload_common::drive::init("WAL_ARCADEPC_DDRIVE", "WindowsLoader");
+                mprio::init();
+                mprball::init();
+                mprscreens::init();
+                mprtouch::init();
+                zendbackup::init();
+                mtshader::init();
+            }
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "dinoking" => {
+                pads::disconnect();
+                dinoking::init();
+            }
+            #[cfg(target_arch = "x86")]
+            _ if board.trim() == "superspeed" => {
+                pads::disconnect();
+                superspeed::init();
             }
             #[cfg(target_arch = "x86")]
             _ if board.trim() == "gogodrummer" => {

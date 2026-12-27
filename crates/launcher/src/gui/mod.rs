@@ -1,11 +1,16 @@
-//! Frontend window (`arcade-launcher` without a game): every supported game, its controls
+//! Frontend window (`arcade-loader` without a game): every supported game, its controls
 //! mapped per device (keyboard, gamepad, wheel, lightgun) into its user profile, its dump folder, and
 //! its launch.
 
 mod bindings;
 mod calibration;
 mod capture;
+// Wine prefixes: Linux only (the Windows launcher runs the games without one)
+#[cfg(unix)]
 mod prefixes;
+// the games' runtime DLLs: Windows only (Linux: the Wine prefixes' verbs)
+#[cfg(windows)]
+mod runtimes;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
@@ -19,7 +24,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use serde_yaml_ng::Value;
 
-use crate::config::{self, DUMP_EXT, Dump, GameOption, Layers, MapTable, OptionKind, Profile, USER_PROFILES};
+use crate::config::{self, DUMP_EXT, Dump, dump_ext, is_dump_ext, GameOption, Layers, MapTable, OptionKind, Profile, USER_PROFILES};
 use crate::squashfs::{self, DumpFile};
 use crate::mapping::RawKey;
 use crate::eamuse_card;
@@ -34,6 +39,8 @@ use capture::InputEvent;
 
 /// `userprofiles/` file of the games' dumps: `<system>/<game>: <folder or SquashFS image>`.
 const GAMEDIRS: &str = "gamedirs.yaml";
+/// `userprofiles/` file of the GUI's global settings (`no_bezel`).
+const SETTINGS: &str = "settings.yaml";
 const LOG_LINES: usize = 400;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -127,9 +134,11 @@ struct Capture {
     gun_rest: Vec<[i32; 2]>,
 }
 
-/// A lightgun or a mouse aiming like one (player order).
+/// A lightgun or a mouse aiming like one (the launcher's order without a priority list).
 struct Pointer {
     name: String,
+    /// USB `vendor:product` (the priority list's id).
+    id: String,
     is_gun: bool,
     pos: [i32; 2],
     offscreen: bool,
@@ -196,6 +205,10 @@ struct App {
     filter: String,
     /// Only the games whose dump folder is set and holds their `.windowsloader` file.
     installed_only: bool,
+    /// Launch with debug logs (`--debug`), this session only.
+    debug_logs: bool,
+    /// Every game launched without its bezel artwork (`--no-bezel`), saved in [`SETTINGS`].
+    no_bezel: bool,
     selected: Option<usize>,
     game: Option<Selected>,
     gamedirs: BTreeMap<String, PathBuf>,
@@ -237,6 +250,9 @@ struct App {
     show_players: bool,
     priority: Priority,
     priority_selected: Option<usize>,
+    /// The lightguns' and mice's priority list and its selected entry.
+    pointer_priority: Priority,
+    pointer_selected: Option<usize>,
     /// The button layout window (`pad_layout.rs`): the machine's gamepad layouts, the
     /// controller edited (None: every controller's layout).
     show_layout: bool,
@@ -248,11 +264,22 @@ struct App {
     layout_pick: Option<usize>,
     layout_pressed: Option<&'static str>,
     /// The Wine prefixes window (`prefixes.rs`), opened at start when one is missing.
+    #[cfg(unix)]
     prefixes: prefixes::Prefixes,
+    /// The runtimes window (`runtimes.rs`), opened at start while DLLs are downloaded.
+    #[cfg(windows)]
+    runtimes: runtimes::RuntimesWindow,
     /// A folder scan running (its result).
     scanning: Option<Receiver<ScanResult>>,
     /// Scanned folders that are one of several versions of a game, waiting for the user's choice.
     variants: Vec<exe_index::Found>,
+    /// The executable of the game being launched, checked against the index (its MD5): the
+    /// game's index and the worker's result.
+    exe_check: Option<(usize, Receiver<Option<exe_index::Check>>)>,
+    /// A game whose executable is not a known version: the user's go-ahead awaited.
+    exe_warning: Option<(usize, exe_index::Check)>,
+    /// Launch targets started anyway (unknown executable): not asked again.
+    exe_accepted: std::collections::HashSet<PathBuf>,
 }
 
 impl App {
@@ -276,9 +303,16 @@ impl App {
             }
             Err(e) => status = format!("{e:#}"),
         }
+        #[cfg(unix)]
         let prefixes = prefixes::Prefixes::new(&root, &profiles.iter().map(|(id, p)| (id.clone(), p)).collect::<Vec<_>>());
+        #[cfg(windows)]
+        let runtimes = {
+            let dir = profiles.first().map_or_else(|| root.join("runtimes"), |(_, p)| p.path(std::path::Path::new("runtimes")));
+            runtimes::RuntimesWindow::new(dir, &profiles.iter().map(|(_, p)| p).collect::<Vec<_>>())
+        };
         drop(profiles);
         games.sort_by_key(|g| g.name.to_lowercase());
+        let no_bezel = read_settings(&root).no_bezel;
         let gamedirs = read_gamedirs(&root).unwrap_or_else(|e| {
             status = format!("{e:#}");
             BTreeMap::new()
@@ -300,6 +334,10 @@ impl App {
             status = format!("{e:#}");
             Priority::new()
         });
+        let pointer_priority = players::load_pointers(&root).unwrap_or_else(|e| {
+            status = format!("{e:#}");
+            Priority::new()
+        });
         let pad_layout = pad_layout::load(&root).unwrap_or_else(|e| {
             status = format!("{e:#}");
             LayoutSettings::default()
@@ -310,6 +348,8 @@ impl App {
             games,
             filter: String::new(),
             installed_only: false,
+            debug_logs: false,
+            no_bezel,
             selected: None,
             game: None,
             gamedirs,
@@ -341,15 +381,23 @@ impl App {
             show_players: false,
             priority,
             priority_selected: None,
+            pointer_priority,
+            pointer_selected: None,
             show_layout: false,
             pad_layout,
             layout_target: None,
             last_pad: None,
             layout_pick: None,
             layout_pressed: None,
+            #[cfg(unix)]
             prefixes,
+            #[cfg(windows)]
+            runtimes,
             scanning: None,
             variants: Vec::new(),
+            exe_check: None,
+            exe_warning: None,
+            exe_accepted: Default::default(),
         }
     }
 
@@ -570,7 +618,7 @@ impl App {
                     self.pointers = Some(
                         found
                             .iter()
-                            .map(|(name, is_gun)| Pointer { name: name.clone(), is_gun: *is_gun, pos: [0, 0], offscreen: false })
+                            .map(|(name, id, is_gun)| Pointer { name: name.clone(), id: id.clone(), is_gun: *is_gun, pos: [0, 0], offscreen: false })
                             .collect(),
                     );
                 }
@@ -591,7 +639,7 @@ impl App {
                         }
                     }
                 }
-                InputEvent::Key(code, true) if code == evdev::KeyCode::KEY_ESC.code() && self.capture.is_some() => {
+                InputEvent::Key(code, true) if code == crate::keys::KEY_ESC && self.capture.is_some() => {
                     self.capture = None;
                     self.status = "cancelled".into();
                     self.esc_cancel = Some(Instant::now());
@@ -613,7 +661,7 @@ impl App {
     fn captured(&self, c: &Capture, ev: &InputEvent) -> Option<Captured> {
         let threshold = if c.row.kind == RowKind::Analog { 8000 } else { 16000 };
         match (c.device, ev) {
-            (Device::Keyboard, InputEvent::Key(code, true)) if *code != evdev::KeyCode::KEY_ESC.code() => {
+            (Device::Keyboard, InputEvent::Key(code, true)) if *code != crate::keys::KEY_ESC => {
                 Some(Captured::Key(*code))
             }
             // gamepads in the Gamepad tab, calibrated wheels (their inputs as a gamepad's) in the Wheel tab
@@ -700,7 +748,7 @@ impl App {
                 },
             };
         }
-        let file = path.join(format!("{slug}.{DUMP_EXT}"));
+        let file = path.join(format!("{slug}.{}", dump_ext(&g.system)));
         if !file.is_file() {
             return DumpState::NoFile;
         }
@@ -816,7 +864,7 @@ impl App {
         let Some(choice) = chosen else { return };
         self.variants.remove(0);
         let Some(game) = choice else { return };
-        if let Err(e) = write_dump_file(&f.root, &game, &f.exe) {
+        if let Err(e) = write_dump_file(&self.root, &f.root, &game, &f.exe) {
             self.status = e;
             return;
         }
@@ -830,11 +878,101 @@ impl App {
         };
     }
 
+    /// The game started once its executable is checked: a version the index does not know asks
+    /// the user first (the profile may not fit it).
     fn launch(&mut self, game: usize) {
+        let DumpState::Ready { target, .. } = self.dump_state(game) else { return };
+        if self.exe_check.is_some() {
+            return;
+        }
+        if self.exe_accepted.contains(&target) {
+            return self.start(game);
+        }
+        let (send, recv) = std::sync::mpsc::channel();
+        let (root, id) = (self.root.clone(), self.games[game].id.clone());
+        std::thread::spawn(move || {
+            // unreadable: no warning, the launcher's log says why
+            let _ = send.send(exe_index::check_target(&root, &id, &target).ok().flatten());
+        });
+        self.status = format!("{}: checking its executable…", self.games[game].name);
+        self.exe_check = Some((game, recv));
+    }
+
+    fn poll_exe_check(&mut self, ctx: &egui::Context) {
+        let Some((game, recv)) = &self.exe_check else { return };
+        let game = *game;
+        match recv.try_recv() {
+            Ok(check) => {
+                self.exe_check = None;
+                match check {
+                    Some(c) if !c.matches() => self.exe_warning = Some((game, c)),
+                    _ => self.start(game),
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.exe_check = None;
+                self.start(game);
+            }
+        }
+    }
+
+    /// The executable is not a known version: start anyway, or not.
+    fn exe_warning_window(&mut self, ctx: &egui::Context) {
+        let Some((game, check)) = self.exe_warning.clone() else { return };
+        let mut answer: Option<bool> = None;
+        egui::Window::new("⚠ Unknown game version").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(
+            ctx,
+            |ui| {
+                ui.label(format!(
+                    "{}: this dump's executable is not a version the loader was made and tested for. \
+                     The game may not start, or show errors (I/O board, dongle, network...).",
+                    self.games[game].name
+                ));
+                ui.add_space(6.0);
+                ui.monospace(format!("{}\nsize {}\nmd5  {}", check.exe, check.size, check.md5));
+                ui.add_space(4.0);
+                ui.label("Known versions:");
+                for e in &check.known {
+                    ui.monospace(format!("size {}\nmd5  {}", e.size, e.md5));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("▶ Continue anyway").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            },
+        );
+        let Some(go) = answer else { return };
+        self.exe_warning = None;
+        if go {
+            if let DumpState::Ready { target, .. } = self.dump_state(game) {
+                self.exe_accepted.insert(target);
+            }
+            self.start(game);
+        } else {
+            self.status = format!("{}: not started (unknown executable version)", self.games[game].name);
+        }
+    }
+
+    fn start(&mut self, game: usize) {
         let DumpState::Ready { target: file, .. } = self.dump_state(game) else { return };
-        if self.prefixes.busy() {
+        // a Linux loader game uses no Wine prefix nor runtime: it starts anyway
+        let wine_game = self.games[game].system != crate::linuxloader::SYSTEM;
+        #[cfg(unix)]
+        if wine_game && self.prefixes.busy() {
             self.status = "a Wine prefix is being set up: launch when it is done".into();
             self.prefixes.open = true;
+            return;
+        }
+        #[cfg(windows)]
+        if wine_game && self.runtimes.busy() {
+            self.status = "the games' runtimes are being downloaded: launch when it is done".into();
+            self.runtimes.open = true;
             return;
         }
         let g = &self.games[game];
@@ -843,6 +981,7 @@ impl App {
             let mut cmd = Command::new(exe);
             // the game stops with the window, even when the GUI is killed or crashes (the
             // launcher stops wine on SIGTERM)
+            #[cfg(unix)]
             unsafe {
                 std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -854,14 +993,26 @@ impl App {
                 .arg(&file)
                 .arg("--root")
                 .arg(&self.root)
+                .args(self.debug_logs.then_some("--debug"))
+                .args(self.no_bezel.then_some("--no-bezel"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .context("starting the launcher")?;
+            // Windows: the launcher (and its game) ends with the window, even a killed one
+            #[cfg(windows)]
+            {
+                static JOB: std::sync::OnceLock<Option<crate::process::Job>> = std::sync::OnceLock::new();
+                if let Some(job) = JOB.get_or_init(|| crate::process::Job::new().ok()) {
+                    job.adopt(&child);
+                }
+                // the GUI has the foreground: the launcher may give it to the game (focus.rs)
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()) };
+            }
             let mut log = self.log.lock().expect("log");
             log.clear();
-            log.push(format!("$ arcade-launcher run {}", file.display()));
+            log.push(format!("$ arcade-loader run {}", file.display()));
             drop(log);
             for out in [child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|e| Box::new(e) as _)]
                 .into_iter()
@@ -892,7 +1043,7 @@ impl App {
     fn stop(&mut self) {
         if let Some(r) = &self.running {
             // the launcher stops the game on SIGTERM (wineserver -k)
-            let _ = Command::new("kill").args(["-TERM", &r.child.id().to_string()]).status();
+            terminate(&r.child);
             self.status = format!("stopping {}", r.game);
         }
     }
@@ -1251,6 +1402,8 @@ impl App {
     fn dump_section(&mut self, ui: &mut egui::Ui, index: usize) {
         let g = &self.games[index];
         let (id, slug, name) = (g.id.clone(), g.slug().to_string(), g.name.clone());
+        // the game's dump file: `.linuxloader` for a Linux loader game
+        let ext = dump_ext(&g.system);
         let path = self.gamedirs.get(&id).cloned();
         let is_image = path.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(squashfs::EXT)));
         let state = self.dump_state(index);
@@ -1271,7 +1424,7 @@ impl App {
                         dialog = dialog.set_directory(d);
                     }
                     if let Some(d) = dialog.pick_folder() {
-                        self.set_gamedir(&id, Some(d));
+                        self.choose_folder(&id, &slug, ext, d);
                     }
                 }
                 if ui.button("Choose image…").on_hover_text("the dump packed as a SquashFS image (.squashfs)").clicked() {
@@ -1289,7 +1442,7 @@ impl App {
                     self.set_gamedir(&id, None);
                 }
                 if matches!(state, DumpState::NoFile) && ui.button("Choose the game executable…").clicked() {
-                    self.pick_exe(&id, &slug);
+                    self.pick_exe(&id, &slug, ext);
                 }
                 ui.separator();
                 let ready = matches!(state, DumpState::Ready { .. });
@@ -1305,20 +1458,36 @@ impl App {
                         if launch.clicked() {
                             self.launch(index);
                         }
+                        ui.checkbox(&mut self.debug_logs, "Debug logs")
+                            .on_hover_text("Wine's errors, DXVK's messages and the game's own debug messages in the game's log (logs folder)");
+                        if ui
+                            .checkbox(&mut self.no_bezel, "No bezel")
+                            .on_hover_text("Every game: its bezel artwork replaced by black (saved)")
+                            .changed()
+                        {
+                            let settings = Settings { no_bezel: self.no_bezel };
+                            self.status = match write_settings(&self.root, &settings) {
+                                Ok(()) => format!("saved {}", self.root.join(USER_PROFILES).join(SETTINGS).display()),
+                                Err(e) => format!("{e:#}"),
+                            };
+                        }
                     }
                 }
             });
             match &state {
                 DumpState::NotSet => ui.weak(format!(
-                    "The dump folder holding {slug}.{DUMP_EXT}, or its SquashFS image (Scan finds them in a folder)."
+                    "The dump folder holding {slug}.{ext}, or its SquashFS image (Scan finds them in a folder)."
                 )),
                 DumpState::NoFile => ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!("No {slug}.{DUMP_EXT} in this folder: choose the game executable to create it."),
+                    format!(
+                        "No {slug}.{ext} in this folder and no known version of the game's executable found in it: \
+                         choose the game executable to create it."
+                    ),
                 ),
                 DumpState::Checking => ui.weak("reading the image…"),
                 DumpState::Ready { exe, .. } if is_image => {
-                    ui.weak(format!("✔ {slug}.{DUMP_EXT} in the image: {exe} (mounted with an overlay for its writes)"))
+                    ui.weak(format!("✔ {slug}.{ext} in the image: {exe} (mounted with an overlay for its writes)"))
                 }
                 DumpState::Ready { exe, .. } => ui.weak(format!("✔ {exe}")),
                 DumpState::Error(e) => ui.colored_label(ui.visuals().error_fg_color, e),
@@ -1326,20 +1495,85 @@ impl App {
         });
     }
 
-    /// Writes `<slug>.windowsloader` (the executable's path in the dump).
-    fn pick_exe(&mut self, id: &str, slug: &str) {
+    /// The game's folder chosen: without its `<slug>.windowsloader` (`.linuxloader`), the game's
+    /// executable looked for in it (`exe_index`, as the scan does) and the file written; the
+    /// dump root found (the folder or one below it) becomes the game's folder.
+    fn choose_folder(&mut self, id: &str, slug: &str, ext: &str, dir: PathBuf) {
+        if dir.join(format!("{slug}.{ext}")).is_file() {
+            return self.set_gamedir(id, Some(dir));
+        }
+        let index = match exe_index::load(&self.root) {
+            Ok(i) => i,
+            Err(e) => {
+                self.set_gamedir(id, Some(dir));
+                self.status = format!("{e:#}");
+                return;
+            }
+        };
+        // this game's executables only: the user named the game (another game's own
+        // executable in the folder is not this one's)
+        let index: Vec<exe_index::Entry> = index.into_iter().filter(|e| e.game.eq_ignore_ascii_case(slug)).collect();
+        let found = exe_index::identify(&dir, &index).into_iter().find(|f| f.games.iter().any(|g| g.eq_ignore_ascii_case(slug)));
+        let Some(f) = found else {
+            return self.set_gamedir(id, Some(dir));
+        };
+        match write_dump_file(&self.root, &f.root, slug, &f.exe) {
+            Ok(()) => {
+                self.set_gamedir(id, Some(f.root.clone()));
+                self.status = format!("{slug}: {} recognised ({slug}.{ext} written)", f.exe);
+            }
+            Err(e) => {
+                self.set_gamedir(id, Some(dir));
+                self.status = e;
+            }
+        }
+    }
+
+    /// Writes `<slug>.windowsloader` (`ext`: `.linuxloader` for a Linux loader game), the
+    /// executable's path in the dump. The dialog opens in the folder of the game's executable
+    /// (the index's), and a file that is not a known version of it is said.
+    fn pick_exe(&mut self, id: &str, slug: &str, ext: &str) {
         let Some(dir) = self.gamedirs.get(id).cloned() else { return };
-        let Some(exe) = rfd::FileDialog::new().set_directory(&dir).add_filter("Windows executable", &["exe", "EXE"]).pick_file() else {
+        let known: Vec<exe_index::Entry> =
+            exe_index::load(&self.root).unwrap_or_default().into_iter().filter(|e| e.game.eq_ignore_ascii_case(slug)).collect();
+        // the deepest folder of an indexed executable's path that the dump has
+        let start = known
+            .iter()
+            .filter_map(|e| {
+                let mut d = dir.clone();
+                for part in e.exe.split('/').collect::<Vec<_>>().split_last()?.1 {
+                    let next = d.join(part);
+                    if !next.is_dir() {
+                        break;
+                    }
+                    d = next;
+                }
+                Some(d)
+            })
+            .max_by_key(|d| d.components().count())
+            .unwrap_or_else(|| dir.clone());
+        let dialog = rfd::FileDialog::new().set_directory(&start);
+        // an ELF has no extension of its own
+        let dialog = if ext == DUMP_EXT { dialog.add_filter("Windows executable", &["exe", "EXE"]) } else { dialog };
+        let Some(exe) = dialog.pick_file() else {
             return;
         };
         let Ok(rel) = exe.strip_prefix(&dir) else {
             self.status = format!("{} is not in the game folder {}", exe.display(), dir.display());
             return;
         };
-        let file = dir.join(format!("{slug}.{DUMP_EXT}"));
+        let file = dir.join(format!("{slug}.{ext}"));
         let rel = rel.to_string_lossy().replace('\\', "/");
         self.status = match std::fs::write(&file, format!("{rel}\n")) {
-            Ok(()) => format!("wrote {}", file.display()),
+            Ok(()) => match exe_index::check_file(&self.root, id, &exe, &rel) {
+                Ok(c) if !c.matches() => format!(
+                    "wrote {}, but {rel} is not the game's executable the loader knows: {} (expected {})",
+                    file.display(),
+                    c.line(),
+                    known.iter().map(|e| e.exe.as_str()).collect::<Vec<_>>().join(", ")
+                ),
+                _ => format!("wrote {}", file.display()),
+            },
             Err(e) => format!("writing {}: {e}", file.display()),
         };
     }
@@ -1349,7 +1583,8 @@ impl App {
         let enabled = sel.profile.input.guns_enabled;
         let base = sel.layers.base.get("input").and_then(|i| i.get("guns_enabled")).and_then(Value::as_bool).unwrap_or(false);
         ui.label(
-            "Every lightgun, then every mouse aiming like one (players in device order: guns first). \
+            "Every lightgun, then every mouse aiming like one (players in device order: guns first, \
+             or the order of 🎮 Players). \
              Aim = the gun position (x / y), pointing off screen = a gun aiming outside the screen.",
         );
         let mut on = enabled;
@@ -1366,7 +1601,7 @@ impl App {
                 ui.weak("No lightgun or mouse readable in /dev/input (add your user to the input group).");
             }
             Some(pointers) => {
-                for (i, p) in pointers.iter().enumerate() {
+                for (i, p) in self.pointer_order().into_iter().map(|i| &pointers[i]).enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(format!("P{} {} {}", i + 1, if p.is_gun { "🔫" } else { "🖱" }, p.name));
                         for (axis, v) in ["x", "y"].iter().zip(p.pos) {
@@ -1854,45 +2089,7 @@ impl App {
         ui.add_space(6.0);
         ui.strong("Priority");
         let connected = |guid: &str| self.devices.values().filter(|d| d.guid.eq_ignore_ascii_case(guid)).count();
-        let mut moved = None;
-        ui.horizontal(|ui| {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_min_width(400.0);
-                ui.vertical(|ui| {
-                    if self.priority.is_empty() {
-                        ui.weak("Empty: the frontend's order.");
-                    }
-                    for (i, pad) in self.priority.iter().enumerate() {
-                        // its rank among the entries of its id, against the devices of that id
-                        let rank = self.priority[..i].iter().filter(|p| p.guid.eq_ignore_ascii_case(&pad.guid)).count();
-                        let text = format!("{}. {}", i + 1, pad.name);
-                        let text = if rank < connected(&pad.guid) {
-                            egui::RichText::new(text)
-                        } else {
-                            egui::RichText::new(format!("{text} (not connected)")).weak()
-                        };
-                        let selected = self.priority_selected == Some(i);
-                        if ui.selectable_label(selected, text).on_hover_text(&pad.guid).clicked() {
-                            self.priority_selected = (!selected).then_some(i);
-                        }
-                    }
-                });
-            });
-            ui.vertical(|ui| {
-                let sel = self.priority_selected.filter(|i| *i < self.priority.len());
-                let n = self.priority.len();
-                if ui.add_enabled(sel.is_some_and(|i| i > 0), egui::Button::new("▲ Up")).clicked() {
-                    moved = sel.map(|i| (i, Some(i - 1)));
-                }
-                if ui.add_enabled(sel.is_some_and(|i| i + 1 < n), egui::Button::new("▼ Down")).clicked() {
-                    moved = sel.map(|i| (i, Some(i + 1)));
-                }
-                if ui.add_enabled(sel.is_some(), egui::Button::new("✖ Remove")).clicked() {
-                    moved = sel.map(|i| (i, None));
-                }
-            });
-        });
-        if let Some((i, to)) = moved {
+        if let Some((i, to)) = priority_list(ui, &self.priority, &mut self.priority_selected, connected, "Empty: the frontend's order.") {
             let pad = self.priority.remove(i);
             if let Some(to) = to {
                 self.priority.insert(to, pad);
@@ -1953,6 +2150,73 @@ impl App {
         }
         for (p, names) in by_player {
             ui.label(format!("P{}: {}", p + 1, names.join(" + ")));
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        self.pointers_ui(ui);
+    }
+
+    /// The pointers' indices in player order: the priority list's, then the launcher's.
+    fn pointer_order(&self) -> Vec<usize> {
+        let Some(pointers) = &self.pointers else { return Vec::new() };
+        let devices: Vec<_> =
+            pointers.iter().enumerate().map(|(i, p)| players::Device { key: i, guid: p.id.clone(), path: None }).collect();
+        players::order(&devices, &self.pointer_priority, &[])
+    }
+
+    /// The lightguns' and mice's priority list.
+    fn pointers_ui(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Lightguns and mice");
+        ui.label(
+            "By default the lightguns first, then the mice, in device order (a keyboard's mouse part is left out). \
+             The connected devices of this list go first, in its order: P1, P2... the others follow. \
+             Two identical devices (same USB id) take their entries in device order.",
+        );
+        ui.add_space(6.0);
+        let pointers: &[Pointer] = self.pointers.as_deref().unwrap_or_default();
+        let connected = |id: &str| pointers.iter().filter(|p| p.id.eq_ignore_ascii_case(id)).count();
+        if let Some((i, to)) =
+            priority_list(ui, &self.pointer_priority, &mut self.pointer_selected, connected, "Empty: guns, then mice, in device order.")
+        {
+            let entry = self.pointer_priority.remove(i);
+            if let Some(to) = to {
+                self.pointer_priority.insert(to, entry);
+            }
+            self.pointer_selected = to;
+            self.status = save_pointer_priority(&self.root, &self.pointer_priority);
+        }
+
+        ui.add_space(8.0);
+        ui.strong("Connected");
+        if pointers.is_empty() {
+            ui.weak("No lightgun or mouse found.");
+        }
+        let mut add = None;
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for p in pointers {
+            let id = p.id.to_ascii_lowercase();
+            let nth = *seen.entry(id.clone()).and_modify(|n| *n += 1).or_insert(0);
+            let listed = self.pointer_priority.iter().filter(|e| e.guid.eq_ignore_ascii_case(&id)).count() > nth;
+            ui.horizontal(|ui| {
+                ui.label(format!("{} {}", if p.is_gun { "🔫" } else { "🖱" }, p.name)).on_hover_text(&p.id);
+                if listed {
+                    ui.weak("in the list");
+                } else if ui.button("➕ Add").clicked() {
+                    add = Some(players::Pad { guid: p.id.clone(), name: p.name.clone() });
+                }
+            });
+        }
+        if let Some(entry) = add {
+            self.pointer_priority.push(entry);
+            self.status = save_pointer_priority(&self.root, &self.pointer_priority);
+        }
+
+        ui.add_space(8.0);
+        ui.strong("Players in a game now");
+        for (player, i) in self.pointer_order().into_iter().take(wal_protocol::MAX_PLAYERS).enumerate() {
+            let p = &pointers[i];
+            ui.label(format!("P{}: {} {}", player + 1, if p.is_gun { "🔫" } else { "🖱" }, p.name));
         }
     }
 
@@ -2113,6 +2377,7 @@ impl App {
         ui.add_space(6.0);
         let mut start = None;
         let mut forget = None;
+        let mut shifter = None;
         if self.devices.is_empty() {
             ui.weak("No wheel or joystick connected.");
         }
@@ -2130,6 +2395,16 @@ impl App {
                     let text = if cal.is_some() { "Calibrate again…" } else { "Calibrate…" };
                     if ui.button(text).clicked() {
                         start = Some((*id, d.name.clone(), d.axes.clone()));
+                    }
+                    if let Some(cal) = cal {
+                        let text = if cal.buttons.contains_key("gear1") { "Shifter again…" } else { "Shifter…" };
+                        if ui
+                            .button(text)
+                            .on_hover_text("An H shifter plugged into the wheel: its gears, the rest of the calibration kept.")
+                            .clicked()
+                        {
+                            shifter = Some((*id, d.name.clone(), d.axes.clone(), cal.clone()));
+                        }
                     }
                     if cal.is_some() && ui.button("Forget").clicked() {
                         forget = Some(d.name.clone());
@@ -2158,6 +2433,10 @@ impl App {
             self.capture = None;
             self.wizard = Some(Wizard::new(id, name, &axes));
         }
+        if let Some((id, name, axes, cal)) = shifter {
+            self.capture = None;
+            self.wizard = Some(Wizard::shifter(id, name, &axes, cal));
+        }
         if let Some(n) = forget {
             self.calibrations.remove(&n);
             self.save_calibrations();
@@ -2176,6 +2455,22 @@ impl App {
         if !w.note.is_empty() {
             ui.colored_label(ui.visuals().warn_fg_color, &w.note);
         }
+        let mut rotation = None;
+        if matches!(w.step, Step::Start | Step::Left | Step::Right) {
+            ui.horizontal(|ui| {
+                ui.label("Wheel rotation, stop to stop (degrees):");
+                let mut r = w.cal.rotation.unwrap_or(900);
+                if ui.add(egui::DragValue::new(&mut r).range(90..=2520).speed(10)).changed() {
+                    rotation = Some(r);
+                }
+            })
+            .response
+            .on_hover_text(
+                "As the wheel is set (its driver or software may lock it to less). The games steer over \
+                 their cabinet's lock (270 degrees unless the game's profile says otherwise): full lock \
+                 that far, the rest of the turn held there.",
+            );
+        }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (i, v) in axes.iter().enumerate() {
@@ -2193,6 +2488,9 @@ impl App {
         }
         ui.add_space(6.0);
         let step = w.step;
+        if let (Some(r), Some(w)) = (rotation, &mut self.wizard) {
+            w.cal.rotation = Some(r);
+        }
         let mut done = false;
         let mut cancel = false;
         ui.horizontal(|ui| {
@@ -2258,7 +2556,7 @@ impl Drop for App {
     fn drop(&mut self) {
         let Some(r) = &mut self.running else { return };
         eprintln!("gui: stopping {}", r.game);
-        let _ = Command::new("kill").args(["-TERM", &r.child.id().to_string()]).status();
+        terminate(&r.child);
         // the launcher kills wine (wineserver -k) and exits
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -2269,6 +2567,14 @@ impl Drop for App {
         }
         let _ = r.child.kill();
     }
+}
+
+/// Asks a running launcher to stop its game and exit: SIGTERM (Linux), its stop event (Windows).
+fn terminate(child: &Child) {
+    #[cfg(unix)]
+    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    #[cfg(windows)]
+    crate::process::request_stop(child.id());
 }
 
 enum Action {
@@ -2296,7 +2602,11 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_inputs();
         self.poll_running(ctx);
+        self.poll_exe_check(ctx);
+        #[cfg(unix)]
         self.prefixes.poll(ctx);
+        #[cfg(windows)]
+        self.runtimes.poll(ctx);
         self.poll_scan();
         if self.capture.is_some() || self.show_layout {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -2325,8 +2635,12 @@ impl eframe::App for App {
                     ui.label("scanning…");
                 }
                 ui.toggle_value(&mut self.show_log, "📄 Game log");
+                #[cfg(unix)]
                 ui.toggle_value(&mut self.prefixes.open, "🍷 Wine prefixes")
                     .on_hover_text("the Wine prefixes the games run in: unpack or install a missing one");
+                #[cfg(windows)]
+                ui.toggle_value(&mut self.runtimes.open, "📦 Runtimes")
+                    .on_hover_text("the DLLs the games use that Windows lacks, downloaded into the loader's runtimes folder");
                 ui.toggle_value(&mut self.show_wheels, "🚗 Wheel calibration")
                     .on_hover_text("calibrate a wheel and its pedals: then read as a gamepad in every game");
                 ui.toggle_value(&mut self.show_layout, "🎮 Button layout")
@@ -2364,8 +2678,12 @@ impl eframe::App for App {
                 });
             });
         }
+        #[cfg(unix)]
         self.prefixes.window(ui.ctx());
+        #[cfg(windows)]
+        self.runtimes.window(ui.ctx());
         self.variants_window(ui.ctx());
+        self.exe_warning_window(ui.ctx());
         self.wheels_window(ui.ctx());
         self.players_window(ui.ctx());
         self.layout_window(ui.ctx());
@@ -2383,6 +2701,25 @@ impl eframe::App for App {
             }
         });
     }
+}
+
+/// The GUI's global settings ([`SETTINGS`]).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Settings {
+    #[serde(default)]
+    no_bezel: bool,
+}
+
+fn read_settings(root: &Path) -> Settings {
+    let path = root.join(USER_PROFILES).join(SETTINGS);
+    std::fs::read_to_string(&path).ok().and_then(|t| serde_yaml_ng::from_str::<Option<Settings>>(&t).ok().flatten()).unwrap_or_default()
+}
+
+fn write_settings(root: &Path, settings: &Settings) -> Result<()> {
+    let path = root.join(USER_PROFILES).join(SETTINGS);
+    std::fs::create_dir_all(root.join(USER_PROFILES))?;
+    let text = serde_yaml_ng::to_string(settings)?;
+    std::fs::write(&path, format!("# Launcher GUI settings\n{text}")).with_context(|| format!("writing {}", path.display()))
 }
 
 fn read_gamedirs(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
@@ -2467,7 +2804,7 @@ fn scan_dir(root: &Path, dir: &Path) -> ScanResult {
             r.variants.push(f);
             continue;
         }
-        match write_dump_file(&f.root, &f.games[0], &f.exe) {
+        match write_dump_file(root, &f.root, &f.games[0], &f.exe) {
             Ok(()) => {
                 r.written += 1;
                 r.found.push((f.games[0].clone(), f.root));
@@ -2479,8 +2816,10 @@ fn scan_dir(root: &Path, dir: &Path) -> ScanResult {
 }
 
 /// Writes `<game>.windowsloader` in a dump recognised from its executable.
-fn write_dump_file(root: &Path, game: &str, exe: &str) -> Result<(), String> {
-    let file = root.join(format!("{game}.{DUMP_EXT}"));
+/// `<game>.windowsloader` (a Linux loader game's `.linuxloader`) in dump `root` (`profiles`: the
+/// profiles' root).
+fn write_dump_file(profiles: &Path, root: &Path, game: &str, exe: &str) -> Result<(), String> {
+    let file = root.join(format!("{game}.{}", config::game_dump_ext(profiles, game)));
     std::fs::write(&file, format!("{exe}\n")).map_err(|e| format!("{game}: writing {}: {e}", file.display()))
 }
 
@@ -2490,10 +2829,68 @@ fn find_dump_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let path = e.path();
         let Ok(kind) = e.file_type() else { continue };
         let ext = |x: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(x));
-        if kind.is_file() && (ext(DUMP_EXT) || ext(squashfs::EXT)) {
+        if kind.is_file() && (path.extension().is_some_and(is_dump_ext) || ext(squashfs::EXT)) {
             out.push(path);
         } else if kind.is_dir() && depth > 0 {
             find_dump_files(&path, depth - 1, out);
         }
     }
+}
+
+/// Saves the lightguns' and mice's priority list: the status line.
+fn save_pointer_priority(root: &std::path::Path, list: &Priority) -> String {
+    match players::save_pointers(root, list) {
+        Ok(()) => "saved the lightgun and mouse priority".into(),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+/// A priority list with its Up / Down / Remove buttons; `connected`: the devices of an id.
+/// The move asked: (entry, its new place or `None`: removed).
+fn priority_list(
+    ui: &mut egui::Ui,
+    list: &[players::Pad],
+    selected: &mut Option<usize>,
+    connected: impl Fn(&str) -> usize,
+    empty: &str,
+) -> Option<(usize, Option<usize>)> {
+    let mut moved = None;
+    ui.horizontal(|ui| {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(400.0);
+            ui.vertical(|ui| {
+                if list.is_empty() {
+                    ui.weak(empty);
+                }
+                for (i, pad) in list.iter().enumerate() {
+                    // its rank among the entries of its id, against the devices of that id
+                    let rank = list[..i].iter().filter(|p| p.guid.eq_ignore_ascii_case(&pad.guid)).count();
+                    let text = format!("{}. {}", i + 1, pad.name);
+                    let text = if rank < connected(&pad.guid) {
+                        egui::RichText::new(text)
+                    } else {
+                        egui::RichText::new(format!("{text} (not connected)")).weak()
+                    };
+                    let is = *selected == Some(i);
+                    if ui.selectable_label(is, text).on_hover_text(&pad.guid).clicked() {
+                        *selected = (!is).then_some(i);
+                    }
+                }
+            });
+        });
+        ui.vertical(|ui| {
+            let sel = selected.filter(|i| *i < list.len());
+            let n = list.len();
+            if ui.add_enabled(sel.is_some_and(|i| i > 0), egui::Button::new("▲ Up")).clicked() {
+                moved = sel.map(|i| (i, Some(i - 1)));
+            }
+            if ui.add_enabled(sel.is_some_and(|i| i + 1 < n), egui::Button::new("▼ Down")).clicked() {
+                moved = sel.map(|i| (i, Some(i + 1)));
+            }
+            if ui.add_enabled(sel.is_some(), egui::Button::new("✖ Remove")).clicked() {
+                moved = sel.map(|i| (i, None));
+            }
+        });
+    });
+    moved
 }

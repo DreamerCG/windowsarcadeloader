@@ -3,6 +3,8 @@
 //! supplies the launcher's virtual wheel and reports the game's memory based force feedback.
 //! Installed as `bnusio.dll` (Point Blank X), it is the USIO and gun board API (`bnusio.rs`).
 //! Loaded in Mach Storm's executable, it is that game's I/O board and patches (`machstorm.rs`).
+//! Synchronica's `bngrw.dll`, it answers its USB dongle, I/O board and touch screen
+//! (`synchronica.rs`).
 
 #![allow(non_snake_case)]
 
@@ -17,19 +19,21 @@ mod bnusio;
 mod jvs;
 mod ipc;
 mod machstorm;
+mod machstorm_hud;
 mod netlog;
 mod profile;
 mod sdbh;
+mod synchronica;
 use windows_sys::Win32::Foundation::{HINSTANCE, TRUE};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 static CARD_CONSUMED: AtomicBool = AtomicBool::new(false);
-static CO_CREATE_INSTANCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static CO_CREATE_INSTANCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 type AttachCallback = unsafe extern "C" fn(i32, i32, *mut isize) -> isize;
 type ResetCallback = unsafe extern "C" fn(i32, i32, *mut isize) -> isize;
@@ -154,6 +158,45 @@ unsafe extern "system" fn apply_calibration(io: usize, gas0: i32, gas1: i32, bra
     unsafe { original(io, GAS.0, GAS.1, BRAKE.0, BRAKE.1, WHEEL.0, WHEEL.1) }
 }
 
+static ORIG_LOAD_LIBRARY_W: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `D3D10WARP.dll`, whatever its case or folder.
+fn is_warp_dll(name: &str) -> bool {
+    name.rsplit(['\\', '/']).next().is_some_and(|file| file.eq_ignore_ascii_case("d3d10warp.dll"))
+}
+
+/// The game's `LoadLibraryW`: no D3D10WARP.dll. Its DXUT tries a WARP device after the hardware
+/// one and, when it is made, keeps the WARP device's adapter (no output) as the hardware
+/// adapter's: no display mode, "Could not find any compatible Direct3D devices". The cabinet
+/// and Wine have no D3D10WARP.dll; Windows 10 and later do.
+unsafe extern "system" fn load_library_w(name: *const u16) -> *mut c_void {
+    if !name.is_null() {
+        let len = (0..).take_while(|&i| unsafe { *name.add(i) } != 0).count();
+        let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
+        if is_warp_dll(&text) {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                wal_payload_common::log!("namcoes3: D3D10WARP.dll not loaded (DXUT keeps the hardware adapter)");
+            }
+            unsafe { windows_sys::Win32::Foundation::SetLastError(windows_sys::Win32::Foundation::ERROR_MOD_NOT_FOUND) };
+            return std::ptr::null_mut();
+        }
+    }
+    let original: unsafe extern "system" fn(*const u16) -> *mut c_void = unsafe { std::mem::transmute(ORIG_LOAD_LIBRARY_W.load(Ordering::Relaxed)) };
+    unsafe { original(name) }
+}
+
+#[cfg(test)]
+mod warp_tests {
+    #[test]
+    fn warp_dll_names() {
+        assert!(super::is_warp_dll("D3D10WARP.dll"));
+        assert!(super::is_warp_dll("C:\\Windows\\System32\\d3d10warp.DLL"));
+        assert!(!super::is_warp_dll("d3d10.dll"));
+        assert!(!super::is_warp_dll("D3D10WARP.dll.bak"));
+    }
+}
+
 fn thread_input() {
     wal_payload_common::start("namcoes3-mariokart");
     if game_version() == Some(MkdxVersion::V11816) {
@@ -172,6 +215,12 @@ fn thread_input() {
         // its 1360x768 back buffer kept (resized to the window on a focus change: the picture in
         // a corner, white and smeared)
         wal_payload_common::dxgi_size::fixed_size();
+        if !wal_payload_common::registry::under_wine() {
+            match unsafe { wal_payload_common::iat::hook("kernel32.dll", "LoadLibraryW", load_library_w as *const () as usize) } {
+                Some(original) => ORIG_LOAD_LIBRARY_W.store(original, Ordering::Relaxed),
+                None => wal_payload_common::log!("namcoes3: LoadLibraryW not imported"),
+            }
+        }
     }
     if game_version() == Some(MkdxVersion::V11816) {
         std::thread::spawn(hold_cabinet_devices);
@@ -384,7 +433,7 @@ unsafe fn hook_game_log() {
         wal_payload_common::log!("namcoes3: game log signature mismatch; skipped");
         return;
     }
-    let rel = (game_log_sink as usize as i32).wrapping_sub(entry as i32 + 5).to_le_bytes();
+    let rel = (game_log_sink as *const () as usize as i32).wrapping_sub(entry as i32 + 5).to_le_bytes();
     let mut old = 0;
     if unsafe { VirtualProtect(entry.cast(), 5, PAGE_EXECUTE_READWRITE, &mut old) } == 0 { return; }
     unsafe {
@@ -464,7 +513,7 @@ unsafe fn hook_error_registrar() {
     if base == 0 { return; }
     let registrar = base + 0x2095c0; // nominal 0x6095c0
     let resume = base + 0x2095c6;    // nominal 0x6095c6 (mov eax,[0xec2a04])
-    let hook = err_registrar_hook as usize;
+    let hook = err_registrar_hook as *const () as usize;
     let trampoline = unsafe {
         VirtualAlloc(std::ptr::null_mut(), 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
     } as usize;
@@ -562,7 +611,7 @@ unsafe fn patch_mkdx_dongle() {
 type CoCreateInstance = unsafe extern "system" fn(*const u8, *mut c_void, u32, *const u8, *mut *mut c_void) -> i32;
 const IPC_CLSID: [u8; 16] = [0x2a,0x4b,0xc4,0xcc,0x9a,0x70,0xa8,0x33,0xa1,0xb0,0x5d,0xbe,0x25,0xb1,0x9c,0x2c];
 
-unsafe extern "system" fn co_create_instance(
+pub(crate) unsafe extern "system" fn co_create_instance(
     clsid: *const u8, outer: *mut c_void, context: u32, iid: *const u8, out: *mut *mut c_void,
 ) -> i32 {
     if !clsid.is_null() && unsafe { std::slice::from_raw_parts(clsid, 16) } == IPC_CLSID {
@@ -585,12 +634,19 @@ unsafe extern "system" fn co_create_instance(
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("namcoes3x helper") {
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH && bnusio::installed_as_bnusio(module) {
         bnusio::init();
     } else if reason == DLL_PROCESS_ATTACH && machstorm::is_machstorm() {
         machstorm::init();
     } else if reason == DLL_PROCESS_ATTACH && sdbh::is_sdbh() {
         sdbh::init();
+    } else if reason == DLL_PROCESS_ATTACH && synchronica::is_synchronica() {
+        synchronica::init();
     } else if reason == DLL_PROCESS_ATTACH {
         thread_input();
         wal_payload_common::log!("namcoes3: 32-bit Banapass and DirectInput adapter loaded");
@@ -808,18 +864,23 @@ fn force_feedback_loop() {
     }
 }
 
+/// A variable's value, when set and not empty (a profile's empty default: the payload's own).
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
 fn card_data() -> [u8; 168] {
     let mut data = [0u8; 168];
     data[0..8].copy_from_slice(&[1, 1, 0, 0, 4, 0, 0, 0]);
     data[44..76].copy_from_slice(b"7F5C9744F111111143262C3300040610");
     data[80..100].copy_from_slice(b"30764352518498791337");
-    if let Ok(id) = std::env::var("WAL_NAMCOES3_CARD_ID") {
+    if let Some(id) = env_value("WAL_NAMCOES3_CARD_ID") {
         let id = id.as_bytes();
         data[44..76].fill(0);
         let len = id.len().min(31);
         data[44..44 + len].copy_from_slice(&id[..len]);
     }
-    if let Ok(access) = std::env::var("WAL_NAMCOES3_ACCESS_CODE") {
+    if let Some(access) = env_value("WAL_NAMCOES3_ACCESS_CODE") {
         let access = access.as_bytes();
         data[80..100].fill(0);
         let len = access.len().min(19);
@@ -845,7 +906,7 @@ fn card_screen() -> bool {
 }
 
 /// Completes the pending card-tap request with the card, if there is one.
-fn touch_card() -> bool {
+pub(crate) fn touch_card() -> bool {
     // the lock is released before the callback: the game re-arms the wait from it
     let request = TOUCH_REQUEST.lock().unwrap().take();
     let Some((callback, context)) = request else { return false };
@@ -902,10 +963,33 @@ pub unsafe extern "system" fn BngRwReqWaitTouch(
     -1
 }
 
+/// `WAL_NAMCOES3_BNGRW_TRACE=1`: the reader library's calls logged (the first 50 of each).
+fn bngrw_trace(name: &str, args: &[u64], result: i64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("WAL_NAMCOES3_BNGRW_TRACE").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    static COUNTS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+    let mut counts = COUNTS.lock().unwrap();
+    let n = match counts.iter_mut().find(|(n, _)| n == name) {
+        Some((_, c)) => { *c += 1; *c }
+        None => { counts.push((name.to_string(), 1)); 1 }
+    };
+    if n <= 50 {
+        wal_payload_common::log!("bngrw: {name}{args:x?} -> {result}");
+    }
+}
+
 macro_rules! export {
     ($rust:ident, $name:literal, ($($arg:ident : $ty:ty),*) -> $ret:ty, $body:expr) => {
         #[unsafe(export_name = $name)]
-        pub extern "system" fn $rust($($arg: $ty),*) -> $ret { $body }
+        pub extern "system" fn $rust($($arg: $ty),*) -> $ret {
+            // every argument is a dword (32-bit process)
+            let args = [$(unsafe { std::mem::transmute_copy::<_, u32>(&$arg) } as u64),*];
+            let result: $ret = $body;
+            bngrw_trace($name, &args, result as i64);
+            result
+        }
     };
 }
 
@@ -913,22 +997,65 @@ macro_rules! export {
 export!(bng_init, "BngRwInit", () -> i32, 0);
 export!(bng_fin, "BngRwFin", () -> i32, 0);
 export!(bng_version, "BngRwGetVersion", () -> u32, 0x0001_0000);
+/// Reader commands (attach, reset, LED, beep, URL) whose callback has not run yet: their
+/// callback and context. Synchronica reads a command's result as soon as `BngRwIsCmdExec`
+/// reports it done (the reader in error without it: the cards refused), so the callbacks run on
+/// the game's thread when it polls ([`run_commands`]), as a reader library's would; a game that
+/// does not poll gets them 100 ms later from a thread of their own (from that thread while the
+/// game polls holding its lock, they could deadlock its boot).
+static COMMANDS: std::sync::Mutex<Vec<(usize, usize, u64)>> = std::sync::Mutex::new(Vec::new());
+static COMMAND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type CommandCallback = unsafe extern "C" fn(i32, i32, *mut isize) -> isize;
+
+/// Queues a command's callback, the command executing until it runs.
+fn command_callback(callback: CommandCallback, context: *mut isize) {
+    let seq = COMMAND_SEQ.fetch_add(1, Ordering::Relaxed);
+    COMMANDS.lock().unwrap().push((callback as usize, context as usize, seq));
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        // not polled meanwhile: run here
+        let taken = {
+            let mut commands = COMMANDS.lock().unwrap();
+            commands.iter().position(|c| c.2 == seq).map(|i| commands.remove(i))
+        };
+        if let Some((callback, context, _)) = taken {
+            let callback: CommandCallback = unsafe { std::mem::transmute(callback) };
+            unsafe { callback(0, 0, context as *mut isize) };
+        }
+    });
+}
+
+/// Runs the queued callbacks on the calling (the game's) thread: `BngRwIsCmdExec` then reports
+/// the commands done.
+fn run_commands() -> i32 {
+    let commands = std::mem::take(&mut *COMMANDS.lock().unwrap());
+    for (callback, context, _) in commands {
+        let callback: CommandCallback = unsafe { std::mem::transmute(callback) };
+        unsafe { callback(0, 0, context as *mut isize) };
+    }
+    0
+}
+
 export!(bng_reset, "BngRwDevReset", (_reader: u32, callback: Option<ResetCallback>, context: *mut isize) -> i32, {
-    if let Some(callback) = callback { let context = context as usize; std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); unsafe { callback(0, 0, context as *mut isize); } }); }
+    if let Some(callback) = callback { command_callback(callback, context); }
     1
 });
 export!(bng_attach, "BngRwAttach", (_reader: u32, _name: *const c_char, _a: i32, _b: i32, callback: Option<AttachCallback>, context: *mut isize) -> u64, {
-    if let Some(callback) = callback { let context = context as usize; std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); unsafe { callback(0, 0, context as *mut isize); } }); }
+    if let Some(callback) = callback { command_callback(callback, context); }
     1
 });
 export!(bng_station, "BngRwGetStationID", (_out: *mut u32) -> i32, 1);
 export!(bng_fw, "BngRwGetFwVersion", (_out: *mut u32) -> i32, 1);
 export!(bng_retry, "BngRwGetTotalRetryCount", (_out: *mut u32) -> i32, 0);
-export!(bng_cmd, "BngRwIsCmdExec", (_cmd: u32) -> i32, 0);
+export!(bng_cmd, "BngRwIsCmdExec", (_cmd: u32) -> i32, run_commands());
 export!(bng_mifare, "BngRwExReadMifareAllBlock", (_a: u32, _b: *mut c_void) -> i32, 1);
 export!(bng_action, "BngRwReqAction", (_a: u32, _b: u32, _c: u32, _d: u32) -> i32, 1);
 export!(bng_auth, "BngRwReqAiccAuth", (_a: u32, _b: u32, _c: u32, _d: u32, _e: u32, _f: u32, _g: u32) -> i32, 1);
-export!(bng_beep, "BngRwReqBeep", (_a: u32, _b: u32, _c: u32, _d: u32) -> i32, 1);
+export!(bng_beep, "BngRwReqBeep", (_reader: u32, _b: u32, callback: Option<ResetCallback>, context: *mut isize) -> i32, {
+    if let Some(callback) = callback { command_callback(callback, context); }
+    1
+});
 export!(bng_cancel, "BngRwReqCancel", (_a: u32) -> i32, {
     *TOUCH_REQUEST.lock().unwrap() = None;
     1
@@ -936,7 +1063,13 @@ export!(bng_cancel, "BngRwReqCancel", (_a: u32) -> i32, {
 export!(bng_cleanup, "BngRwReqFwCleanup", (_a: u32, _b: u32, _c: u32) -> i32, 1);
 export!(bng_fw_update, "BngRwReqFwVersionup", (_a: u32, _b: u32, _c: u32, _d: u32) -> i32, 1);
 export!(bng_latch, "BngRwReqLatchID", (_a: u32, _b: u32, _c: u32) -> i32, 1);
-export!(bng_led, "BngRwReqLed", (_a: u32, _b: u32, _c: u32, _d: u32) -> i32, 1);
+export!(bng_led, "BngRwReqLed", (_reader: u32, _b: u32, callback: Option<ResetCallback>, context: *mut isize) -> i32, {
+    if let Some(callback) = callback { command_callback(callback, context); }
+    1
+});
 export!(bng_mail, "BngRwReqSendMailTo", (_a: u32, _b: u32, _c: u32, _d: u32, _e: u32, _f: u32, _g: u32, _h: u32, _i: u32, _j: u32) -> i32, 1);
-export!(bng_url, "BngRwReqSendUrlTo", (_a: u32, _b: u32, _c: u32, _d: u32, _e: u32, _f: u32, _g: u32, _h: u32) -> i32, 1);
+export!(bng_url, "BngRwReqSendUrlTo", (_a: u32, _b: u32, _c: u32, _d: u32, _e: u32, _f: u32, callback: Option<ResetCallback>, context: *mut isize) -> i32, {
+    if let Some(callback) = callback { command_callback(callback, context); }
+    1
+});
 export!(bng_power, "BngRwSetLedPower", (_a: u32, _b: u32, _c: u32) -> i32, 1);

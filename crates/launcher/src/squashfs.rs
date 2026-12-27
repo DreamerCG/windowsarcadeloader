@@ -4,9 +4,13 @@
 //! configgen does: `<saves>/<image folder name>/<image name>/{upper,work}` (Batocera:
 //! `/userdata/saves/<system>/<image name>`, the same save data).
 //!
-//! As root: kernel squashfs (loop) and overlayfs mounts. Else FUSE: squashfuse and
-//! fuse-overlayfs, the image's files shown as the user's (`squash_to_uid`/`gid`: files of
-//! another owner could not be copied up).
+//! As root: kernel squashfs (loop) and overlayfs mounts. Else the same kernel mounts through
+//! `sudo -n <launcher folder>/squashfs-mount` (`tools/linux/squashfs-mount`: FUSE made
+//! Magician's Dead's boot over 2 minutes instead of 35 s, its 32,000 loose files looked up
+//! through two user-space daemons), unless `WAL_KERNEL_MOUNT=0` (the launcher's environment). When sudo refuses, the
+//! helper is missing or the image has files of another owner: FUSE, squashfuse (`squashfuse_ll`
+//! when installed) and fuse-overlayfs, the image's files shown as the user's
+//! (`squash_to_uid`/`gid`: files of another owner could not be copied up).
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -16,7 +20,12 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use backhand::{FilesystemReader, InnerNode};
 
-use crate::config::DUMP_EXT;
+use crate::config::{DUMP_EXT, is_dump_ext};
+
+/// fuse-overlayfs's inode numbers fitted in 32 bits (still unique: its own are its layers'
+/// small numbers moved above 2^32): a 32-bit game's stat / readdir fail with EOVERFLOW on
+/// larger ones (the Linux loader's: The Act's release lookup, Rockin Bowl-O-Rama's jukebox).
+const FUSE_INO32: &str = "ino32_t";
 
 pub const EXT: &str = "squashfs";
 
@@ -24,14 +33,16 @@ pub fn is_image(path: &Path) -> bool {
     path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXT))
 }
 
-/// A `<gameid>.windowsloader` file of an image: the game id and its executable path.
+/// A `<gameid>.windowsloader` (or `.linuxloader`) file of an image: the game id and its executable
+/// path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DumpFile {
     pub id: String,
     pub exe: String,
 }
 
-/// The `.windowsloader` files at the root of an image (its metadata only, no mount).
+/// The `.windowsloader` and `.linuxloader` files at the root of an image (its metadata only, no
+/// mount).
 pub fn dump_files(image: &Path) -> Result<Vec<DumpFile>> {
     let file = File::open(image).with_context(|| format!("opening {}", image.display()))?;
     let fs = FilesystemReader::from_reader(BufReader::new(file))
@@ -40,7 +51,7 @@ pub fn dump_files(image: &Path) -> Result<Vec<DumpFile>> {
     for node in fs.files() {
         let path = &node.fullpath;
         let at_root = path.parent().is_some_and(|p| p == Path::new("/"));
-        let ext = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(DUMP_EXT));
+        let ext = path.extension().is_some_and(is_dump_ext);
         let InnerNode::File(f) = &node.inner else { continue };
         if !at_root || !ext {
             continue;
@@ -65,21 +76,40 @@ pub fn game_id(image: &Path) -> Result<String> {
 }
 
 /// An image mounted with its overlay, unmounted on drop.
+#[cfg(unix)]
 pub struct Mount {
     lower: PathBuf,
     merged: PathBuf,
     fuse: bool,
+    /// Mounted by the sudo helper (`squashfs-mount`), unmounted by it.
+    helper: Option<PathBuf>,
 }
 
+#[cfg(unix)]
 fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(windows)]
+fn is_root() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn ids() -> (u32, u32) {
+    unsafe { (libc::getuid(), libc::getgid()) }
+}
+
+#[cfg(windows)]
+fn ids() -> (u32, u32) {
+    (0, 0)
 }
 
 /// Mounts and overlay directories: `$XDG_RUNTIME_DIR/wal-squashfs/<image name><suffix>`.
 fn mount_base(image: &Path, suffix: &str) -> PathBuf {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("wal-{}", unsafe { libc::getuid() })));
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("wal-{}", ids().0)));
     let mut name = image.file_stem().unwrap_or_default().to_os_string();
     name.push(suffix);
     runtime.join("wal-squashfs").join(name)
@@ -98,6 +128,43 @@ pub fn save_dir(image: &Path, saves: &Path, suffix: &str) -> PathBuf {
 fn overlay_options(lower: &Path, upper: &Path, work: &Path) -> String {
     let esc = |p: &Path| p.display().to_string().replace(',', "\\,");
     format!("lowerdir={},upperdir={},workdir={}", esc(lower), esc(upper), esc(work))
+}
+
+/// `squashfuse_ll` (the low-level, multithreaded FUSE API: faster lookups) when installed, else
+/// `squashfuse`.
+#[cfg(unix)]
+fn squashfuse() -> &'static str {
+    let on_path = |bin: &str| {
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+    };
+    if on_path("squashfuse_ll") { "squashfuse_ll" } else { "squashfuse" }
+}
+
+/// The kernel mount helper next to the launcher, unless `WAL_KERNEL_MOUNT=0`.
+#[cfg(unix)]
+fn kernel_helper() -> Option<PathBuf> {
+    if std::env::var("WAL_KERNEL_MOUNT").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    let helper = std::env::current_exe().ok()?.parent()?.join("squashfs-mount");
+    helper.is_file().then_some(helper)
+}
+
+/// `sudo -n <helper> <args>`: whether it succeeded (its error on stderr when it ran).
+#[cfg(unix)]
+fn helper_run(helper: &Path, args: &[&std::ffi::OsStr]) -> std::result::Result<(), String> {
+    let out = Command::new("sudo")
+        .arg("-n")
+        .arg(helper)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("sudo: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 fn run(cmd: &mut Command) -> Result<()> {
@@ -125,6 +192,7 @@ fn unmount(dir: &Path, fuse: bool) {
     }
 }
 
+#[cfg(unix)]
 impl Mount {
     /// Mounts `image` read-only and an overlay over it whose writes go to
     /// `save_dir(image, saves)`.
@@ -136,20 +204,38 @@ impl Mount {
         let save = save_dir(&image, saves, suffix);
         let (upper, work) = (save.join("upper"), save.join("work"));
         let fuse = !is_root();
-        // left mounted by a launcher that was killed
+        let helper = if fuse { kernel_helper() } else { None };
+        // left mounted by a launcher that was killed (the helper's kernel mounts too)
+        if let Some(h) = &helper {
+            let _ = helper_run(h, &["umount".as_ref(), merged.as_os_str(), lower.as_os_str()]);
+        }
         unmount(&merged, fuse);
         unmount(&lower, fuse);
+        // the kernel overlay's own work folder: it leaves root-owned entries in it, which
+        // fuse-overlayfs could not use
+        let kwork = save.join("kwork");
         for d in [&lower, &merged, &upper, &work] {
             std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
         }
-        let mount = Mount { lower, merged, fuse };
+        if let Some(h) = &helper {
+            std::fs::create_dir_all(&kwork).with_context(|| format!("creating {}", kwork.display()))?;
+            let args = ["mount".as_ref(), image.as_os_str(), lower.as_os_str(), merged.as_os_str(), upper.as_os_str(), kwork.as_os_str()];
+            match helper_run(h, &args) {
+                Ok(()) => {
+                    eprintln!("launcher: {} mounted on {} (kernel, writes in {})", image.display(), merged.display(), save.display());
+                    return Ok(Mount { lower, merged, fuse: false, helper: helper.clone() });
+                }
+                Err(e) => eprintln!("launcher: no kernel mount ({}), FUSE", if e.is_empty() { "squashfs-mount failed" } else { &e }),
+            }
+        }
+        let mount = Mount { lower, merged, fuse, helper: None };
         let options = overlay_options(&mount.lower, &upper, &work);
         if fuse {
-            run(Command::new("squashfuse").arg(&image).arg(&mount.lower))
+            run(Command::new(squashfuse()).arg(&image).arg(&mount.lower))
                 .context("mounting the image (install squashfuse, or run as root)")?;
             // the image's files as the user's: a non-root overlay cannot copy up a file of
             // another owner (an image packed on a NAS, uid 1026: Dream Raiders' EEPROM)
-            let options = format!("{options},squash_to_uid={},squash_to_gid={}", unsafe { libc::getuid() }, unsafe { libc::getgid() });
+            let options = format!("{options},squash_to_uid={},squash_to_gid={},{FUSE_INO32}", ids().0, ids().1);
             run(Command::new("fuse-overlayfs").arg("-o").arg(&options).arg(&mount.merged))
                 .context("mounting its overlay (install fuse-overlayfs, or run as root)")?;
         } else {
@@ -178,6 +264,7 @@ impl Mount {
         }
         let options = overlay_options(&dir, &upper, &work);
         if fuse {
+            let options = format!("{options},{FUSE_INO32}");
             run(Command::new("fuse-overlayfs").arg("-o").arg(&options).arg(&merged))
                 .context("mounting the dump's overlay (install fuse-overlayfs, or run as root)")?;
         } else {
@@ -186,7 +273,7 @@ impl Mount {
         }
         eprintln!("launcher: {} with an overlay on {} (writes in {})", dir.display(), merged.display(), save.display());
         // (no lower mount of its own: an empty directory, removed with the others)
-        Ok(Mount { lower: base.join("lower"), merged, fuse })
+        Ok(Mount { lower: base.join("lower"), merged, fuse, helper: None })
     }
 
     /// The game dump (writable).
@@ -195,15 +282,156 @@ impl Mount {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Mount {
     fn drop(&mut self) {
-        unmount(&self.merged, self.fuse);
-        unmount(&self.lower, self.fuse);
+        if let Some(h) = &self.helper {
+            if let Err(e) = helper_run(h, &["umount".as_ref(), self.merged.as_os_str(), self.lower.as_os_str()]) {
+                eprintln!("launcher: unmounting {}: {e}", self.merged.display());
+            }
+        } else {
+            unmount(&self.merged, self.fuse);
+            unmount(&self.lower, self.fuse);
+        }
         let _ = std::fs::remove_dir(&self.merged);
         let _ = std::fs::remove_dir(&self.lower);
         // <image name>, then wal-squashfs when no other image is mounted
         for dir in self.lower.ancestors().skip(1).take(2) {
             let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win::Mount;
+
+/// Windows: the image mounted as a drive letter by `mount.exe` (squashoverlay: WinFsp, the
+/// image read in place, a writable overlay directory with OCI whiteouts), next to the launcher
+/// or in the PATH. Unmounted by ending that process.
+#[cfg(windows)]
+mod win {
+    use std::path::{Path, PathBuf};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, bail};
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+    use super::save_dir;
+
+    pub struct Mount {
+        root: PathBuf,
+        /// The image's save folder (its overlay `upper` inside, the in-place install's record).
+        save: PathBuf,
+        child: Child,
+        /// mount.exe ends with the launcher, even a killed one (the drive unmounted)
+        _job: Option<crate::process::Job>,
+    }
+
+    /// `mount.exe` (or `squashoverlay.exe`) next to the launcher, else the PATH's.
+    fn program() -> PathBuf {
+        let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+        for name in ["mount.exe", "squashoverlay.exe"] {
+            if let Some(p) = dir.as_ref().map(|d| d.join(name)).filter(|p| p.is_file()) {
+                return p;
+            }
+        }
+        PathBuf::from("mount.exe")
+    }
+
+    /// A drive letter no volume uses, from Z: down (the cabinets' D:, E:... stay free).
+    fn free_letter() -> Option<char> {
+        let used = unsafe { GetLogicalDrives() };
+        (b'G'..=b'Z').rev().find(|l| used & (1 << (l - b'A')) == 0).map(|l| l as char)
+    }
+
+    impl Mount {
+        /// `image` mounted with its writes in `<save_dir>/upper` (the folder Linux's overlay uses).
+        pub fn new(image: &Path, saves: &Path, suffix: &str) -> Result<Mount> {
+            let image = std::path::absolute(image)?;
+            let save = save_dir(&image, saves, suffix);
+            let upper = save.join("upper");
+            std::fs::create_dir_all(&upper).with_context(|| format!("creating {}", upper.display()))?;
+            // the previous launch's payloads and hidden files out of the overlay (not mounted)
+            crate::rundir::undo_in_place(&save.join(crate::rundir::IN_PLACE_RECORD), &upper)?;
+            let letter = free_letter().context("no free drive letter for the image")?;
+            let drive = format!("{letter}:");
+            let program = program();
+            let mut command = Command::new(&program);
+            command.arg("-drive").arg(&drive).arg("-overlay").arg(&upper);
+            // mount.exe mounts a network drive (`\\mount\<letter>`), which Windows Defender's
+            // exclusions can name (`\\mount\`: `win/defender.rs`), reported to the game as a
+            // fixed disk. `WAL_MOUNT_NETWORK=0` (the launcher's environment): a local disk
+            // (`-local`; its files are `\Device\Volume{<GUID>}\...` for Defender, a new GUID at
+            // every mount: the exclusion `\Device\Volume{*}\*`). Either way the payload is told
+            // the image's letter (WAL_MOUNT_DRIVE): an overlapped read of one of its files still
+            // pending when ReadFile returns is completed before returning, the first read of a
+            // file can be on either disk (Unreal Engine 4.12 games took it as an empty file:
+            // "Invalid Json Token").
+            let network = !std::env::var("WAL_MOUNT_NETWORK").is_ok_and(|v| v.trim() == "0");
+            // `WAL_MOUNT_LOG=<file>` (the launcher's environment): mount.exe's debug log
+            if let Ok(log) = std::env::var("WAL_MOUNT_LOG") {
+                command.arg("-log").arg(log);
+            }
+            // the network drive: mount.exe's default (no argument: older versions' arguments)
+            if !network {
+                command.arg("-local");
+            }
+            // SAFETY: set before the game starts, no other thread reads it yet
+            unsafe { std::env::set_var("WAL_MOUNT_DRIVE", letter.to_string()) };
+            let mut child = command
+                .arg(&image)
+                .stdin(Stdio::null())
+                .creation_flags(crate::wine::CREATE_NO_WINDOW)
+                .spawn()
+                .with_context(|| format!("starting {} (squashoverlay, needs WinFsp)", program.display()))?;
+            let job = crate::process::Job::new().ok().filter(|j| j.adopt(&child));
+            let root = PathBuf::from(format!("{drive}\\"));
+            let start = Instant::now();
+            while !root.is_dir() {
+                if let Some(status) = child.try_wait()? {
+                    bail!("{} ended ({status}) before mounting {} (is WinFsp installed?)", program.display(), image.display());
+                }
+                if start.elapsed() > Duration::from_secs(20) {
+                    let _ = child.kill();
+                    bail!("{} not mounted on {drive} after 20 s", image.display());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("launcher: {} mounted on {drive} (writes in {})", image.display(), upper.display());
+            crate::defender::ensure_excluded(network);
+            Ok(Mount { root, save, child, _job: job })
+        }
+
+        /// Split screen instances' dump folders: not mounted on Windows (each instance's run
+        /// directory is its own).
+        #[allow(dead_code)]
+        pub fn folder(dir: &Path, _saves: &Path, _suffix: &str) -> Result<Mount> {
+            bail!("{}: split screen instances are not supported on Windows yet", dir.display())
+        }
+
+        /// The game dump (writable).
+        pub fn dir(&self) -> &Path {
+            &self.root
+        }
+
+        /// The image's save folder: the game runs in the image itself (no run directory), the
+        /// record of what the launcher installed in it written there (`rundir::install_in_place`).
+        pub fn save_dir(&self) -> &Path {
+            &self.save
+        }
+    }
+
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            // the drive gone before the next launch reuses the letter
+            let start = Instant::now();
+            while self.root.is_dir() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }

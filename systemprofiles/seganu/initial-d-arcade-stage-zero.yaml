@@ -78,6 +78,9 @@ env:
   # configuration: idz::hold_start, the screen waited forever)
   WAL_PATCHES: "0x6136c4:9090"
   WAL_PATCHES_EXE: InitialD0_DX11_Nu.exe
+  # no amdaemon first start: the Nu's amdaemon never writes E:\sysfile.dat (the 60 s wait for
+  # it at every start, the game's own wait for amdaemon over: error 0800 on Windows)
+  WAL_ALLS_FIRST_START: "0"
   # the unpacked programs' sizes (segatools' idzhook crt.c)
   WAL_ALLS_STAT_BYPASS: InitialD0_DX11_Nu.exe,amdaemon.exe
   # ALL.Net's authentication accepted (the payload's server), the game server (the players'
@@ -93,6 +96,12 @@ env:
   WAL_AIME_READER: "15286"
   # after start, the card touched by itself when the game asks for it
   WAL_ALLS_AUTO_CARD: "1"
+  # cabinets on other PCs (the GUI's Common options), the shop's battle: off, alone. Linked,
+  # cabinet k at .204+k of the subnet (cabinet 1 at .205 as alone), its own MAC address and
+  # board serial number, its seat A1 A2 B1 B2 .. (the test menu's SEAT NUMBER, set at each
+  # start; alone, A1 and A2 go back to SINGLE); the store server is
+  # cabinet 1's (payload idz.rs).
+  WAL_LINK: "0"
 
 options:
   - title: Language
@@ -125,6 +134,15 @@ input:
     r1: b7
     r2: accel
     l2: brake
+  # An H shifter plugged into a calibrated wheel (its Shifter calibration): its gears 1-6 the
+  # cabinet's, none = neutral.
+  wheel:
+    gear1: kp1
+    gear2: kp2
+    gear3: kp3
+    gear4: kp4
+    gear5: kp5
+    gear6: kp6
   keyboard_ramp_ms: 300
   keyboard:
     p1:

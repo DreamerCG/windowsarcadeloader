@@ -7,6 +7,7 @@ version.workspace = true
 
 [dependencies]
 wal-protocol = { path = "../protocol" }
+wal-inject = { path = "../inject" }
 png = "0.17"
 aes = "0.8"
 miniz_oxide = "0.8"
@@ -29,6 +30,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
     "Win32_System_Performance",
     "Win32_Globalization",
     "Win32_System_Registry",
@@ -38,6 +40,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_DataExchange",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_Networking_WinSock",

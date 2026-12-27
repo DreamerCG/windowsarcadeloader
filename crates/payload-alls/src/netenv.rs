@@ -16,26 +16,50 @@ use wal_payload_common::{iat, log};
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_IO_PENDING: u32 = 997;
-const MAC: [u8; 6] = [0x00, 0x1A, 0x4D, 0x5E, 0x67, 0x78];
+const MAC_BASE: [u8; 6] = [0x00, 0x1A, 0x4D, 0x5E, 0x67, 0x78];
 
 /// The adapter's addresses (network order bytes).
 struct Net {
     prefix: [u8; 4],
     iface: [u8; 4],
     router: [u8; 4],
+    mac: [u8; 6],
 }
 
 impl Net {
     /// The cabinet at `WAL_ALLS_HOST` (default .205) of the subnet, the router at
-    /// `WAL_ALLS_ROUTER` (default .1).
+    /// `WAL_ALLS_ROUTER` (default .1). Linked (`WAL_LINK`, payload-common `link.rs`): cabinet k
+    /// at host + k - 1, its MAC address's last byte + k - 1 (cabinet 1 as alone).
     fn new(prefix: [u8; 4]) -> Net {
         let byte = |name: &str, default: u8| std::env::var(name).ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(default);
         let mut iface = prefix;
         iface[3] = byte("WAL_ALLS_HOST", 205);
         let mut router = prefix;
         router[3] = byte("WAL_ALLS_ROUTER", 1);
-        Net { prefix, iface, router }
+        let mut mac = MAC_BASE;
+        if let Some(k) = linked_cabinet() {
+            iface[3] = iface[3].wrapping_add(k as u8 - 1);
+            mac[5] = mac[5].wrapping_add(k as u8 - 1);
+        }
+        Net { prefix, iface, router, mac }
     }
+}
+
+/// Linked: this cabinet's number (its role found, or read from the cabinet's first process).
+pub(crate) fn linked_cabinet() -> Option<usize> {
+    (wal_payload_common::link::serve() > 0).then(wal_payload_common::link::cabinet)
+}
+
+/// The cabinet's own address of the subnet when linked: cabinet 1's (`WAL_ALLS_HOST`), the
+/// first of the cabinets' (`link::virtual_net`).
+pub(crate) fn first_host() -> u8 {
+    std::env::var("WAL_ALLS_HOST").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(205)
+}
+
+/// The subnet's first three bytes.
+pub(crate) fn subnet() -> [u8; 3] {
+    let p = net().prefix;
+    [p[0], p[1], p[2]]
 }
 
 static NET: OnceLock<Net> = OnceLock::new();
@@ -119,8 +143,8 @@ unsafe extern "system" fn get_adapters_addresses(_family: u32, _flags: u32, rese
         put(out, w(32, 56), out.add(DNS_SUFFIX) as usize);
         put(out, w(36, 64), out.add(DESCRIPTION) as usize);
         put(out, w(40, 72), out.add(FRIENDLY) as usize);
-        put_bytes(out, w(44, 80), &MAC);
-        put(out, w(52, 88), MAC.len() as u32);
+        put_bytes(out, w(44, 80), &net().mac);
+        put(out, w(52, 88), 6 as u32);
         put(out, w(56, 92), 0x4 | 0x80u32); // DHCP enabled, IPv4 enabled
         put(out, w(60, 96), 1500u32);
         put(out, w(64, 100), 6u32); // IF_TYPE_ETHERNET_CSMACD
@@ -188,8 +212,8 @@ unsafe extern "system" fn get_adapters_info(out: *mut u8, size: *mut u32) -> u32
         std::ptr::write_bytes(out, 0, INFO_SIZE);
         put_bytes(out, w(8, 12), b"Fake Ethernet");
         put_bytes(out, w(268, 272), b"Adapter Description");
-        put(out, w(400, 404), MAC.len() as u32);
-        put_bytes(out, w(404, 408), &MAC);
+        put(out, w(400, 404), 6 as u32);
+        put_bytes(out, w(404, 408), &net().mac);
         put(out, w(412, 416), 1u32); // Index
         put(out, w(416, 420), 6u32); // MIB_IF_TYPE_ETHERNET
         put(out, w(420, 424), 1u32); // DhcpEnabled
@@ -214,8 +238,8 @@ unsafe extern "system" fn get_if_entry(row: *mut u8) -> u32 {
         put(row, 516, 6u32);
         put(row, 520, 1500u32);
         put(row, 524, 1_000_000_000u32);
-        put(row, 528, MAC.len() as u32);
-        put_bytes(row, 532, &MAC);
+        put(row, 528, 6 as u32);
+        put_bytes(row, 532, &net().mac);
         put(row, 540, 1u32); // admin status up
         put(row, 544, 5u32); // IF_OPER_STATUS_OPERATIONAL
     }
@@ -291,6 +315,21 @@ unsafe extern "system" fn icmp_send_echo2(
     1
 }
 
+/// `IcmpParseReplies`: the replies [`icmp_send_echo2`] wrote (`ICMP_ECHO_REPLY.Reserved`). The
+/// real one parses the driver's own reply format on Windows: amdaemon's router ping never
+/// answered, no ALL.Net lookup (Initial D ARCADE STAGE Zero: error 0800); Wine's only read the
+/// count.
+unsafe extern "system" fn icmp_parse_replies(reply: *mut u8, reply_size: u32) -> u32 {
+    if reply.is_null() || reply_size < 40 {
+        return 0;
+    }
+    let n = unsafe { std::ptr::read_unaligned(reply.add(14) as *const u16) } as u32;
+    if n == 0 {
+        unsafe { SetLastError(11010) }; // IP_REQ_TIMED_OUT
+    }
+    n
+}
+
 /// `IcmpSendEcho` (the game's own router ping): [`icmp_send_echo2`] without its event.
 unsafe extern "system" fn icmp_send_echo(
     handle: usize,
@@ -321,8 +360,9 @@ pub(crate) fn init_game() {
     let _ = NET.set(Net::new(subnet));
     wal_payload_common::dns::set_router(net().router);
     wal_payload_common::dns::hook_getaddrinfo();
-    // the game's own view of the adapter (Initial D THE ARCADE: its seat from its address)
-    if std::env::var("WAL_ALLS_GAME_ADAPTER").is_ok_and(|v| v.trim() == "1") {
+    // the game's own view of the adapter (Initial D THE ARCADE: its seat from its address;
+    // linked, the cabinet's own address the others reach it at)
+    if std::env::var("WAL_ALLS_GAME_ADAPTER").is_ok_and(|v| v.trim() == "1") || linked_cabinet().is_some() {
         hook_adapters();
     }
 }
@@ -338,7 +378,7 @@ pub(crate) fn init(subnet: [u8; 4]) {
 /// The iphlpapi imports answered with the cabinet's adapter.
 fn hook_adapters() {
     unsafe {
-        let hooks: [(&str, usize); 7] = [
+        let hooks: [(&str, usize); 8] = [
             ("GetAdaptersAddresses", get_adapters_addresses as *const () as usize),
             ("GetAdaptersInfo", get_adapters_info as *const () as usize),
             ("GetIfEntry", get_if_entry as *const () as usize),
@@ -346,6 +386,7 @@ fn hook_adapters() {
             ("GetBestRoute", get_best_route as *const () as usize),
             ("IcmpSendEcho2", icmp_send_echo2 as *const () as usize),
             ("IcmpSendEcho", icmp_send_echo as *const () as usize),
+            ("IcmpParseReplies", icmp_parse_replies as *const () as usize),
         ];
         for (name, f) in hooks {
             if iat::hook("iphlpapi.dll", name, f).is_none() {

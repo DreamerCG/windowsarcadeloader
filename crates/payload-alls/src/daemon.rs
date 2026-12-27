@@ -441,8 +441,13 @@ pub(crate) fn init() {
         crate::sysfile::apply();
     }
     crate::netenv::init(cabinet.subnet);
+    crate::netsh::init();
+    crate::udp::init_daemon();
     if std::env::var("WAL_ALLS_BOARD").is_ok_and(|v| v.trim() == "chusan") {
         crate::chuni::init_daemon();
+    }
+    if std::env::var("WAL_ALLS_BOARD").is_ok_and(|v| v.trim() == "idz") {
+        crate::idz::seat();
     }
     if std::env::var("WAL_ALLS_BOARD").is_ok_and(|v| v.trim() == "ongeki") {
         crate::ongeki::init_daemon();
@@ -481,7 +486,16 @@ pub(crate) fn init() {
         // a Nu cabinet: the AMEX board (its JVS I/O board, the system DIP switches, EEPROM and
         // SRAM in Y:\amex)
         let dip_switches = std::env::var("WAL_ALLS_DIPSW").ok().and_then(|v| u32::from_str_radix(v.trim(), 16).ok()).unwrap_or(0x01);
-        wal_payload_common::amex::init(wal_payload_common::amex::Board { save: "Y:\\amex".into(), region: cabinet.region as u8, serial: "AAVE-01A99999999", dip_switches });
+        // linked: each cabinet's own serial number (the store server answers the first of the
+        // same one only: "Connection cannot confirm"), its last digit the cabinet's from 2 on
+        let serial: &'static str = match crate::netenv::linked_cabinet() {
+            Some(k) if k > 1 => {
+                log!("alls: cabinet {k} of the link: its board's serial number AAVE-01A9999999{}", k % 10);
+                Box::leak(format!("AAVE-01A9999999{}", k % 10).into_boxed_str())
+            }
+            _ => "AAVE-01A99999999",
+        };
+        wal_payload_common::amex::init(wal_payload_common::amex::Board { save: "Y:\\amex".into(), region: cabinet.region as u8, serial, dip_switches });
     } else {
         io4::init();
     }
@@ -489,5 +503,10 @@ pub(crate) fn init() {
     if let Ok(spec) = std::env::var("WAL_ALLS_DAEMON_PATCHES") {
         wal_payload_common::patches::apply_list(&spec);
     }
+    // amdaemon's ALL.Net library log (`WAL_ALLS_DAEMON_ALWLOG=<rva>`, its level and mask from
+    // WAL_ALLS_DAEMON_PATCHES): its own, the game's options are another executable's addresses
+    wal_payload_common::amlog::init("ALLS_DAEMON");
+    // `WAL_DUMP_THREADS_AT`: amdaemon's threads too (where it waits)
+    wal_payload_common::crash::dump_threads_at();
     log!("alls: amdaemon devices emulated");
 }

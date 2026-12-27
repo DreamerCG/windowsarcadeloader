@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 
 use crate::config::{Layers, Profile};
-use crate::wine::{Progress, Wine};
+use crate::wine::{Progress, Wine, runner};
 
 /// A prefix with its own verbs.
 struct Entry {
@@ -35,6 +35,12 @@ struct Entry {
 impl Entry {
     fn ready(&self) -> bool {
         self.prefix.join("system.reg").is_file()
+    }
+
+    /// Not set up and no archive: its games cannot start (an archive is unpacked by the game's
+    /// first start, `Wine::prepare_prefix`).
+    fn missing(&self) -> bool {
+        !self.ready() && self.archive.is_none()
     }
 }
 
@@ -62,6 +68,8 @@ struct Job {
     mode: Mode,
     rx: Receiver<Msg>,
     unpack: f32,
+    /// The missing runner's install, before the prefix's setup.
+    runner: Option<(&'static str, f32)>,
     verbs: Vec<(String, VerbState)>,
 }
 
@@ -76,11 +84,13 @@ pub struct Prefixes {
 
 impl Prefixes {
     /// The prefixes of the games' profiles that have their own verbs (and no other prefix's
-    /// archive), opened when one is missing.
+    /// archive), opened when one is missing (neither set up nor archived: an archive alone is
+    /// unpacked at its games' first start); none for the Linux loader's games.
     pub fn new(root: &Path, profiles: &[(String, &Profile)]) -> Prefixes {
         let mut found: BTreeMap<PathBuf, Entry> = BTreeMap::new();
         for (id, p) in profiles {
-            if p.prefix_tricks.is_empty() || !p.prefix_archive.as_os_str().is_empty() {
+            // (a Linux loader game: no prefix)
+            if p.prefix_tricks.is_empty() || !p.prefix_archive.as_os_str().is_empty() || p.system == crate::linuxloader::SYSTEM {
                 continue;
             }
             let prefix = p.path(&p.prefix);
@@ -100,7 +110,7 @@ impl Prefixes {
             entry.games += 1;
         }
         let entries: Vec<Entry> = found.into_values().collect();
-        let open = entries.iter().any(|e| !e.ready());
+        let open = entries.iter().any(Entry::missing);
         Prefixes { open, root: root.to_path_buf(), entries, job: None, queue: Vec::new() }
     }
 
@@ -113,7 +123,11 @@ impl Prefixes {
         if let Some(job) = &mut self.job {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
             while let Ok(msg) = job.rx.try_recv() {
+                if matches!(msg, Msg::Progress(Progress::Unpack(_) | Progress::Verb { .. })) {
+                    job.runner = None;
+                }
                 match msg {
+                    Msg::Progress(Progress::Runner { what, fraction }) => job.runner = Some((what, fraction)),
                     Msg::Progress(Progress::Unpack(f)) => job.unpack = f,
                     Msg::Progress(Progress::Verb { index, total, verb, done }) => {
                         if job.verbs.len() != total {
@@ -153,7 +167,7 @@ impl Prefixes {
             let _ = tx.send(Msg::Done(result));
             wake.request_repaint();
         });
-        self.job = Some(Job { entry, mode, rx, unpack: 0.0, verbs });
+        self.job = Some(Job { entry, mode, rx, unpack: 0.0, runner: None, verbs });
     }
 
     pub fn window(&mut self, ctx: &egui::Context) {
@@ -163,7 +177,7 @@ impl Prefixes {
         let mut open = self.open;
         let mut start: Vec<(usize, Mode)> = Vec::new();
         egui::Window::new("🍷 Wine prefixes").open(&mut open).default_width(620.0).show(ctx, |ui| {
-            ui.label("The games run in these Wine prefixes. A missing one is set up here: unpacked from its archive, or fully installed (Windows runtimes downloaded from Microsoft, NVIDIA... a few minutes).");
+            ui.label("The games run in these Wine prefixes. A missing one is set up here: unpacked from its archive, or fully installed (Windows runtimes downloaded from Microsoft, NVIDIA... a few minutes). A missing Wine runner (GE-Proton, about 600 MB) is downloaded first.");
             ui.add_space(6.0);
             let busy = self.job.is_some() || !self.queue.is_empty();
             egui::Grid::new("prefixes").num_columns(4).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -177,6 +191,9 @@ impl Prefixes {
                         ui.colored_label(egui::Color32::LIGHT_RED, "❌ failed").on_hover_text(err);
                     } else if e.ready() {
                         ui.colored_label(egui::Color32::LIGHT_GREEN, "✔ ready");
+                    } else if e.archive.is_some() {
+                        ui.colored_label(egui::Color32::LIGHT_GREEN, "📦 archive")
+                            .on_hover_text("unpacked at its games' first start (or now: Unpack archive)");
                     } else {
                         ui.colored_label(egui::Color32::YELLOW, "missing");
                     }
@@ -207,6 +224,8 @@ impl Prefixes {
                 }
                 if missing.is_empty() && !busy {
                     ui.label("All the prefixes are ready.");
+                } else if !busy && !self.entries.iter().any(Entry::missing) {
+                    ui.label("Every prefix is ready or archived: an archive is unpacked at its games' first start.");
                 }
             });
             for e in self.entries.iter().filter(|e| e.error.is_some()) {
@@ -217,7 +236,10 @@ impl Prefixes {
                 let name = &self.entries[job.entry].name;
                 let done = job.verbs.iter().filter(|(_, s)| *s == VerbState::Done).count();
                 let running = job.verbs.iter().any(|(_, s)| *s == VerbState::Running);
-                if job.mode == Mode::Unpack {
+                if let Some((what, fraction)) = job.runner.filter(|(_, f)| *f < 1.0) {
+                    ui.label(format!("{what}…"));
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                } else if job.mode == Mode::Unpack {
                     ui.label(format!("Unpacking {name}"));
                     ui.add(egui::ProgressBar::new(job.unpack).show_percentage());
                     if running {
@@ -291,6 +313,9 @@ fn setup(
         profile.prefix_archive = build.clone();
     }
     let result = (|| -> Result<()> {
+        runner::ensure(&profile, false, &|p| {
+            let _ = progress.send(p);
+        })?;
         let mut wine = Wine::new(&profile, false)?;
         wine.progress = Some(progress);
         wine.prepare_prefix()?;

@@ -36,12 +36,18 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("seganu helper") {
+        return 1;
+    }
     // a new thread: the debugging hardware breakpoints (WAL_HW_BREAK)
     #[cfg(target_arch = "x86_64")]
     if reason == 2 {
         wal_payload_common::crash::hw_break_thread();
     }
     if reason == DLL_PROCESS_ATTACH {
+        wal_payload_common::drive::app_user_on_y();
         wal_payload_common::start("seganu");
         // the game's working directory, relative to its own (game.bat runs it from the dump
         // root, its data in fs\)

@@ -24,8 +24,11 @@ pre_launch: []
 background: []
 background_wait_ms: 3000
 
-runner: GE-Proton11-15-x86_64
+runner: GE-Proton11-20-x86_64
 runners_dir: wine-runners
+# A missing runner is downloaded into runners_dir (GE-Proton's GitHub release, about
+# 600 MB). false: the machine brings its own (Batocera).
+runner_install: true
 # One prefix for all the games, with every game's winetricks verbs preinstalled
 # (prefix_tricks). A game that cannot share it sets its own prefix (and prefix_tricks).
 # A new prefix is unpacked from <prefix>.tar.gz when present (tools/prefix-archive.sh: no
@@ -53,7 +56,7 @@ wine_debug: "-all"
 # d3d8-11/dxgi through the runner's DXVK (false: wine builtin wined3d).
 dxvk: true
 # Runner whose DXVK is used when the runner has none (plain wine builds), e.g.
-# GE-Proton11-15-x86_64. Empty: none.
+# GE-Proton11-20-x86_64. Empty: none.
 dxvk_from: ""
 # DirectDraw: wine (builtin), d7vk (runner's ddraw->vulkan), dgvoodoo (the game's DDraw.dll).
 graphics: wine
@@ -80,6 +83,9 @@ tricks: []
 dll_overrides: {}
 # Game files hidden from the run directory (case insensitive).
 hide: []
+# Game files hidden under Wine (Linux) only: on Windows the dump's own DLLs come first (e.g. Wine's
+# own ddraw/d3d8/wined3d builds a dump ships, conflicting with the runner's under Wine).
+wine_hide: []
 # ReShade setup shipped by some dumps (rotation of vertical games to a landscape screen with a
 # bezel): its files, as the profile lists them (ReShade DLLs and what they chain to, e.g.
 # d3d8to9 or dgVoodoo). true uses them when the dump has them all (they load before DXVK/wined3d),
@@ -96,6 +102,19 @@ exe_fixed_base: false
 # Copies the executable and enables the PE Large Address Aware flag (32-bit games that need
 # a 4 GB patch): the original dump remains untouched.
 large_address_aware: false
+# Native Windows: a copy of the executable without the PE NX_COMPAT flag, the game run without
+# Data Execution Prevention (Veggie Blast: its .NET 4 host is marked, the Virtools engine runs
+# code from its data). Wine never enforces it for 32-bit games: nothing done there.
+dep_off: false
+# Native Windows: the dgVoodoo output API of the game's dgVoodoo.conf (next to the executable),
+# e.g. d3d12_fl11_0, its OutputAPI line rewritten in the run directory (the dump untouched).
+# Wine keeps the dump's (dgVoodoo on Direct3D 11, DXVK).
+windows_dgvoodoo_output: null
+# Native Windows: d3d8-11/dxgi through DXVK rather than Windows' own Direct3D (a runner's DXVK
+# when the loader has one, else DXVK's release taken into runtimes/<arch>/dxvk), for games
+# Windows' own driver draws wrong (Oreca Battle on NVIDIA: no skill effects, no damage numbers).
+# Wine always uses DXVK (dxvk above).
+windows_dxvk: false
 # <executable, from the dump root>: [PE sections]: the run directory gets a copy of that
 # executable with these sections read-only (their writable flag cleared). Unpacked ("dumped")
 # executables leave .rdata writable, and the C runtime then refuses its floating point setup
@@ -154,13 +173,34 @@ env:
   # too fast where vsync is not given (high refresh rate screens, VRR, windowed games on
   # some drivers). "0": no limit.
   WAL_D3D9_MAX_FPS: "60"
+  # Direct3D 10/11 (DXGI) presents held to 60 per second, native Windows only (Linux: DXVK
+  # and vsync pace them). "0": no limit.
+  WAL_DXGI_MAX_FPS: "60"
+  # OpenGL buffer swaps held to 60 per second, native Windows only (Linux: vsync paces them).
+  # "0": no limit.
+  WAL_GL_MAX_FPS: "60"
+  # The frames shown on the screen's refreshes, without tearing, native Windows only (the
+  # Linux loader's OpenGL games too): "1" on, "0" as the game asks. A 60 Hz screen
+  # then paces the game in place of the limits above. The GUI's Common options.
+  WAL_VSYNC: "0"
   # Free play where the system's payload can set it (apm3, konami, segashell, europar, unis,
-  # namcoes3's WMMT5 terminal): the common option ("0": coins; a system's own variable,
+  # namcoes3's WMMT5 terminal, linuxloader): the common option ("0": coins; a system's own variable,
   # WAL_KONAMI_FREEPLAY..., wins). The GUI's Common options, Batocera's FREE PLAY.
   WAL_FREEPLAY: "1"
   # The game's sound level in percent (its process's audio session volume, every audio API):
   # the common option, the GUI's Common options.
   WAL_VOLUME: "100"
+  # Pixel shaders over the picture where the payload scales it to the screen (Direct3D 8, 9, 11;
+  # Wine and Windows). WAL_SCALING: "fsr" (AMD FSR 1 upscaling + sharpening, WAL_FSR_SHARPNESS
+  # 0..100: 3D games), "sharp" (crisp square pixels: 2D pixel art). Then WAL_SHADER: "crt",
+  # "crt-curved", "scanlines" (WAL_CRT_LINES: "auto", the game's lines, full HD as 360, or a
+  # count), or a comma-separated chain of any passes or .hlsl files; WAL_SHADER_FILE: an HLSL
+  # pass of the user's last. "0": off.
+  WAL_SCALING: "0"
+  WAL_FSR_SHARPNESS: "80"
+  WAL_SHADER: "0"
+  WAL_CRT_LINES: "auto"
+  WAL_SHADER_FILE: ""
   # The cabinet link across PCs, for the games whose profile sets WAL_LINK ("0": alone, their
   # default): this cabinet's number (auto: the first cabinet started is the master, 1, and
   # announces itself, the others find it and get the next numbers; 1..8 forced) and the
@@ -226,6 +266,57 @@ controls:
 # Batocera (/userdata/saves: the same save data as games started from EmulationStation).
 squashfs_saves: saves
 
+# The Linux loader's games (system: linuxloader, docs/LINUXLOADER-INTEGRATION.md): no Wine,
+# the Linux loader runs the dump's ELF (its .windowsloader file names it), its input and outputs
+# through the launcher's TCP server (INPUT_MODE 3).
+linuxloader:
+  # The Linux loader program (Windows: .exe added).
+  bin: linuxloader/linuxloader
+  # Where the launcher writes each game's linuxloader.ini: <run_dir>/<game>.
+  run_dir: linuxloader-run
+  # More Linux loader arguments, before the game's own (-t: test mode).
+  args: []
+  # A game the Linux loader does not run (its own program, a shim preloaded): this command
+  # instead ({game}: the ELF's folder, {dump}: the dump root, {exe}: the ELF, {loader}: the
+  # Linux loader's folder, {library_path}: the library path below, {lib:NAME}: NAME's path in
+  # its first folder holding it), from command_dir (the same
+  # placeholders; empty: the ELF's folder). Its TCP input as the Linux loader's (TCP_PORT,
+  # TCP_MAP). []: the Linux loader.
+  command: []
+  # Windows only, in command's place (null: command; []: the Linux loader).
+  windows_command: null
+  command_dir: ""
+  # Folders first on its LD_LIBRARY_PATH, in order ({game}: the ELF's folder, {dump}: the
+  # dump root, {loader}: the Linux loader's folder; relative: from the root; missing ones left
+  # out): the loader's runtimes (the system libraries the games need, runtimes/linux32 and
+  # linux64), the loader's own libraries (its SDL 1.2...), then the game's lib/ (as Batocera's
+  # generator: the system's first, the loader's, a dump's own old copies after them).
+  library_path: ["runtimes/linux32", "runtimes/linux64", "{loader}", "{game}/lib"]
+  # A game's own library folders (its profile's, the same placeholders), before and after
+  # library_path: a profile sets them, the system's list stays.
+  library_path_first: []
+  library_path_last: []
+  # Its environment besides env: (the Linux loader's games only).
+  env: {}
+  # Its configuration: sections of KEY: value (scalars), {VAR} from env (the GUI's options) and
+  # the screen placeholders ({screen_width}...); a {VAR} env lacks is an error.
+  ini:
+    Input:
+      # the launcher's input (TCP), no device of its own
+      INPUT_MODE: 3
+    Display:
+      # full screen without a size: the loader takes the screen's (Linux: a borderless window
+      # of the X screen's size, Windows: its resolution), the game scaled to it
+      FULLSCREEN: 1
+      HIDE_CURSOR: 1
+      # vsync in place of its frame limiter (Windows)
+      VSYNC: "{WAL_VSYNC}"
+    Emulation:
+      # the common free play option
+      FREEPLAY: "{WAL_FREEPLAY}"
+  # Windows only, over ini (its keys replaced, null: a key left out)
+  windows_ini: {}
+
 # TCP port of the input server the payload connects to.
 port: 33700
 
@@ -285,6 +376,11 @@ input:
   # mapping is the gamepad's above, with these entries over it (same source names; none removes
   # one): a game's wheel layout when it differs from its gamepad one.
   wheel: {}
+  # The game's steering lock, degrees (its cabinet wheel's): a calibrated wheel steers from full
+  # left to full right over this much of its rotation, held at full lock beyond (the wheel's
+  # rotation from its calibration, or its driver's lock on Linux: a wheel Batocera locks to 270
+  # is used as it is).
+  wheel_lock: 270
 
   # Keyboards (evdev key names) -> virtual stick, per player.
   keyboard_enabled: true

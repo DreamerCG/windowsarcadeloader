@@ -17,8 +17,13 @@ path = "src/avs_boot.rs"
 name = "wal-gasguzzlers"
 path = "src/gasguzzlers.rs"
 
+[[bin]]
+name = "wal-virtools"
+path = "src/virtools.rs"
+
 [dependencies]
 wal-easrv = { path = "../easrv" }
+wal-inject = { path = "../inject" }
 sha2 = "0.10"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -30,4 +35,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Time",
     "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
 ] }

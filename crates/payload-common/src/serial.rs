@@ -141,13 +141,10 @@ pub fn install_none() {
 }
 
 fn install_device(device: Device, modules: &[usize]) {
+    crate::registry::list_serial_port(&device.port);
     let device = Box::leak(Box::new(device));
     DEVICES.lock().unwrap().push(device);
-    if !HOOKED.swap(true, Ordering::Relaxed) {
-        // read now: an environment lookup inside a hook sets the thread's last error
-        trace_files();
-        pending_reads();
-    }
+    HOOKED.store(true, Ordering::Relaxed);
     hook_modules(modules);
 }
 
@@ -173,6 +170,7 @@ fn hooks() -> [(&'static str, usize); COUNT] {
         ("ReadFileEx", read_file_ex as *const () as usize),
         ("WaitCommEvent", wait_comm_event as *const () as usize),
         ("FlushFileBuffers", flush_file_buffers as *const () as usize),
+        ("GetCommProperties", get_comm_properties as *const () as usize),
     ]
 }
 
@@ -188,6 +186,18 @@ pub fn replacement(name: &str) -> Option<usize> {
 /// be another hook's chaining to ours (Medal no Gunman: JVS, the RingEdge devices, then its
 /// COM1 board), which hooking it again would skip.
 fn hook_modules(modules: &[usize]) {
+    // the hooks' switches read now, whatever installs them (a device, a sink, none): an
+    // environment lookup inside a hook, after the call it passes through, sets the thread's last
+    // error (Windows sets ERROR_ENVVAR_NOT_FOUND for a variable not set): Initial D ARCADE STAGE
+    // Zero's amdaemon, its hardware monitor not initialized (amHmInit -5, error 4105)
+    static SWITCHES: std::sync::Once = std::sync::Once::new();
+    SWITCHES.call_once(|| {
+        trace_files();
+        pending_reads();
+        read_trace();
+        all_reads();
+        crate::file_cache::warm();
+    });
     let modules: Vec<usize> = {
         let mut hooked = HOOKED_MODULES.lock().unwrap();
         let new: Vec<usize> = modules.iter().copied().filter(|m| !hooked.contains(m)).collect();
@@ -290,6 +300,28 @@ fn is_absent(name: &str) -> bool {
     SINK.get().is_some_and(|s| s.iter().any(|p| p.strip_prefix('!').is_some_and(|p| strip_device(name).eq_ignore_ascii_case(p))))
 }
 
+/// A HID device path of the PC (`\\?\HID#VID_054C&PID_0CE6...`), not one a payload emulates
+/// (theirs hold `#wal`: `\\?\hid#vid_0ca3&pid_0021#wal-io4#{...}`).
+fn is_real_hid(path: &str) -> bool {
+    let upper = path.to_ascii_uppercase();
+    upper.trim_start_matches("\\\\?\\").trim_start_matches("\\\\.\\").starts_with("HID#") && !upper.contains("#WAL")
+}
+
+#[cfg(test)]
+mod hid_tests {
+    use super::is_real_hid;
+
+    #[test]
+    fn hid_device_paths() {
+        assert!(is_real_hid("\\\\?\\HID#VID_054C&PID_0CE6&MI_03#8&2a2b11b0&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"));
+        // the payloads' own
+        assert!(!is_real_hid("\\\\?\\hid#vid_0ca3&pid_0021#wal-io4#{4d1e55b2-f16f-11cf-88cb-001111000030}"));
+        assert!(!is_real_hid("\\\\?\\HID#WAL_GUN_1#1#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"));
+        assert!(!is_real_hid("\\\\.\\COM3"));
+        assert!(!is_real_hid("C:\\HID#notes.txt"));
+    }
+}
+
 /// `INVALID_HANDLE_VALUE` with `ERROR_FILE_NOT_FOUND`, for an absent port.
 fn absent() -> P {
     unsafe { windows_sys::Win32::Foundation::SetLastError(2) };
@@ -306,7 +338,28 @@ fn trace_limit() -> usize {
 fn trace(port: &str, request: &[u8], reply: &[u8]) {
     if TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < trace_limit() {
         let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
-        log!("serial: {port} <- {}  -> {}", hex(request), hex(reply));
+        log!("serial: {port} <- {}  -> {} [tid {}]", hex(request), hex(reply), unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+    }
+}
+
+/// The port of a file name the game opens: `\\.\COM1`, `COM1:` (Happy Water Sprite II's
+/// Mono SerialPort on native Windows: its board reported absent) are COM1.
+fn port_name(name: &str) -> &str {
+    let name = name.strip_prefix("\\\\.\\").unwrap_or(name);
+    match name.strip_suffix(':') {
+        Some(port) if port.len() > 3 && port[..3].eq_ignore_ascii_case("COM") => port,
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod port_name_tests {
+    #[test]
+    fn device_and_colon_forms() {
+        assert_eq!(super::port_name("\\\\.\\COM3"), "COM3");
+        assert_eq!(super::port_name("COM1:"), "COM1");
+        assert_eq!(super::port_name("COM1"), "COM1");
+        assert_eq!(super::port_name("C:"), "C:");
     }
 }
 
@@ -315,7 +368,7 @@ fn port_handle(name: &str) -> Option<P> {
     // the log written with the lock released: its WriteFile may be our hook (packed
     // executables: the system's WriteFile hot patched), which takes the lock
     let ports: Vec<String> = DEVICES.lock().unwrap().iter().map(|d| d.port.clone()).collect();
-    let name = name.strip_prefix("\\\\.\\").unwrap_or(name);
+    let name = port_name(name);
     // `COM*`: any COM port the game opens (a game trying the ports Windows lists, in their order)
     let any_com = |p: &str| p.eq_ignore_ascii_case("COM*") && name.len() > 3 && name[..3].eq_ignore_ascii_case("COM") && name[3..].bytes().all(|b| b.is_ascii_digit());
     if let Some(i) = ports.iter().position(|p| name.eq_ignore_ascii_case(p) || any_com(p)) {
@@ -350,7 +403,7 @@ fn port_w(name: *const u16) -> Option<P> {
 }
 
 // Original functions (previous IAT entries), by hook index.
-const COUNT: usize = 19;
+const COUNT: usize = 20;
 static ORIG: [AtomicUsize; COUNT] = [const { AtomicUsize::new(0) }; COUNT];
 
 fn orig<F: Copy>(idx: usize) -> F {
@@ -414,7 +467,14 @@ unsafe extern "system" fn create_file_a(name: *const u8, a: u32, s: u32, sa: P, 
     if let Some(h) = port_a(name) {
         return h;
     }
+    // the payload's own file redirects, whichever hook took this module's entry first
+    let own = crate::drive::own_redirect_a(name);
+    let name = own.as_ref().map_or(name, |v| v.as_ptr());
     let h = unsafe { orig::<unsafe extern "system" fn(*const u8, u32, u32, P, u32, u32, P) -> P>(0)(name, a, s, sa, d, f, t) };
+    if !name.is_null() {
+        let path = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned();
+        keep_last_error(|| crate::file_cache::opened(h, &path, a, f));
+    }
     if trace_files() && !name.is_null() {
         trace_open(unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned(), h);
     }
@@ -439,7 +499,44 @@ unsafe extern "system" fn create_file_w(name: *const u16, a: u32, s: u32, sa: P,
     if let Some(h) = port_w(name) {
         return h;
     }
+    // a device the game opens itself, logged before (an open that never returns: a real device
+    // of the PC)
+    if !name.is_null() {
+        let mut len = 0;
+        while unsafe { *name.add(len) } != 0 {
+            len += 1;
+        }
+        let wide = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
+        // native Windows: the PC's own HID devices (its pads) never reach the game, its input
+        // comes from the launcher (the emulated ones answered above); Wine lists none
+        if is_real_hid(&wide) && !crate::registry::under_wine() {
+            static HIDDEN: std::sync::Once = std::sync::Once::new();
+            HIDDEN.call_once(|| log!("serial: the PC's HID devices hidden from the game ({wide})"));
+            return absent();
+        }
+        let upper = wide.to_ascii_uppercase();
+        let bare = upper.trim_start_matches("\\\\.\\").trim_start_matches("\\\\?\\");
+        let every = std::env::var("WAL_FILE_TRACE").is_ok_and(|v| matches!(v.trim(), "3" | "4" | "5"));
+        if every {
+            log!("serial: opening {wide}");
+        } else if upper.starts_with("\\\\") || ((bare.starts_with("COM") || bare.starts_with("LPT")) && bare[3..].chars().all(|c| c.is_ascii_digit())) {
+            static LOGGED: AtomicUsize = AtomicUsize::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                log!("serial: the game opens device {wide}");
+            }
+        }
+    }
+    let own = crate::drive::own_redirect_w(name);
+    let name = own.as_ref().map_or(name, |v| v.as_ptr());
     let h = unsafe { orig::<unsafe extern "system" fn(*const u16, u32, u32, P, u32, u32, P) -> P>(1)(name, a, s, sa, d, f, t) };
+    if !name.is_null() {
+        let mut len = 0;
+        while unsafe { *name.add(len) } != 0 {
+            len += 1;
+        }
+        let path = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) });
+        keep_last_error(|| crate::file_cache::opened(h, &path, a, f));
+    }
     if trace_files() && !name.is_null() {
         let mut len = 0;
         while unsafe { *name.add(len) } != 0 {
@@ -490,6 +587,16 @@ unsafe extern "system" fn write_file(h: P, buf: *const u8, n: u32, written: *mut
     1
 }
 
+/// `WAL_SERIAL_CALLS=<n>`: the first n reads and queue queries of the emulated ports logged.
+fn trace_call(what: &str) {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let limit = *LIMIT.get_or_init(|| std::env::var("WAL_SERIAL_CALLS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if COUNT.fetch_add(1, Ordering::Relaxed) < limit {
+        keep_last_error(|| log!("serial: [tid {}] {what}", unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }));
+    }
+}
+
 /// Overlapped calls complete at once: `OVERLAPPED { Internal, InternalHigh, .. }` set to
 /// success and the byte count, its event signaled.
 unsafe fn complete(ov: P, n: u32) {
@@ -506,6 +613,18 @@ unsafe fn complete(ov: P, n: u32) {
     }
 }
 
+/// `WAL_FILE_TRACE=4`: short or failed file reads logged.
+fn read_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WAL_FILE_TRACE").is_ok_and(|v| matches!(v.trim(), "4" | "5")))
+}
+
+/// `WAL_FILE_TRACE=5`: file reads slower than 2 ms logged too (2000 at most).
+fn all_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WAL_FILE_TRACE").is_ok_and(|v| v.trim() == "5"))
+}
+
 unsafe extern "system" fn read_file(h: P, buf: *mut u8, n: u32, read: *mut u32, ov: P) -> i32 {
     if is_sink_handle(h) {
         if SINK_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -517,11 +636,81 @@ unsafe extern "system" fn read_file(h: P, buf: *mut u8, n: u32, read: *mut u32, 
         return 1;
     }
     let Some(device) = device(h) else {
+        if ov.is_null() && let Some(r) = crate::file_cache::read(h, buf, n, read) {
+            return r;
+        }
+        let start = std::time::Instant::now();
         let r = unsafe { orig::<unsafe extern "system" fn(P, *mut u8, u32, *mut u32, P) -> i32>(3)(h, buf, n, read, ov) };
+        let call_error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        // an overlapped read of the image's file pending, completed here: games read their
+        // files through overlapped handles and take only a read that completes at once
+        // (Unreal Engine 4.12, Magician's Dead, Starwing Paradox: a pending read of its
+        // .uproject failed, "Invalid Json Token"); the first read of a file on the mount goes
+        // to mount.exe and can still be pending when ReadFile returns (more often on a network
+        // drive, on a local disk too), where an NTFS disk's cached reads and Wine's complete at
+        // once. A synchronous completion is one an overlapped read may have: event set,
+        // completion packet queued alike.
+        // (`on_mount` keeps the read's ERROR_IO_PENDING: its first call reads the environment,
+        // its file checks set the last error; Initial D ARCADE STAGE Zero's amdaemon took its
+        // pending reads for failures, its hardware monitor not initialized, error 4105)
+        // (a file bound to a completion port left pending: see `iocp::bound`)
+        if r == 0 && !ov.is_null() && call_error == windows_sys::Win32::Foundation::ERROR_IO_PENDING && !crate::iocp::bound(h as usize) && keep_last_error(|| crate::drive::on_mount(h)) {
+            // waited until the read's status is no longer STATUS_PENDING: with no event in the
+            // OVERLAPPED, GetOverlappedResult waits on the file handle, which another I/O left
+            // signaled, and returned TRUE with 0 bytes, the read still pending (the game took
+            // an empty file)
+            let mut got = 0u32;
+            let mut ok;
+            let start = std::time::Instant::now();
+            loop {
+                ok = unsafe { windows_sys::Win32::System::IO::GetOverlappedResult(h, ov.cast(), &mut got, 1) };
+                let status = unsafe { std::ptr::read_volatile(ov as *const usize) };
+                if status != 0x103 || start.elapsed() > std::time::Duration::from_secs(30) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            static LOGGED: AtomicUsize = AtomicUsize::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 6 {
+                // OVERLAPPED.Offset after Internal and InternalHigh (two pointer-sized fields)
+                let at = 2 * size_of::<usize>() / 4;
+                let off = unsafe { *(ov as *const u32).add(at) as u64 | (*(ov as *const u32).add(at + 1) as u64) << 32 };
+                let mut size = 0i64;
+                unsafe { windows_sys::Win32::Storage::FileSystem::GetFileSizeEx(h, &mut size) };
+                let status = unsafe { *(ov as *const usize) };
+                keep_last_error(|| log!("file: overlapped read pending on the mount completed before returning: {n} bytes at {off} -> {got}, {ok}, status {status:#x}, file size {size}"));
+            }
+            if !read.is_null() {
+                unsafe { *read = got };
+            }
+            // the read's event signaled again, as a read completed at once leaves it: the wait
+            // above took an auto-reset event's signal (Initial D ARCADE STAGE Zero's amdaemon then
+            // waited for its SRAM read forever, the game on a black screen). OVERLAPPED.hEvent
+            // after Internal, InternalHigh and the 8-byte offset; its low bit only asks for no
+            // completion packet.
+            let event = unsafe { *((ov as *const u8).add(2 * size_of::<usize>() + 8) as *const usize) } & !1;
+            if event != 0 {
+                unsafe { windows_sys::Win32::System::Threading::SetEvent(event as P) };
+            }
+            return ok;
+        }
+        let took = start.elapsed();
         if keep_last_error(|| is_traced_pipe(h)) {
             let got = if read.is_null() { 0 } else { unsafe { *read } };
             let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             keep_last_error(|| log!("file: pipe {h:?} read {n} -> {r} got {got} overlapped {} err {err}", !ov.is_null()));
+        } else if keep_last_error(read_trace) {
+            // (its first call reads the environment: Windows sets the last error for a variable
+            // not set, the game's read error lost: KOF '98 UMFE / 2002 UM's NESYS client stopped
+            // at its first pipe read)
+            // `WAL_FILE_TRACE=4`: every file read (its size asked and got), 2000 at most
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+            let got = if read.is_null() { 0 } else { unsafe { *read } };
+            let slow = all_reads() && took.as_micros() > 2000;
+            if (r == 0 || got != n || slow) && COUNT.fetch_add(1, Ordering::Relaxed) < 2000 {
+                let status = if ov.is_null() { 0 } else { unsafe { *(ov as *const usize) } };
+                keep_last_error(|| log!("file: {h:?} read {n} -> {r} got {got} overlapped {} err {call_error} status {status:#x} in {} us", !ov.is_null(), took.as_micros()));
+            }
         }
         return r;
     };
@@ -534,6 +723,7 @@ unsafe extern "system" fn read_file(h: P, buf: *mut u8, n: u32, read: *mut u32, 
         return 0;
     }
     let count = (n as usize).min(q.len());
+    trace_call(&format!("read {n} overlapped {} -> {count} of {}", !ov.is_null(), q.len()));
     for i in 0..count {
         unsafe { *buf.add(i) = q.pop_front().unwrap() };
     }
@@ -589,6 +779,7 @@ unsafe extern "system" fn close_handle(h: P) -> i32 {
         log!("file: pipe {h:?} closed");
         PIPES.lock().unwrap().retain(|p| *p != h as usize);
     }
+    keep_last_error(|| crate::file_cache::closed(h));
     unsafe { orig::<unsafe extern "system" fn(P) -> i32>(4)(h) }
 }
 
@@ -613,6 +804,7 @@ unsafe extern "system" fn clear_comm_error(h: P, errors: *mut u32, stat: *mut u3
         return unsafe { orig::<unsafe extern "system" fn(P, *mut u32, *mut u32) -> i32>(6)(h, errors, stat) };
     }
     let queued = device(h).map_or(0, |d| d.queue().len() as u32);
+    trace_call(&format!("ClearCommError -> {queued} queued"));
     if !errors.is_null() {
         unsafe { *errors = 0 };
     }
@@ -645,6 +837,26 @@ accept_on_port! {
     12 get_comm_timeouts(t: P);
     13 set_comm_timeouts(t: P);
     14 purge_comm(f: u32);
+}
+
+/// `GetCommProperties` on an emulated port: an RS-232 port with 64 KB queues (Mario Party
+/// Challenge World's center closes a port whose current receive queue is smaller than
+/// the one it asked `SetupComm` for).
+unsafe extern "system" fn get_comm_properties(h: P, prop: *mut u32) -> i32 {
+    if !is_fake(h) {
+        return unsafe { orig::<unsafe extern "system" fn(P, *mut u32) -> i32>(19)(h, prop) };
+    }
+    if !prop.is_null() {
+        // COMMPROP: packet length / version, service mask, reserved, max tx / rx queue, max baud,
+        // provider subtype, capabilities, settable params / baud, data bits | stop parity,
+        // current tx / rx queue, provider specific 1 / 2, provider char
+        let values: [u32; 16] = [
+            64 | 2 << 16, 1, 0, 0, 0, 0x1000_0000, 1, 0xFF, 0x7F, 0x1000_FFFF, 0xF | 0x1F07 << 16,
+            0x10000, 0x10000, 0, 0, 0,
+        ];
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), prop, values.len()) };
+    }
+    1
 }
 
 /// `FlushFileBuffers` on an emulated port: nothing pending (Project DIVA Arcade's aclib closes a

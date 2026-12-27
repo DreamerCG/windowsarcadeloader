@@ -14,9 +14,9 @@ Linux launcher (Rust, x86_64)                    Wine process (game.exe, i686)
  └─ wine runner + prefix setup + launch            │       virtual sticks -> native I/O emulation
 ```
 
-Crates: `crates/protocol` (shared), `crates/launcher` (`arcade-launcher`), `crates/payload-common`,
+Crates: `crates/protocol` (shared), `crates/launcher` (`arcade-loader`), `crates/payload-common`,
 `crates/payload-<system>`. Linux side per system: `crates/launcher/src/systems/<system>.rs`.
-Build: `./build.sh` -> `dist/arcade-launcher`, `dist/payloads/*.dll`.
+Build: `./build.sh` -> `dist/arcade-loader`, `dist/payloads/*.dll`.
 
 **Input rule (every system):** a game gets its input only through the TCP protocol (the
 launcher's virtual sticks). Everything else is filtered by the payload: DirectInput, XInput,
@@ -39,7 +39,7 @@ Output (player, id, value).
 
 `crates/launcher/src/defaults.yaml` (every key documented) <- `launcher.yaml` (optional) <-
 `systemprofiles/<system>/<gameid>.yaml` (template) <- `userprofiles/<system>/<gameid>.yaml` (user), deep
-merged. `exe` is a Windows path (`Z:\...`, `C:\...`). Run: `arcade-launcher <profile.yaml>`.
+merged. `exe` is a Windows path (`Z:\...`, `C:\...`). Run: `arcade-loader <profile.yaml>`.
 
 ## Injection: per-system "best" strategy
 
@@ -93,7 +93,7 @@ merged. `exe` is a Windows path (`Z:\...`, `C:\...`). Run: `arcade-launcher <pro
 
 ## Wine launch (from batocera-wine)
 
-* Runner `wine-runners/GE-Proton11-15-x86_64`: `bin/wine`, `bin/wineserver`, dlls in `lib/wine/{i386,x86_64}-{windows,unix}`.
+* Runner `wine-runners/GE-Proton11-20-x86_64`: `bin/wine`, `bin/wineserver`, dlls in `lib/wine/{i386,x86_64}-{windows,unix}`.
 * Library order (important): `LD_LIBRARY_PATH=<lib32>:<runner>/lib/wine/i386-unix:<lib>:/usr/lib:<runner>/lib/wine/x86_64-unix`,
   then append `<runner>/lib/x86_64-linux-gnu:<runner>/lib/i386-linux-gnu` (FFmpeg for winedmo) last.
   `WINEDLLPATH=<runner>/lib/wine/i386-windows:<runner>/lib/wine/x86_64-windows`.
@@ -107,6 +107,9 @@ merged. `exe` is a Windows path (`Z:\...`, `C:\...`). Run: `arcade-launcher <pro
 Port `batocera-wine-guns` behaviour (evdev guns via `ID_INPUT_GUN`, mouse fallback, DemulShooter packets to
 port 33610) into the launcher's gun input backend, reusing the common ArcadeState.
 
+Credit: Tovarichtch's original `batocera-wine-guns` bridge (https://github.com/Tovarichtch) was the
+reference for the initial lightgun implementation.
+
 ## Toolchain
 
 rustup (in ~/.cargo, not in the shell PATH: build.sh adds it) with `i686-pc-windows-gnu` +
@@ -115,15 +118,15 @@ rustup (in ~/.cargo, not in the shell PATH: build.sh adds it) with `i686-pc-wind
 ## Usage
 
 ```
-./build.sh                                              # dist/arcade-launcher + dist/payloads/
-dist/arcade-launcher "games/nesicax/Arcana Heart 2"            # play (dump directory)
-dist/arcade-launcher "games/nesicax/Arcana Heart 2" --dry-run  # env + command only
-dist/arcade-launcher input-test [profile]               # show the virtual sticks live
-dist/arcade-launcher show <profile>                     # merged profile
-WINEDEBUG=+loaddll,err+all dist/arcade-launcher <profile>                 # wine debug channels
+./build.sh                                              # dist/arcade-loader + dist/payloads/
+dist/arcade-loader "games/nesicax/Arcana Heart 2"            # play (dump directory)
+dist/arcade-loader "games/nesicax/Arcana Heart 2" --dry-run  # env + command only
+dist/arcade-loader input-test [profile]               # show the virtual sticks live
+dist/arcade-loader show <profile>                     # merged profile
+WINEDEBUG=+loaddll,err+all dist/arcade-loader <profile>                 # wine debug channels
 ```
 
-Payload log: `<prefix>/drive_c/wal/<system>/<game>/wal-<system>.log` (FastIO commands, input changes).
+Game log: `logs/<game id>.log` next to the launcher (Batocera: `/userdata/system/logs/openarcadeloader/<game id>.log`), rewritten at each launch: the launcher's messages, then the payload's (FastIO commands, input changes); `--debug` (GUI: Debug logs) adds Wine's errors, DXVK's and the game's debug messages, the Linux loader's `DEBUG_MSGS`.
 
 ## Status
 

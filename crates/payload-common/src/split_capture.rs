@@ -11,8 +11,10 @@
 //! (no wait for the GPU). Other renderers are not captured yet (their instance stays black).
 //!
 //! Layout (little endian u32 words): `[0]` magic `WALS`, `[1]` the last complete buffer + 1 (0:
-//! none yet), `[2]` frames written; buffer b's words at `[8 + 8b]`: sequence (odd while it is
-//! written), width, height, row pitch (bytes), format (0: RGBA bytes, 1: BGRA bytes). The
+//! none yet), `[2]` frames written, `[3]` 1 while the game asks to be shown ([`set_attention`]:
+//! Mario Party's roulette while a ball rolls); buffer b's words at `[8 + 8b]`: sequence (odd while it is
+//! written), width, height, row pitch (bytes), format (0: RGBA bytes, 1: BGRA bytes), display
+//! aspect width and height (0: the picture's own, [`set_aspect`]). The
 //! pixels of buffer b at `HEADER + b * MAX_BYTES`.
 
 use std::ffi::c_void;
@@ -46,6 +48,24 @@ fn release(obj: P) {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The pictures' display aspect (`w:h`, buffer words 5 and 6; 0: their own): a picture squeezed
+/// into the back buffer, two screens side by side (Mario Party's center: 8:3 in 4:3).
+static ASPECT_W: AtomicU32 = AtomicU32::new(0);
+static ASPECT_H: AtomicU32 = AtomicU32::new(0);
+
+static ATTENTION: AtomicU32 = AtomicU32::new(0);
+
+/// The game asks to be shown (the launcher's `overlay` split screen: Mario Party's center while
+/// a ball rolls), or no more.
+pub fn set_attention(on: bool) {
+    ATTENTION.store(on as u32, Ordering::Relaxed);
+}
+
+/// The pictures are shown at aspect `w:h` (their own: 0, 0).
+pub fn set_aspect(w: u32, h: u32) {
+    ASPECT_W.store(w, Ordering::Relaxed);
+    ASPECT_H.store(h, Ordering::Relaxed);
+}
 
 /// The shared file's view.
 struct Shared(*mut u8);
@@ -77,10 +97,13 @@ impl Shared {
         self.word(w + 2).store(height, Ordering::Relaxed);
         self.word(w + 3).store(row as u32, Ordering::Relaxed);
         self.word(w + 4).store(format, Ordering::Relaxed);
+        self.word(w + 5).store(ASPECT_W.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.word(w + 6).store(ASPECT_H.load(Ordering::Relaxed), Ordering::Relaxed);
         fence(Ordering::Release);
         self.word(w).store((seq.wrapping_add(1) | 1).wrapping_add(1), Ordering::Release);
         self.word(1).store(b as u32 + 1, Ordering::Release);
         self.word(2).fetch_add(1, Ordering::Relaxed);
+        self.word(3).store(ATTENTION.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 }
 

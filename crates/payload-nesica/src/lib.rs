@@ -19,7 +19,7 @@
 //!
 //! Hoshi to Tsubasa no Paradox (Unreal) loads its I/O boards' DLL: this DLL is it (`galaxy.rs`).
 //!
-//! Groove Coaster 2 (`WAL_NESICA_GAME=groovecoaster`): `groovecoaster.rs`.
+//! Groove Coaster (`WAL_NESICA_GAME=groovecoaster` / `groovecoasterex` / `groovecoaster474`): `groovecoaster.rs`.
 //!
 //! Gunslinger Stratos 2 / 3 (`WAL_NESICA_GAME=gunslinger`, 64-bit, `iDmacDrv64.dll`): `gunslinger.rs`.
 //!
@@ -28,11 +28,15 @@
 //!
 //! Puzzle & Dragons Battle Tournament (`WAL_NESICA_GAME=puzzledragons`): `puzzledragons.rs`.
 //!
+//! BlazBlue Continuum Shift II (`WAL_NESICA_GAME=bbcs2`): free play (`bbcs2.rs`).
+//!
 //! Tetote X Connect (Unity) is loaded at its executable's entry point; its native plugins'
 //! functions are the payload's (`tetote.rs`).
 
 #![allow(non_snake_case)]
 
+#[cfg(target_pointer_width = "32")]
+mod bbcs2;
 mod crypttrace;
 mod drive;
 mod fastio;
@@ -40,7 +44,13 @@ mod fastio;
 #[cfg(target_pointer_width = "64")]
 mod galaxy;
 #[cfg(target_pointer_width = "64")]
+mod galaxy_items;
+#[cfg(target_pointer_width = "64")]
+mod galaxy_match;
+#[cfg(target_pointer_width = "64")]
 mod galaxy_server;
+#[cfg(target_pointer_width = "64")]
+mod galaxy_tables;
 mod grip;
 mod groovecoaster;
 mod groovecoaster_server;
@@ -78,7 +88,7 @@ mod theatrhythm_player;
 mod theatrhythm_server;
 mod tetote;
 mod tetote_server;
-mod wmtouch;
+use wal_payload_common::wm_touch_screen as wmtouch;
 
 use std::ffi::c_void;
 use wal_payload_common::{log, patches};
@@ -89,6 +99,12 @@ pub use fastio::*;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("nesica helper") {
+        wal_payload_common::drive::init("WAL_NESICA_DDRIVE", "WindowsLoader");
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH {
         wal_payload_common::start("nesica");
         patches::apply();
@@ -141,6 +157,10 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
         #[cfg(target_pointer_width = "32")]
         if puzzledragons::detected() {
             puzzledragons::init();
+        }
+        #[cfg(target_pointer_width = "32")]
+        if bbcs2::detected() {
+            bbcs2::init();
         }
         log!("nesica: initialized");
     }

@@ -83,6 +83,32 @@ use crate::{iat, log};
 
 type P = *mut c_void;
 
+/// A `DIDATAFORMAT`'s objects (`DIOBJECTDATAFORMAT`: GUID pointer, offset, type), in this
+/// build's layout: 32-bit `rgodf` at +0x14 and 16-byte objects, 64-bit `rgodf` at +0x18 and
+/// 24-byte objects (the offset and type after the 8-byte GUID pointer). The 32-bit reading of
+/// a 64-bit format took the object pointer's high half (Magician's Dead crashed).
+unsafe fn format_objects(format: *const u32) -> Vec<(*const u8, usize, u32)> {
+    const PTR: usize = std::mem::size_of::<usize>();
+    let base = format as *const u8;
+    let (obj_size, count) = unsafe { (*format.add(1) as usize, *format.add(4) as usize) };
+    let objects = unsafe { (base.add(if PTR == 8 { 0x18 } else { 0x14 }) as *const usize).read_unaligned() } as *const u8;
+    if objects.is_null() {
+        return Vec::new();
+    }
+    (0..count.min(256))
+        .map(|i| {
+            let o = unsafe { objects.add(i * obj_size.max(2 * PTR + 8)) };
+            unsafe {
+                (
+                    (o as *const usize).read_unaligned() as *const u8,
+                    (o.add(PTR) as *const u32).read_unaligned() as usize,
+                    (o.add(PTR + 4) as *const u32).read_unaligned(),
+                )
+            }
+        })
+        .collect()
+}
+
 const DI_OK: i32 = 0;
 const DIERR_UNSUPPORTED: i32 = 0x80004001u32 as i32;
 const DIERR_DEVICENOTREG: i32 = 0x80040154u32 as i32;
@@ -141,9 +167,6 @@ unsafe extern "system" fn ok3(_this: P, _a: usize, _b: usize, _c: usize) -> i32 
     DI_OK
 }
 unsafe extern "system" fn ok4(_this: P, _a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
-    DI_OK
-}
-unsafe extern "system" fn ok5(_this: P, _a: usize, _b: usize, _c: usize, _d: usize, _e: usize) -> i32 {
     DI_OK
 }
 unsafe extern "system" fn unsupported1(_this: P, _a: usize) -> i32 {
@@ -276,6 +299,7 @@ pub fn set_mouse_buttons(buttons: fn() -> u8) {
 unsafe extern "system" fn keyboard_state(this: P, size: u32, data: *mut u8) -> i32 {
     let mut keys = [0u8; 256];
     if std::ptr::eq(this.cast_const().cast(), &KEYBOARD_DEVICE)
+        && KEYS_BUFFERED.load(std::sync::atomic::Ordering::Relaxed)
         && let Some(fill) = KEYBOARD.get()
     {
         fill(&mut keys);
@@ -304,7 +328,7 @@ static MOUSE_SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// The system keyboard's or mouse's `GetDeviceData(cbObjectData, rgdod, pdwInOut, dwFlags)`:
 /// the mouse's button changes since the previous call (DIDEVICEOBJECTDATA: `DIMOFS_BUTTONn`,
 /// 0x80 pressed, time stamp, sequence; DIGDD_PEEK: kept), never any motion; the keyboard's
-/// nothing. Omatsuri Yasan reads its touch screen's touches only as buffered mouse events.
+/// nothing, or its key changes after [`buffered_keyboard`] ([`key_changes`]). Omatsuri Yasan reads its touch screen's touches only as buffered mouse events.
 unsafe extern "system" fn keyboard_data(this: P, obj_size: u32, data: *mut u8, count: *mut u32, flags: u32) -> i32 {
     use std::sync::atomic::Ordering;
     const DIGDD_PEEK: u32 = 1;
@@ -313,6 +337,14 @@ unsafe extern "system" fn keyboard_data(this: P, obj_size: u32, data: *mut u8, c
     }
     let capacity = unsafe { *count } as usize;
     unsafe { *count = 0 };
+    if std::ptr::eq(this.cast_const().cast(), &KEYBOARD_DEVICE)
+        && KEYS_BUFFERED.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(fill) = KEYBOARD.get()
+    {
+        let n = unsafe { key_changes(fill, obj_size, data, capacity, flags & DIGDD_PEEK != 0) };
+        unsafe { *count = n as u32 };
+        return DI_OK;
+    }
     let Some(buttons) = MOUSE_BUTTONS.get().filter(|_| std::ptr::eq(this.cast_const().cast(), &MOUSE_DEVICE)) else {
         return DI_OK;
     };
@@ -345,6 +377,54 @@ unsafe extern "system" fn keyboard_data(this: P, obj_size: u32, data: *mut u8, c
     }
     unsafe { *count = n as u32 };
     DI_OK
+}
+
+/// [`buffered_keyboard`] called.
+static KEYS_BUFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The fake system keyboard ([`set_keyboard`]) also reports its key changes as buffered data
+/// (`GetDeviceData`), for a game taking its key presses from there only; off by default, so
+/// a game reading both the states and the events does not see a press twice.
+pub fn buffered_keyboard() {
+    KEYS_BUFFERED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The system keyboard's keys last reported by its `GetDeviceData`.
+static KEYS_REPORTED: std::sync::Mutex<[u8; 256]> = std::sync::Mutex::new([0; 256]);
+
+/// The keyboard's buffered events: the key changes since the previous call (DIDEVICEOBJECTDATA:
+/// the DIK code, 0x80 pressed, time stamp, sequence; `peek`: kept). Virtools' input manager
+/// (`dx5inputmanager.dll`) takes its key presses from them (Frost Island's coins).
+unsafe fn key_changes(fill: &fn(&mut [u8; 256]), obj_size: u32, data: *mut u8, capacity: usize, peek: bool) -> usize {
+    use std::sync::atomic::Ordering;
+    let mut keys = [0u8; 256];
+    fill(&mut keys);
+    let mut reported = KEYS_REPORTED.lock().unwrap();
+    let mut sent = *reported;
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+    let size = (obj_size as usize).max(16);
+    let mut n = 0;
+    for k in (0..256).filter(|&k| (keys[k] ^ reported[k]) & 0x80 != 0) {
+        if n == capacity {
+            break;
+        }
+        if !data.is_null() {
+            let sequence = if peek { MOUSE_SEQUENCE.load(Ordering::Relaxed) } else { MOUSE_SEQUENCE.fetch_add(1, Ordering::Relaxed) };
+            unsafe {
+                let e = data.add(n * size);
+                std::ptr::write_bytes(e, 0, size);
+                for (i, v) in [k as u32, (keys[k] & 0x80) as u32, now, sequence].into_iter().enumerate() {
+                    (e.add(4 * i) as *mut u32).write_unaligned(v);
+                }
+            }
+        }
+        sent[k] = keys[k] & 0x80;
+        n += 1;
+    }
+    if !peek {
+        *reported = sent;
+    }
+    n
 }
 
 /// `WAL_DINPUT_LEGACY=1`: the DirectInput 5-7 device types.
@@ -679,6 +759,33 @@ pub fn init() {
     if pads.is_none() && board.is_none() && wheel.is_none() && !std::env::var("WAL_DINPUT_DISABLE").is_ok_and(|v| v.trim() == "1") {
         return;
     }
+    // The hooks once: init runs twice in some payloads (payload-common's start, then the game's
+    // own: Mario Kart). Hooked again over a later hook of the same function (the volume's
+    // CoCreateInstance, which calls ours), that one became our original: each called the other
+    // endlessly, Mario Kart hung on a black screen at its first COM object (issue #49).
+    static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !HOOKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        unsafe { hook_game() };
+    }
+    if let Some(count) = pads {
+        pads::init(count);
+        return;
+    }
+    match (board, wheel) {
+        (Some(name), _) => {
+            board::init(name);
+            log!("dinput: fake DirectInput with a board");
+        }
+        (None, Some(name)) => {
+            wheel::init(name);
+            log!("dinput: fake DirectInput with a wheel");
+        }
+        (None, None) => log!("dinput: disabled (fake DirectInput without devices)"),
+    }
+}
+
+/// The DirectInput creation functions of the game's modules are the fake ones ([`init`], once).
+unsafe fn hook_game() {
     unsafe {
         // the executable and the DLLs of its folder (Justice League: Heroes United's engine,
         // ElementalEngine.dll, imports DirectInput)
@@ -703,27 +810,11 @@ pub fn init() {
             log!("dinput: the game's later DLLs too");
         }
         // games loading DirectInput at run time (Ford Racing: LoadLibrary("dinput8.dll"))
-        // init runs once per hooked module set (Mario Kart: twice): a second hook returns our
-        // own function, which must not become the original (endless recursion).
+        // (a slot already ours must not become the original: endless recursion)
         let ours = get_proc_address as *const () as usize;
         if let Some(o) = iat::hook("kernel32.dll", "GetProcAddress", ours).filter(|&o| o != ours) {
             ORIG_GET_PROC_ADDRESS.store(o, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-    if let Some(count) = pads {
-        pads::init(count);
-        return;
-    }
-    match (board, wheel) {
-        (Some(name), _) => {
-            board::init(name);
-            log!("dinput: fake DirectInput with a board");
-        }
-        (None, Some(name)) => {
-            wheel::init(name);
-            log!("dinput: fake DirectInput with a wheel");
-        }
-        (None, None) => log!("dinput: disabled (fake DirectInput without devices)"),
     }
 }
 
@@ -1284,16 +1375,11 @@ mod wheel {
         if format.is_null() {
             return DI_OK;
         }
-        let (obj_size, count, objects) = unsafe { (*format.add(1) as usize, *format.add(4) as usize, *format.add(5) as *const u8) };
         let mut fields = Vec::new();
         let (mut next_axis, mut next_button) = (0usize, 0usize);
         let listed = LISTED_AXES.load(Ordering::Relaxed);
         let mut used_axes = [false; AXIS_COUNT];
-        for i in 0..count {
-            let o = unsafe { objects.add(i * obj_size.max(16)) };
-            let (guid, offset, ty) = unsafe {
-                ((o as *const usize).read_unaligned() as *const u8, (o.add(4) as *const u32).read_unaligned() as usize, (o.add(8) as *const u32).read_unaligned())
-            };
+        for (guid, offset, ty) in unsafe { super::format_objects(format) } {
             let instance = (ty >> 8) & 0xFFFF;
             let field = if ty & 3 != 0 {
                 // an axis: by GUID, else its instance, else the next one
@@ -1890,15 +1976,6 @@ mod board {
 
     type EnumCallback = unsafe extern "system" fn(*const u8, P) -> i32;
 
-    /// `WAL_DINPUT_WHEEL_DELAY_MS=<n>`: the wheel listed only `n` milliseconds after the game's
-    /// first enumeration (a device plugged in later, for games polling for devices).
-    fn plugged() -> bool {
-        static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        let first = *FIRST.get_or_init(std::time::Instant::now);
-        let delay = std::env::var("WAL_DINPUT_WHEEL_DELAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        first.elapsed() >= std::time::Duration::from_millis(delay)
-    }
-
     /// Whether an `EnumDevices` type filter takes the board: all devices (and the HID
     /// super-type), the game controller class (DI8DEVCLASS_GAMECTRL), HID gamepad and
     /// joystick types, all input devices.
@@ -2458,19 +2535,9 @@ mod pads {
         if format.is_null() {
             return DI_OK;
         }
-        let (obj_size, count, objects) =
-            unsafe { (*format.add(1) as usize, *format.add(4) as usize, *format.add(5) as *const u8) };
         let mut fields = Vec::new();
         let (mut next_axis, mut next_button) = (0usize, 0usize);
-        for i in 0..count {
-            let o = unsafe { objects.add(i * obj_size.max(16)) };
-            let (guid, offset, ty) = unsafe {
-                (
-                    (o as *const usize).read_unaligned() as *const u8,
-                    (o.add(4) as *const u32).read_unaligned() as usize,
-                    (o.add(8) as *const u32).read_unaligned(),
-                )
-            };
+        for (guid, offset, ty) in unsafe { super::format_objects(format) } {
             let instance = (ty >> 8) & 0xFFFF;
             let field = if ty & 3 != 0 {
                 let axis = if guid.is_null() {

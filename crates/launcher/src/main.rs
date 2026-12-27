@@ -1,17 +1,42 @@
-//! Windows arcade game launcher for Linux.
+//! Windows arcade game launcher for Linux and Windows.
 //!
-//! Reads physical inputs (SDL3 gamepads/wheels, evdev keyboards), maps them to virtual
-//! arcade sticks, serves them over TCP to the payload DLL running inside the game, and
-//! runs the game with a wine runner.
+//! Reads physical inputs (SDL3 gamepads/wheels, evdev or Raw Input keyboards), maps them to
+//! virtual arcade sticks, serves them over TCP to the payload DLL running inside the game, and
+//! runs the game with a wine runner (Linux) or directly (Windows 10/11 x64: `win/`).
+
+// Linux-only parts (Wine settings, evdev) are unused on Windows
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
+// Windows: no console window of its own (the GUI); a command prompt's console is attached
+// back (`attach_parent_console`)
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod config;
+#[cfg_attr(windows, path = "win/ffb.rs")]
 mod ffb;
+#[cfg_attr(windows, path = "win/focus.rs")]
 mod focus;
+mod fsutil;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod glibc_compat;
+#[cfg_attr(windows, path = "win/guns.rs")]
 mod guns;
 mod gui;
 mod input;
+mod keys;
+mod linuxloader;
+#[cfg(windows)]
+#[path = "win/defender.rs"]
+mod defender;
+#[cfg(windows)]
+#[path = "win/awake.rs"]
+mod awake;
+#[cfg(windows)]
+#[path = "win/gamebar.rs"]
+mod gamebar;
+#[cfg(windows)]
+#[path = "win/keyboard.rs"]
+mod keyboard;
+mod logs;
 mod mapping;
 mod net_outputs;
 mod eamuse_card;
@@ -19,22 +44,31 @@ mod exe_index;
 mod nesica_card;
 mod pad_layout;
 mod players;
+#[cfg(windows)]
+#[path = "win/process.rs"]
+mod process;
 mod rundir;
+mod screens;
 mod script;
 mod server;
+mod session;
 mod sinden;
 mod split;
 mod squashfs;
 mod systems;
+#[cfg_attr(windows, path = "win/touch.rs")]
 mod touch;
 mod wheels;
+#[cfg_attr(windows, path = "win/host.rs")]
 mod wine;
+#[cfg(unix)]
+mod winruntimes;
 
 use std::process::Command;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -43,16 +77,19 @@ use wal_protocol::{InputFrame, env};
 
 const USAGE: &str = "\
 usage:
-  arcade-launcher [gui] [--root DIR]
+  arcade-loader [gui] [--root DIR]
       Without a game: the frontend window (every game, its controls mapped per device into
       its user profile, its dump folder, launch).
-  arcade-launcher [run] <dump> [--root DIR] [--profile FILE]... [--dry-run] [--input-script FILE]
-                  [--no-input] [--headless]
+  arcade-loader [run] <dump> [--root DIR] [--profile FILE]... [--dry-run] [--input-script FILE]
+                  [--no-input] [--headless] [--debug] [--no-bezel]
+                  [--bezel IMAGE]
       Launch a game. <dump> is a game dump directory holding a <gameid>.windowsloader
       file (the executable path relative to the dump root), that file, or the dump packed
       as a SquashFS image (<name>.squashfs, mounted with an overlay for its writes in
-      squashfs_saves/<image folder>/<name>: squashfuse and fuse-overlayfs, or root). The game id
-      selects systemprofiles/<system>/<gameid>.yaml, merged with userprofiles/.
+      squashfs_saves/<image folder>/<name>: the kernel's squashfs and overlayfs through
+      sudo -n squashfs-mount next to the launcher, else squashfuse and fuse-overlayfs, or
+      root). The game id selects systemprofiles/<system>/<gameid>.yaml, merged with
+      userprofiles/.
       --root: where systemprofiles/ is (default: the current directory, else next to
       the launcher). --profile merges a YAML layer last (frontend options, e.g. reshade:
       false), repeatable. --input-script replays timed virtual stick inputs
@@ -60,17 +97,29 @@ usage:
       physical device drives the game (keyboards, pads, guns, exit keys), only the script.
       --headless: the game in gamescope's headless backend, no window on the desktop (its
       gamescope screen size, else 1920x1080). Both for background test runs.
-  arcade-launcher input-test [<dump> | <gameid>] [--root DIR]
+      --debug: debug logs (Wine's errors and exceptions, DXVK's and vkd3d's messages, the
+      game's own debug messages) in the game's log.
+      --no-bezel: no bezel artwork, plain black around the picture (also WAL_NO_BEZEL=1 in
+      the launcher's environment).
+      --bezel IMAGE: that image (PNG, JPEG, a 16:9 frame with a transparent or black opening)
+      as the game's bezel, over the profile's (and over --no-bezel). Shown where the game's
+      picture does not fill the screen.
+  arcade-loader input-test [<dump> | <gameid>] [--root DIR]
       Print the virtual arcade sticks while you press buttons.
-  arcade-launcher show <dump> | <gameid> [--root DIR]
+  arcade-loader show <dump> | <gameid> [--root DIR]
       Print the merged profile.
-  arcade-launcher prepare <dump> | <gameid> [--root DIR] [--profile FILE]...
+  arcade-loader prepare <dump> | <gameid> [--root DIR] [--profile FILE]...
       Create the game's wine prefix and install its winetricks verbs (prefix_tricks and
-      tricks), without running the game.
-  arcade-launcher exe-index <folder>... [--root DIR]
-      Add the executables of the game images and dump folders under the folders (their
-      <gameid>.windowsloader files) to systemprofiles/exe-index.yaml: the frontend's scan
-      recognises a dump without its .windowsloader file from its executable's MD5.";
+      tricks), without running the game (Linux only).
+  arcade-loader exe-index <folder or image>... [--root DIR]
+      Add the executables of the game images and dump folders under the folders, or of the
+      images and dump files named (their <gameid>.windowsloader files), to
+      systemprofiles/exe-index.yaml: the frontend's scan
+      recognises a dump without its .windowsloader file from its executable's MD5.
+  arcade-loader windows-runtimes [DIR] [--root DIR]
+      Fill the Windows launcher's runtimes folder (default: runtimes beside systemprofiles)
+      with every runtime it can hold, both architectures, ready without the Internet (the
+      release's full Windows package; runs on Linux too).";
 
 struct Args {
     command: String,
@@ -81,6 +130,9 @@ struct Args {
     script: Option<PathBuf>,
     no_input: bool,
     headless: bool,
+    debug: bool,
+    no_bezel: bool,
+    bezel: Option<PathBuf>,
     /// Split screen: this launcher runs that instance (`--split-instance <n>`, started by the
     /// split screen's own launcher).
     split_instance: Option<u8>,
@@ -89,7 +141,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args> {
-    let mut args = Args { command: "run".into(), profile: None, root: None, layers: Vec::new(), dry_run: false, script: None, no_input: false, headless: false, split_instance: None, rest: Vec::new() };
+    let mut args = Args { command: "run".into(), profile: None, root: None, layers: Vec::new(), dry_run: false, script: None, no_input: false, headless: false, debug: false, no_bezel: false, bezel: None, split_instance: None, rest: Vec::new() };
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -99,6 +151,15 @@ fn parse_args() -> Result<Args> {
             "--dry-run" => args.dry_run = true,
             "--no-input" => args.no_input = true,
             "--headless" => args.headless = true,
+            "--debug" => args.debug = true,
+            "--no-bezel" => args.no_bezel = true,
+            "--bezel" => {
+                let image = PathBuf::from(it.next().context("--bezel needs an image")?);
+                if !image.is_file() {
+                    bail!("--bezel: {} not found", image.display());
+                }
+                args.bezel = Some(std::path::absolute(&image)?);
+            }
             "--split-instance" => {
                 let n: u8 = it.next().context("--split-instance needs a number")?.parse().context("--split-instance")?;
                 if !(1..=split::MAX).contains(&n) {
@@ -117,7 +178,7 @@ fn parse_args() -> Result<Args> {
     }
     let mut positional = positional.into_iter();
     match positional.next() {
-        Some(c) if ["run", "input-test", "show", "prepare", "gui", "exe-index"].contains(&c.as_str()) => {
+        Some(c) if ["run", "input-test", "show", "prepare", "gui", "exe-index", "windows-runtimes"].contains(&c.as_str()) => {
             args.command = c;
             args.profile = positional.next();
         }
@@ -128,7 +189,38 @@ fn parse_args() -> Result<Args> {
     Ok(args)
 }
 
+/// Windows (a GUI-subsystem program): output to the command prompt that started the launcher,
+/// when its standard handles are not redirected (a frontend's pipes, the GUI's) already.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    unsafe {
+        let redirected = |which| {
+            let h = GetStdHandle(which);
+            !h.is_null() && h != INVALID_HANDLE_VALUE
+        };
+        if redirected(STD_ERROR_HANDLE) && redirected(STD_OUTPUT_HANDLE) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let out = CreateFileW(windows_sys::w!("CONOUT$"), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+        if out != INVALID_HANDLE_VALUE {
+            for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                if !redirected(which) {
+                    SetStdHandle(which, out);
+                }
+            }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
     if let Err(e) = real_main() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -153,14 +245,29 @@ fn real_main() -> Result<()> {
             }
             exe_index::build(&config::profiles_root(args.root.as_deref())?, &dirs)
         }
+        "windows-runtimes" => {
+            #[cfg(unix)]
+            use winruntimes::runtimes::Runtimes;
+            #[cfg(windows)]
+            use wine::runtimes::Runtimes;
+            let dir = match &args.profile {
+                Some(d) => PathBuf::from(d),
+                None => config::profiles_root(args.root.as_deref())?.join("runtimes"),
+            };
+            Runtimes::new(dir).prefill()
+        }
         "show" => {
             let p = load()?;
             println!("# {} from {:?}\n{p:#?}", p.id, p.sources);
             Ok(())
         }
+        "prepare" if cfg!(windows) => bail!("prepare: Wine prefixes are Linux only (the Windows launcher runs the games directly)"),
         "prepare" => {
             // the game's prefix, ready (created, its winetricks verbs installed)
             let p = load()?;
+            if p.system == linuxloader::SYSTEM {
+                bail!("prepare: {} is a Linux loader game, without a Wine prefix", p.id);
+            }
             let wine = wine::Wine::new(&p, false)?;
             wine.prepare_prefix()?;
             wine.apply_tricks(&p.prefix_tricks)?;
@@ -179,7 +286,8 @@ fn real_main() -> Result<()> {
         }
         _ => {
             let script = args.script.as_deref().map(script::Script::load).transpose()?;
-            let opts = RunOptions { dry_run: args.dry_run, no_input: args.no_input, headless: args.headless, instance: args.split_instance };
+            #[cfg_attr(unix, allow(unused_mut))]
+            let mut opts = RunOptions { dry_run: args.dry_run, no_input: args.no_input, headless: args.headless, debug: args.debug, no_bezel: args.no_bezel || std::env::var(NO_BEZEL_ENV).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on")), bezel: args.bezel.clone(), instance: args.split_instance, in_image: None };
             let image = Path::new(dump()?);
             // split screen: an instance of the game per player, each a launcher of its own
             if args.split_instance.is_none() && !args.dry_run {
@@ -196,7 +304,8 @@ fn real_main() -> Result<()> {
             };
             let suffix = split::suffix(args.split_instance);
             if !squashfs::is_image(image) {
-                if suffix.is_empty() {
+                // (Windows: each instance's run directory is its own, `split::apply`'s prefix)
+                if suffix.is_empty() || cfg!(windows) {
                     return run(&instance(load()?), &opts, script);
                 }
                 // a later split screen instance: the dump folder's writes of its own
@@ -211,12 +320,24 @@ fn real_main() -> Result<()> {
             let saves = load()?.path(&load()?.squashfs_saves);
             let mount = squashfs::Mount::new(image, &saves, &suffix)?;
             let profile = Profile::load(&mount.dir().to_string_lossy(), args.root.as_deref(), &args.layers)?;
+            // Windows: the game runs in the mounted image itself (a writable overlay): no run
+            // directory, no links across volumes
+            #[cfg(windows)]
+            {
+                opts.in_image = Some(mount.save_dir().to_path_buf());
+            }
             run(&instance(profile), &opts, script)
         }
     }
 }
 
 /// The process' main thread has exited (zombie state) while it is not reaped yet.
+#[cfg(windows)]
+fn main_thread_dead(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn main_thread_dead(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -228,6 +349,9 @@ fn stop_flag() -> Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     ctrlc::set_handler(move || s.store(true, Ordering::SeqCst))?;
+    // Windows: the GUI's stop request (SIGTERM's role)
+    #[cfg(windows)]
+    process::watch_stop(stop.clone());
     Ok(stop)
 }
 
@@ -278,14 +402,33 @@ fn headless_gamescope(conf: &config::GamescopeConfig) -> config::GamescopeConfig
     config::GamescopeConfig { enabled: true, bin: conf.bin.clone(), width, height, args, narrow_screen_only: false }
 }
 
-/// The X screen's size (`xrandr`'s current size), none without one.
+/// The primary screen's size.
+#[cfg(windows)]
 fn screen_size() -> Option<(u32, u32)> {
-    let out = Command::new("xrandr").arg("--current").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    // "Screen 0: minimum 8 x 8, current 1600 x 1200, maximum ..."
-    let current = text.lines().next()?.split(", ").find_map(|p| p.strip_prefix("current "))?;
-    let (w, h) = current.split_once(" x ")?;
-    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
+/// The X screen's size (`xrandr`'s current size, else the root window's size: desktops without
+/// xrandr installed, e.g. GNOME on Wayland), none without one.
+#[cfg(unix)]
+fn screen_size() -> Option<(u32, u32)> {
+    let xrandr = || {
+        let out = Command::new("xrandr").arg("--current").output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        // "Screen 0: minimum 8 x 8, current 1600 x 1200, maximum ..."
+        let current = text.lines().next()?.split(", ").find_map(|p| p.strip_prefix("current "))?;
+        let (w, h) = current.split_once(" x ")?;
+        Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    };
+    let root = || {
+        use x11rb::connection::Connection;
+        let (conn, screen) = x11rb::connect(None).ok()?;
+        let s = conn.setup().roots.get(screen)?;
+        (s.width_in_pixels > 0 && s.height_in_pixels > 0).then_some((s.width_in_pixels as u32, s.height_in_pixels as u32))
+    };
+    xrandr().or_else(root)
 }
 
 /// `arg` with `{screen_width}` / `{screen_height}` (the screen's size), `{picture_width}` /
@@ -384,9 +527,35 @@ fn gamescope(conf: &config::GamescopeConfig, cmd: Command) -> Command {
     gs
 }
 
+#[cfg(windows)]
+fn raise_open_files_limit() {}
+
+/// The game's processes killed: its process group (Linux), its job (Windows).
+fn kill_game(wine: &wine::Wine, child: &std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = wine;
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(std::process::Stdio::null()).status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = child;
+        let _ = wine.wineserver("-k");
+    }
+}
+
+/// `cmd` in a process group of its own (Linux): whatever the game leaves is killed with it.
+fn own_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    #[cfg(windows)]
+    let _ = cmd;
+}
+
 /// Open files limit of the game (wine with ntsync: a descriptor per synchronization object).
 /// Batocera starts games with 1024 (4096 hard): Crimzon Clover (DxLib) could not start its
 /// loading threads and quit. The kernel's maximum (fs.nr_open) as root, else the hard limit.
+#[cfg(unix)]
 fn raise_open_files_limit() {
     let wanted: libc::rlim_t = std::fs::read_to_string("/proc/sys/fs/nr_open")
         .ok()
@@ -414,28 +583,133 @@ fn raise_open_files_limit() {
 /// Launch options of `run` (command line).
 struct RunOptions {
     dry_run: bool,
+    /// Windows, a SquashFS image: the game runs in its mount (the payloads installed in its
+    /// overlay, `rundir::install_in_place`); the image's save folder (the install's record).
+    in_image: Option<PathBuf>,
     /// Only the input script drives the game.
     no_input: bool,
     /// The game in a headless gamescope.
     headless: bool,
+    /// Debug logs (`--debug`).
+    debug: bool,
+    /// No bezel artwork (`--no-bezel`): black around the picture.
+    no_bezel: bool,
+    /// The user's bezel image (`--bezel`), over the profile's.
+    bezel: Option<PathBuf>,
     /// Split screen: the instance this launcher runs.
     instance: Option<u8>,
 }
 
+/// `--debug`: Wine's errors and exceptions (a `WINEDEBUG` set in the shell still wins), DXVK's
+/// and vkd3d's messages, the game's `OutputDebugString` messages, all in the game's log. A
+/// profile's `env` can still set them.
+fn debug_logs(wine: &mut wine::Wine) {
+    if std::env::var_os("WINEDEBUG").is_none() {
+        wine.set_env("WINEDEBUG", "err+all,warn+seh,+loaddll");
+    }
+    wine.set_env("DXVK_LOG_LEVEL", "info");
+    wine.set_env("DXVK_LOG_PATH", "none");
+    wine.set_env("VKD3D_DEBUG", "warn");
+    wine.set_env("WAL_DEBUG_STRINGS", "1");
+    eprintln!("launcher: debug logs");
+}
+
+/// `--no-bezel` set in the launcher's environment (a frontend's global setting).
+const NO_BEZEL_ENV: &str = "WAL_NO_BEZEL";
+
+/// `--no-bezel`: the profile's bezel artwork replaced by black. `WAL_BEZEL`'s image becomes
+/// plain black strips (its window or border composition kept: the picture stays where the
+/// bezel put it), the Direct3D 9 letterbox's (`WAL_D3D9_BEZEL`, maimai's) is dropped (black
+/// bars), Type X's elevator wall off; the payloads' own artwork (`WAL_NO_BEZEL`: Bishi Bashi
+/// Channel's `bezel.png`) skipped.
+fn no_bezel(wine: &mut wine::Wine, env: &std::collections::BTreeMap<String, String>) {
+    let set = |k: &str| env.get(k).is_some_and(|v| !matches!(v.trim(), "" | "0" | "black"));
+    if set("WAL_BEZEL") {
+        wine.set_env("WAL_BEZEL", "black");
+        wine.set_env("WAL_BEZEL_FIT", "0");
+    }
+    for k in ["WAL_D3D9_BEZEL", "WAL_RINGEDGE_MAIMAI_BEZEL"] {
+        if env.contains_key(k) {
+            wine.set_env(k, "");
+        }
+    }
+    wine.set_env("WAL_TYPEX_BEZEL", "0");
+    wine.set_env(NO_BEZEL_ENV, "1");
+    eprintln!("launcher: no bezel (black)");
+}
+
+/// `--bezel <image>`: the user's image as the game's bezel, over the profile's (its opening fit
+/// off: a frontend's 16:9 frame, its opening already where the picture is): the strips around
+/// the game's window (`WAL_BEZEL`), the Direct3D 9 letterbox's (`WAL_D3D9_BEZEL`, the profiles
+/// letterboxing with `WAL_D3D9_ASPECT`).
+fn custom_bezel(wine: &mut wine::Wine, env: &std::collections::BTreeMap<String, String>, image: &Path) {
+    let path = wine.windows_path(image);
+    wine.set_env("WAL_BEZEL", &path);
+    wine.set_env("WAL_BEZEL_FIT", "0");
+    if env.contains_key("WAL_D3D9_ASPECT") || env.contains_key("WAL_D3D9_BEZEL") || env.contains_key("WAL_RINGEDGE_MAIMAI_BEZEL") {
+        wine.set_env("WAL_D3D9_BEZEL", &path);
+        if env.contains_key("WAL_RINGEDGE_MAIMAI_BEZEL") {
+            wine.set_env("WAL_RINGEDGE_MAIMAI_BEZEL", &path);
+        }
+    }
+    eprintln!("launcher: bezel {}", image.display());
+}
+
+/// The game's executable in the log: its size and MD5, and whether the executable index knows
+/// that version (another version of the dump: the profile may not fit it).
+fn log_exe_version(profile: &Profile) {
+    if profile.exe.is_empty() {
+        return;
+    }
+    // the dump file's path: Windows' own, else Wine's Z: drive (the Linux root)
+    let file = if cfg!(windows) {
+        PathBuf::from(&profile.exe)
+    } else {
+        PathBuf::from(profile.exe.strip_prefix("Z:").unwrap_or(&profile.exe).replace('\\', "/"))
+    };
+    let parts: Vec<String> = file.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let rel = parts[parts.len().saturating_sub(profile.exe_depth + 1)..].join("/");
+    match exe_index::check_file(&profile.root, &profile.id, &file, &rel) {
+        Ok(check) => {
+            eprintln!("launcher: executable {}", check.line());
+            if !check.matches() {
+                eprintln!("launcher: WARNING: this game's executable is not a version the loader was made for: it may not work");
+            }
+        }
+        Err(e) => eprintln!("launcher: executable not checked: {e:#}"),
+    }
+}
+
 fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> Result<()> {
+    // the game's log (the launcher's messages, the payload's lines)
+    let log = if opts.dry_run { None } else { logs::start(&format!("{}{}", profile.slug(), split::suffix(opts.instance))) };
+    if !opts.dry_run {
+        log_exe_version(profile);
+        screens::log();
+    }
+    // a Linux loader game: no Wine
+    if profile.system == linuxloader::SYSTEM {
+        if opts.bezel.is_some() || opts.no_bezel {
+            eprintln!("launcher: --bezel / --no-bezel: not for Linux loader games");
+        }
+        return linuxloader::run(profile, opts, script);
+    }
     let border = sinden::select(profile)?;
     let dry_run = opts.dry_run;
+    if cfg!(windows) && opts.headless {
+        bail!("--headless needs gamescope: Linux only");
+    }
     raise_open_files_limit();
     if profile.exe.is_empty() {
         bail!("{}: launch a game from its dump (directory or <gameid>.windowsloader file)\n{USAGE}", profile.id);
     }
     let system = systems::by_name(&profile.system)?;
     let mut wine = wine::Wine::new(profile, dry_run)?;
+    if opts.debug {
+        debug_logs(&mut wine);
+    }
 
     let exe = wine.unix_path(&profile.exe)?;
-    if !exe.is_file() {
-        bail!("game executable not found: {} ({})", profile.exe, exe.display());
-    }
     let game_dir = exe.parent().context("executable without directory")?;
     let exe_name = exe.file_name().context("executable without name")?;
     let mut game_root = game_dir;
@@ -444,6 +718,18 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     }
     // path of the executable folder inside the game root
     let exe_subdir = game_dir.strip_prefix(game_root)?;
+    // the executable's file: the dump's, else a profile file installed in its place (a player
+    // the dump lacks: Frost Island's wal-virtools.exe)
+    let exe = if exe.is_file() {
+        exe.clone()
+    } else {
+        let rel = exe_subdir.join(exe_name).to_string_lossy().replace('\\', "/");
+        match profile.files.get(&rel).map(|src| (src.strip_prefix("{payloads}"), src)) {
+            Some((Ok(file), _)) => profile.path(&profile.payloads_dir).join(file),
+            Some((_, src)) => profile.path(src),
+            None => bail!("game executable not found: {} ({})", profile.exe, exe.display()),
+        }
+    };
 
     let payload_dir = profile.path(&profile.payloads_dir);
     let system_payloads = match system.payloads64() {
@@ -470,8 +756,9 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     } else if rundir::is_pe64(&exe) {
         None
     } else if !profile.payload_install.is_empty() {
-        // the game imports the payload under the profile's names
-        None
+        // the game imports the payload under the profile's names; on native Windows, with
+        // registry files, the payload from the start too (see `loads_payload_at_start`)
+        loads_payload_at_start(cfg!(windows), !profile.registry.is_empty()).then(|| payloads.first().map(|(_, at)| *at)).flatten()
     } else {
         system.loader()
     };
@@ -517,11 +804,18 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     }
     // profile files are installed like the payloads: copied in place of the game's file
     for (name, src) in &profile.files {
+        if native_windows_skips(&src.to_string_lossy().replace('\\', "/"), game_root.join(name).is_file(), cfg!(windows)) {
+            eprintln!("launcher: {name} from the runner not installed: the dump's or Windows' own");
+            continue;
+        }
         let src = match (src.strip_prefix("{dump}"), src.strip_prefix("{payloads}"), src.strip_prefix("{runner}")) {
             (Ok(rel), _, _) => game_root.join(rel),
             // a program built with the payloads (a dongle-wrapped executable's replacement)
             (_, Ok(file), _) => payload_dir.join(file),
-            // a component the wine runner ships (gxvk's Glide DLLs)
+            // a component the wine runner ships (gxvk's Glide DLLs, downloaded when it does not)
+            #[cfg(unix)]
+            (_, _, Ok(rel)) => wine::runner::component_file(profile, &wine.runner, rel, dry_run)?,
+            #[cfg(windows)]
             (_, _, Ok(rel)) => wine.runner.join(rel),
             _ => profile.path(src),
         };
@@ -558,31 +852,50 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     };
     let reshade: &[String] = if use_reshade { &profile.reshade_files } else { &[] };
     wine.setup_d3d(profile.dxvk, reshade)?;
-    wine.setup_ddraw(profile.graphics)?;
+    #[cfg(windows)]
+    wine.set_windows_dxvk(profile.dxvk && profile.windows_dxvk);
+    // Windows: the dump's own DLLs first. A DirectDraw game takes the ddraw.dll its dump ships
+    // (dgVoodoo: Direct3D 11, scaled and borderless; DDrawCompat), not Windows' DirectDraw (no
+    // scaling, its mode changes refused; Dragon Dance drew to a surface nothing showed). The
+    // runner never has d7vk on Windows. A profile's `hide: [ddraw.dll]` still keeps it out.
+    let own_ddraw = cfg!(windows)
+        && matches!(profile.graphics, Graphics::Wine | Graphics::D7vk)
+        && !profile.hidden().any(|h| h.eq_ignore_ascii_case("ddraw.dll"))
+        && rundir::ships_ddraw(game_dir);
+    let graphics = if own_ddraw {
+        eprintln!("launcher: the game's own ddraw.dll for DirectDraw (Windows)");
+        Graphics::Dgvoodoo
+    } else {
+        profile.graphics
+    };
+    wine.setup_ddraw(graphics)?;
+    // Windows: DXVK / d7vk next to the executable (Linux: in the prefix)
+    wine.scan_imports(&exe);
+    payloads.extend(wine.local_dlls(rundir::is_pe64(&exe)).into_iter().map(|(p, n)| (p, exe_relative(n, &exe_subdir))));
 
-    let mut hide: Vec<String> = profile.hide.clone();
+    let mut hide: Vec<String> = profile.hidden().cloned().collect();
     if !use_reshade {
         hide.extend(profile.reshade_files.iter().cloned());
     }
     hide.extend(system.hidden().iter().map(|s| s.to_string()));
-    if matches!(profile.graphics, Graphics::Wine | Graphics::D7vk) {
+    if matches!(graphics, Graphics::Wine | Graphics::D7vk) {
         // dgVoodoo shipped with the game would take precedence
         hide.extend(["ddraw.dll".into(), "d3dimm.dll".into()]);
     }
     // (a later split screen instance: its own)
-    let run_dir = wine.prefix.join("drive_c/wal").join(system.name()).join(profile.slug() + &split::suffix(opts.instance));
-    // payload names: next to the executable, or a path from the game root ("dir/file.dll")
+    let in_image = opts.in_image.as_deref();
+    let run_dir = match in_image {
+        Some(_) => game_root.to_path_buf(),
+        None => wine.prefix.join("drive_c/wal").join(system.name()).join(profile.slug() + &split::suffix(opts.instance)),
+    };
+    // payload names: next to the executable, or a path from the game root ("dir/file.dll",
+    // "./file.dll")
     let payload_refs: Vec<(&Path, PathBuf)> = payloads
         .iter()
-        .map(|(p, n)| {
-            let at = if n.contains(['/', '\\']) {
-                n.split(['/', '\\']).filter(|c| !c.is_empty()).collect()
-            } else {
-                exe_subdir.join(n)
-            };
-            (p.as_path(), at)
-        })
+        .map(|(p, n)| (p.as_path(), payload_at(n, &exe_subdir)))
         .collect();
+    // files the run directory could not hold (Windows: another volume, no Developer Mode)
+    let mut skipped: rundir::Skipped = Vec::new();
     if !dry_run {
         for dir in system.data_dirs() {
             rundir::migrate_data_dir(game_dir, dir)?;
@@ -605,30 +918,86 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
         }
         // folders on the way to the executable and to the payloads are real directories, the
         // rest are links
-        rundir::build_tree(&run_dir, game_root, &hide, &[exe_subdir.to_path_buf()], &payload_refs)?;
+        let record = in_image.map(|save| save.join(rundir::IN_PLACE_RECORD));
+        match &record {
+            Some(record) => {
+                // the folders holding the executable and the payloads: where files are hidden
+                let mut levels: Vec<PathBuf> = exe_subdir.ancestors().map(Path::to_path_buf).collect();
+                levels.extend(payload_refs.iter().filter_map(|(_, p)| p.parent().map(Path::to_path_buf)));
+                levels.sort();
+                levels.dedup();
+                rundir::install_in_place(game_root, &hide, &levels, &payload_refs, record)?;
+            }
+            None => skipped = rundir::build_tree(&run_dir, game_root, &hide, &[exe_subdir.to_path_buf()], &payload_refs)?,
+        }
+        // a patched executable: the run directory's copy, or the image's file patched in place
+        // (its original back at the next mount)
+        let patched = |rel: &Path| record.as_ref().map_or(Ok(()), |r| rundir::record_in_place(r, rel));
         if profile.exe_fixed_base {
             rundir::copy_fixed_base(&exe, &run_dir.join(exe_subdir).join(exe_name))?;
-        } else if profile.large_address_aware {
-            rundir::copy_large_address_aware(&exe, &run_dir.join(exe_subdir).join(exe_name))?;
+            patched(&exe_subdir.join(exe_name))?;
+        } else if profile.large_address_aware || (profile.dep_off && cfg!(windows)) {
+            let dep_off = profile.dep_off && cfg!(windows);
+            rundir::copy_with_pe_flags(&exe, &run_dir.join(exe_subdir).join(exe_name), profile.large_address_aware, dep_off)?;
+            if dep_off {
+                eprintln!("launcher: {} without NX_COMPAT (no Data Execution Prevention)", exe_name.to_string_lossy());
+            }
+            patched(&exe_subdir.join(exe_name))?;
+        }
+        // Windows: the game's dgVoodoo on another output API (Justice League: on Direct3D 11
+        // Windows removed its device as the main menu loaded)
+        if let Some(api) = profile.windows_dgvoodoo_output.as_deref().filter(|_| cfg!(windows)) {
+            let rel = exe_subdir.join("dgVoodoo.conf");
+            let conf = game_root.join(&rel);
+            if conf.is_file() && rundir::copy_dgvoodoo_output(&conf, &run_dir.join(&rel), api)? {
+                eprintln!("launcher: dgVoodoo output {api} (Windows)");
+                patched(&rel)?;
+            }
         }
         for (file, sections) in &profile.readonly_sections {
             let src = game_root.join(file);
-            let copied = (profile.exe_fixed_base || profile.large_address_aware) && src == exe;
+            let copied = (profile.exe_fixed_base || profile.large_address_aware || (profile.dep_off && cfg!(windows))) && src == exe;
             rundir::readonly_sections(&src, &run_dir.join(file), sections, copied)?;
+            patched(Path::new(file))?;
         }
     }
     wine.map_c_folders(&profile.c_folders, &run_dir, game_root)?;
     wine.map_run_drives(&profile.run_drives, &run_dir)?;
     wine.link_game_fonts(&profile.fonts, game_root)?;
+    #[cfg(windows)]
+    wine.alias_linux_run_dir(&profile.id, &run_dir);
     wine.import_registry(&profile.registry.iter().map(|f| profile.path(f)).collect::<Vec<_>>())?;
     let run_exe_dir = run_dir.join(exe_subdir);
 
     wine.set_env(env::PORT, &profile.port.to_string());
     wine.set_env(env::GAME_ID, profile.id.rsplit('/').next().unwrap_or(&profile.id));
-    wine.set_env(env::LOG, &wine.windows_path(&run_dir.join(format!("wal-{}.log", system.name()))));
+    // the game's log (the payload appends to it, the launcher wrote there first), else (no logs
+    // folder) the run directory's (a game run in its image: the image's save folder, not its
+    // overlay)
+    let log = match log {
+        Some(log) => {
+            wine.set_env("WAL_LOG_APPEND", "1");
+            log
+        }
+        None => in_image.unwrap_or(&run_dir).join(format!("wal-{}.log", system.name())),
+    };
+    wine.set_env(env::LOG, &wine.windows_path(&log));
+    // native Windows: the cabinet's Windows folder of the ini files named alone (Wine: the
+    // prefix's, writable)
+    #[cfg(windows)]
+    wine.set_env(env::WINDOWS_DIR, &wine.windows_path(&run_dir.join("WINDOWS")));
     let drives = wine.drive_redirects(&profile.drives, game_root, &profile.run_drives, &run_dir);
     if !drives.is_empty() {
         wine.set_env(env::DRIVES, &drives);
+    }
+    if !skipped.is_empty() {
+        eprintln!("launcher: {} large file(s) not linked (another drive, no Developer Mode): opened in the dump by the payload", skipped.len());
+        let map: Vec<String> = skipped.iter().map(|(run, dump)| format!("{}={}", wine.windows_path(run), wine.windows_path(dump))).collect();
+        wine.set_env(env::RUN_FALLBACK, &map.join("|"));
+    }
+    let dirs = wine.dir_redirects(&profile.c_folders, &run_dir);
+    if !dirs.is_empty() {
+        wine.set_env(env::DIRS, &dirs);
     }
     if !profile.native_map.is_empty() {
         let map: Vec<String> = profile.native_map.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -655,7 +1024,7 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     // gamescope's screen)
     let real_screen = screen_size();
     // the profile's gamescope: with `narrow_screen_only`, on a screen narrower than its size
-    let use_gamescope = profile.gamescope.enabled
+    let use_gamescope = cfg!(unix) && profile.gamescope.enabled
         && (!profile.gamescope.narrow_screen_only
             || real_screen.is_some_and(|(w, h)| profile.gamescope.width > 0 && w * profile.gamescope.height < profile.gamescope.width * h));
     if profile.gamescope.narrow_screen_only && !opts.headless {
@@ -673,7 +1042,38 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     for (k, v) in &profile.env {
         wine.set_env(k, &screen_placeholders(v, screen, &profile.env));
     }
+    if let Some(image) = &opts.bezel {
+        custom_bezel(&mut wine, &profile.env, image);
+    } else if opts.no_bezel {
+        no_bezel(&mut wine, &profile.env);
+    }
+    // native Windows: no gamescope, the payload's window takes its place (see
+    // `gamescope_window`)
+    if cfg!(windows)
+        && profile.gamescope.enabled
+        && let Some((size, aspect)) = gamescope_window(profile.env.get("WAL_WINDOW_SIZE").map(String::as_str), (profile.gamescope.width, profile.gamescope.height))
+    {
+        wine.set_env("WAL_WINDOW_SIZE", size);
+        if !profile.env.contains_key("WAL_D3D9_ASPECT") {
+            wine.set_env("WAL_D3D9_ASPECT", &aspect);
+        }
+        eprintln!("launcher: gamescope's {}x{} screen as a {aspect} window over the screen", profile.gamescope.width, profile.gamescope.height);
+    }
+    // native Windows: a portrait gamescope screen is the game's desktop, fitted on the screen
+    if cfg!(windows) && profile.gamescope.enabled {
+        for (k, v) in portrait_gamescope((profile.gamescope.width, profile.gamescope.height)) {
+            if !profile.env.contains_key(k) {
+                wine.set_env(k, &v);
+            }
+        }
+    }
 
+    // Linux: the shader chain draws at the window's size, a 640x480 fullscreen device's window
+    // was stretched by gamescope outside the game (KOF '98 UM: the CRT ran 1:1): the window made a
+    // borderless one over the screen, as on native Windows (`win/host.rs`)
+    if !cfg!(windows) && config::shader_on(&profile.env) && !profile.env.contains_key("WAL_D3D_BORDERLESS") {
+        wine.set_env("WAL_D3D_BORDERLESS", "1");
+    }
     wine.set_env("WAL_SINDEN_BORDER", if border.is_some() { "1" } else { "0" });
     if let Some(border) = border {
         // Physical geometry is shared with the renderer even if a game changes its mode.
@@ -706,21 +1106,28 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
         // from the game's folder, as the cabinets' start scripts: the profiles' relative paths
         // (amdaemon's configuration files) are from there
         cmd.args(args).current_dir(&run_exe_dir);
+        // the runtimes it imports itself, of its architecture (Windows)
+        let program = run_exe_dir.join(exe);
+        if let Some(path) = wine.program_path(&program, rundir::is_pe64(&program)) {
+            cmd.env("PATH", path);
+        }
         Some(cmd)
     };
     // the game command with these arguments; `relaunched`: started again at the payload's
     // request (WAL_RELAUNCH=1)
     // `exe`: another executable of the game directory (a relaunch to the test menu program)
     let game_command = |args: &[String], relaunched: bool, exe: Option<&str>| {
-        let args = screen_args(args);
+        let args = wine.game_args(&screen_args(args));
         let args = args.as_slice();
         let game_exe = exe.map_or_else(|| game_exe.clone(), |e| wine.windows_path(&run_exe_dir.join(e)));
         let mut cmd = match loader.or(exe.and(program_loader)) {
             // wal-loader <payload> <game> [args]: payload loaded before the game entry point
             Some(payload) => {
                 let mut cmd = wine.command(wine.windows_path(&run_exe_dir.join("wal-loader.exe")));
-                // a payload path from the game root ("dir/file.dll"), else next to the executable
-                let at = if payload.contains(['/', '\\']) { run_dir.join(payload) } else { run_exe_dir.join(payload) };
+                // where the payload was installed (`payload_at`), not a game file left under
+                // that name (Need for Speed Carbon: the cabinet's GvrIO.dll loaded as the
+                // payload, the game's import then that one)
+                let at = run_dir.join(payload_at(payload, &exe_subdir));
                 cmd.arg(wine.windows_path(&at)).arg(&game_exe);
                 cmd
             }
@@ -755,7 +1162,7 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
         }
         // own process group: whatever the game leaves (gamescope's reaper and its children) is
         // killed with it at the end
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        own_group(&mut cmd);
         cmd
     };
     let mut cmd = game_command(&profile.args, false, None);
@@ -776,22 +1183,29 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     let stop = stop_flag()?;
     let server = server::Server::start(profile.port)?;
     // network outputs (MAMEHooker, BackForceFeeder): the game's lamps, recoil and force
-    let net_outputs = profile.env.get(net_outputs::ENV).is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")).then(|| {
-        let port = profile.env.get(net_outputs::PORT_ENV).and_then(|p| p.trim().parse().ok()).unwrap_or(8000);
-        let name = profile.env.get(net_outputs::NAME_ENV).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| profile.slug());
-        net_outputs::NetOutputs::start(&name, port)
-    }).flatten();
+    let net_outputs = start_net_outputs(profile);
     let mut hub = input::Hub::new(profile)?;
     hub.border = border.map(|b| (b, [screen.0, screen.1]));
     for helper in &profile.pre_launch {
         let helper_path = run_exe_dir.join(helper);
         let helper_path = wine.windows_path(&helper_path);
         eprintln!("launcher: running pre-launch helper {helper}");
-        let status = wine
-            .command(&helper_path)
-            .current_dir(&run_exe_dir)
-            .status()
-            .with_context(|| format!("running pre-launch helper {helper}"))?;
+        // native Windows: with the game's payload (the cabinet's drives and folders, Mario Kart
+        // Arcade GP DX's PreprocessAmAuth.exe writing WritableConfig.ini in the Windows folder)
+        // and the runtimes it imports, as a background program; Wine: the prefix is the cabinet
+        let cmd = if cfg!(windows) { background_command(helper) } else { None };
+        let mut cmd = helper_command(cmd.unwrap_or_else(|| wine.command(&helper_path)), &run_exe_dir);
+        // native Windows: its output in the launcher's log (Wine: printed as it goes, a pipe
+        // read to its end would wait for the wineserver it starts)
+        let status = if cfg!(windows) {
+            let out = cmd.output().with_context(|| format!("running pre-launch helper {helper}"))?;
+            for line in helper_lines(&out.stdout).chain(helper_lines(&out.stderr)) {
+                eprintln!("{helper}: {line}");
+            }
+            out.status
+        } else {
+            cmd.status().with_context(|| format!("running pre-launch helper {helper}"))?
+        };
         if !status.success() {
             bail!("pre-launch helper {helper} failed: {status}");
         }
@@ -801,9 +1215,10 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
     // started inside the game's gamescope instead)
     if !opts.headless && !use_gamescope {
         for mut cmd in profile.background.iter().filter_map(|p| background_command(p)) {
-            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            own_group(&mut cmd);
             eprintln!("launcher: starting background program {:?}", cmd.get_program());
-            cmd.spawn().with_context(|| format!("starting background program {:?}", cmd.get_program()))?;
+            let child = cmd.spawn().with_context(|| format!("starting background program {:?}", cmd.get_program()))?;
+            wine.adopt(&child);
         }
     }
     if !profile.background.is_empty() && !opts.headless && !use_gamescope {
@@ -822,129 +1237,245 @@ fn run(profile: &Profile, opts: &RunOptions, script: Option<script::Script>) -> 
         eprintln!("launcher: {count} lightgun(s) (WAL_GUN_COUNT)");
         cmd.env("WAL_GUN_COUNT", count.to_string());
     }
-    let mut child = cmd.spawn().context("starting wine")?;
-    // its window to the front (a frontend keeping the focus hid it)
-    let mut focus = if opts.headless || opts.instance.is_some() { None } else { focus::Focus::new(child.id()) };
-
-    let mut last = InputFrame::default();
-    let mut last_sent = Instant::now();
-    // the touch surface's fingers (`input.touch`)
-    let touches = (profile.input.touch && !opts.no_input).then(touch::start);
-    let mut last_touches: Vec<(u16, u16)> = Vec::new();
-    let mut killing = false;
-    // when the exit was asked, until the game's process group is killed itself
-    let mut kill_asked: Option<Instant> = None;
-    let mut last_check = Instant::now();
-    let status = loop {
-        hub.poll(Duration::from_millis(4));
-        if let Some(f) = &mut focus {
-            f.poll();
-        }
-        let mut frame = if opts.no_input { InputFrame::default() } else { hub.frame() };
-        if opts.no_input {
-            hub.exit_requested = false;
-        }
-        if let Some(script) = &script {
-            for (p, stick) in frame.players.iter_mut().enumerate() {
-                script.apply(p, stick);
-            }
-        }
-        // split screen: this instance's player
-        let frame = split::player_frame(frame, opts.instance);
-        // force feedback outputs of the game, to the players' devices
-        for o in server.outputs() {
-            if let Some(n) = &net_outputs {
-                n.output(&o);
-            }
-            hub.output(split::player_output(o, opts.instance));
-        }
-        for (name, value) in server.named_outputs() {
-            if let Some(n) = &net_outputs {
-                n.set(&name, value);
-            }
-        }
-        // on change, plus a periodic refresh
-        if frame != last || last_sent.elapsed() > Duration::from_millis(100) {
-            server.broadcast(&frame);
-            last = frame;
-            last_sent = Instant::now();
-            if touches.is_some() {
-                server.broadcast_touch(&last_touches);
-            }
-        }
-        if let Some(t) = &touches {
-            let points = t.get();
-            if points != last_touches {
-                server.broadcast_touch(&points);
-                last_touches = points;
-            }
-        }
-        if (hub.exit_requested || stop.load(Ordering::SeqCst)) && !killing {
-            eprintln!("launcher: stopping the game");
-            killing = true;
-            kill_asked = Some(Instant::now());
+    // no "ms-gamingoverlay" window over the game (restored when the run ends)
+    #[cfg(windows)]
+    let _gamebar = gamebar::GameBarOff::new();
+    // the display not blanked by its idle timeout during the game
+    #[cfg(windows)]
+    let _awake = awake::Awake::new();
+    let child = cmd.spawn().context("starting the game")?;
+    let host = session::Host {
+        stop: Box::new(|_| {
             let _ = wine.wineserver("-k");
-        }
-        // the game still there: `wineserver -k` found another server (the prefix extracted
-        // again while the game ran: the server folder is named after the prefix directory's
-        // inode, the game's server stayed in the old one)
-        if kill_asked.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
-            eprintln!("launcher: the game still runs 5 s after wineserver -k: its processes killed");
-            kill_asked = None;
-            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(std::process::Stdio::null()).status();
-        }
-        if let Some(status) = child.try_wait()? {
-            // a game ending to be started again with other arguments (The Swarm: each stage
-            // is a run of the game)
-            if let Some(args) = server.take_relaunch().filter(|_| !killing) {
-                eprintln!("launcher: game exited ({status}), started again: {args}");
-                let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(std::process::Stdio::null()).status();
-                // `exe=<file> [cwd=<dir>] args`: that executable of the game directory, with only
-                // these arguments (the test menu program), run from that folder of the game
-                // directory (its batch file's pushd: Virtua Fighter eSports' vf5fs\vfes.exe);
-                // otherwise the game with its own plus these
-                let words: Vec<&str> = args.split(' ').filter(|a| !a.is_empty()).collect();
-                let (exe, cwd, args): (Option<&str>, Option<&str>, Vec<String>) = match words.first().and_then(|w| w.strip_prefix("exe=")) {
-                    Some(exe) => {
-                        let cwd = words.get(1).and_then(|w| w.strip_prefix("cwd="));
-                        (Some(exe), cwd, words[1 + cwd.is_some() as usize..].iter().map(|a| a.to_string()).collect())
-                    }
-                    None => (None, None, profile.args.iter().cloned().chain(words.iter().map(|a| a.to_string())).collect()),
-                };
-                let mut cmd = game_command(&args, true, exe);
-                if let Some(cwd) = cwd {
-                    cmd.current_dir(run_exe_dir.join(cwd));
+        }),
+        kill: Box::new(|child| kill_game(&wine, child)),
+        adopt: Box::new(|child| wine.adopt(child)),
+        // `exe=<file> [cwd=<dir>] args`: that executable of the game directory, with only these
+        // arguments (the test menu program), run from that folder of the game directory (its
+        // batch file's pushd: Virtua Fighter eSports' vf5fs\vfes.exe); otherwise the game with
+        // its own plus these
+        relaunch: Some(Box::new(|args: &str| {
+            let words: Vec<&str> = args.split(' ').filter(|a| !a.is_empty()).collect();
+            let (exe, cwd, args): (Option<&str>, Option<&str>, Vec<String>) = match words.first().and_then(|w| w.strip_prefix("exe=")) {
+                Some(exe) => {
+                    let cwd = words.get(1).and_then(|w| w.strip_prefix("cwd="));
+                    (Some(exe), cwd, words[1 + cwd.is_some() as usize..].iter().map(|a| a.to_string()).collect())
                 }
-                child = cmd.spawn().context("starting wine")?;
-                focus = if opts.headless || opts.instance.is_some() { None } else { focus::Focus::new(child.id()) };
-                continue;
+                None => (None, None, profile.args.iter().cloned().chain(words.iter().map(|a| a.to_string())).collect()),
+            };
+            let mut cmd = game_command(&args, true, exe);
+            if let Some(cwd) = cwd {
+                cmd.current_dir(run_exe_dir.join(cwd));
             }
-            break status;
-        }
-        // a crash (e.g. a stack overflow under WoW64) can end the game's main thread only:
-        // the process stays a zombie leader with live threads, never reaped
-        if !killing && last_check.elapsed() > Duration::from_millis(500) {
-            last_check = Instant::now();
-            if main_thread_dead(child.id()) && server.relaunch_pending() {
-                // the game ending to start the next program (a Unity game's main thread ends
-                // first: Goonya Fighter's test menu): its leftover threads killed, the relaunch
-                // follows
-                eprintln!("launcher: the game's main thread is gone (relaunch asked): ending it");
-                let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(std::process::Stdio::null()).status();
-            } else if main_thread_dead(child.id()) {
-                eprintln!("launcher: the game's main thread is gone (crash): stopping the game");
-                killing = true;
-                let _ = wine.wineserver("-k");
-                let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(std::process::Stdio::null()).status();
-            }
-        }
+            Ok(cmd.spawn()?)
+        })),
+        quit_first: true,
     };
-    eprintln!("launcher: game exited ({status})");
-    if let Some(n) = &net_outputs {
-        n.stop();
-    }
-    // leftover processes of the game (helpers, services)
-    let _ = wine.wineserver("-k");
-    let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(std::process::Stdio::null()).status();
+    let s = session::Session {
+        opts,
+        server: &server,
+        hub: &mut hub,
+        net_outputs: net_outputs.as_ref(),
+        script: script.as_ref(),
+        stop: &stop,
+        touch: profile.input.touch,
+    };
+    session::drive(s, &host, child)?;
     Ok(())
+}
+
+/// The network outputs (MAMEHooker, BackForceFeeder) when the profile turns them on.
+fn start_net_outputs(profile: &Profile) -> Option<net_outputs::NetOutputs> {
+    profile.env.get(net_outputs::ENV).is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")).then(|| {
+        let port = profile.env.get(net_outputs::PORT_ENV).and_then(|p| p.trim().parse().ok()).unwrap_or(8000);
+        let name = profile.env.get(net_outputs::NAME_ENV).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| profile.slug());
+        net_outputs::NetOutputs::start(&name, port)
+    })?
+}
+
+/// Whether a 32-bit game whose payload is one of its own DLLs (`payload_install`) gets it from
+/// its start too, through wal-loader: on native Windows with registry files, whose HKLM keys are
+/// in the payload's registry redirect (HKCU), which the game's first reads have to go through
+/// (Need for Speed Underground's .NET shell read its data engine's key before loading
+/// GVRInputRaw.dll, found nothing in the PC's HKLM, and quit: a NullReferenceException at
+/// `RegistryKey.Close`). Under Wine the keys are in the prefix's own HKLM.
+/// Native Windows: a profile window of its gamescope's size (`WAL_WINDOW_SIZE: 640x480`, the
+/// game's picture gamescope fitted to the screen) made the `aspect` window of that ratio,
+/// centered over the screen; `None` for any other window size. Beach Head 2000 / 2002 / 2003's
+/// frontends were a 640x480 window in the screen's corner.
+fn gamescope_window(window: Option<&str>, gamescope: (u32, u32)) -> Option<(&'static str, String)> {
+    let (w, h) = window?.trim().split_once('x')?;
+    let size: (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    if size != gamescope || size.0 == 0 || size.1 == 0 {
+        return None;
+    }
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let g = gcd(size.0, size.1);
+    Some(("aspect", format!("{}:{}", size.0 / g, size.1 / g)))
+}
+
+#[cfg(test)]
+mod gamescope_window_tests {
+    #[test]
+    fn gamescope_sized_windows_fitted() {
+        assert_eq!(super::gamescope_window(Some("640x480"), (640, 480)), Some(("aspect", "4:3".into())));
+        assert_eq!(super::gamescope_window(Some("1280x720"), (1280, 720)), Some(("aspect", "16:9".into())));
+        assert_eq!(super::gamescope_window(Some("screen"), (640, 480)), None);
+        assert_eq!(super::gamescope_window(Some("800x600"), (640, 480)), None);
+        assert_eq!(super::gamescope_window(None, (640, 480)), None);
+    }
+}
+
+/// Native Windows: the settings standing for a portrait gamescope screen (`<w>x<h>`, taller than
+/// wide), none for another. The game sees a `<w>x<h>` desktop (its window's client size in those
+/// units too), its window is the centered rectangle of that ratio, black beside it, and its OpenGL
+/// viewports of that size are fitted into it. Cut The Rope (MonoGame / OpenTK, 1080x1920 full
+/// screen) laid its portrait picture out in a 1920x1080 window: its top in the left part.
+fn portrait_gamescope((w, h): (u32, u32)) -> Vec<(&'static str, String)> {
+    if w == 0 || h <= w {
+        return Vec::new();
+    }
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let g = gcd(w, h);
+    vec![
+        ("WAL_DESKTOP_SIZE", format!("{w}x{h}")),
+        ("WAL_DESKTOP_CLIENT", "1".into()),
+        ("WAL_WINDOW_SIZE", "aspect".into()),
+        ("WAL_D3D9_ASPECT", format!("{}:{}", w / g, h / g)),
+        ("WAL_GL_SIZE", format!("{w}x{h}")),
+    ]
+}
+
+#[cfg(test)]
+mod portrait_gamescope_tests {
+    #[test]
+    fn portrait_screens_only() {
+        let env = super::portrait_gamescope((1080, 1920));
+        assert!(env.contains(&("WAL_DESKTOP_SIZE", "1080x1920".into())));
+        assert!(env.contains(&("WAL_D3D9_ASPECT", "9:16".into())));
+        assert!(env.contains(&("WAL_WINDOW_SIZE", "aspect".into())));
+        assert!(super::portrait_gamescope((1920, 1080)).is_empty());
+        assert!(super::portrait_gamescope((0, 0)).is_empty());
+    }
+}
+
+/// A payload or profile file name's path from the game root: next to the executable
+/// (`file.dll`), or a path from the game root (`dir/file.dll`, `./file.dll`: the root itself).
+/// Twisted's and Need for Speed Carbon's races (`NSR_S1.exe`, in the root) need `./GvrIO.dll`,
+/// `./OpenAL32.dll` there, not next to the frontend (`_Cabinet/Shell/bin/AMPlayer.exe`): put
+/// there, the race did not start ("OpenAL32.dll not found").
+fn payload_at(name: &str, exe_subdir: &Path) -> PathBuf {
+    if name.contains(['/', '\\']) {
+        name.split(['/', '\\']).filter(|c| !c.is_empty() && *c != ".").collect()
+    } else {
+        exe_subdir.join(name)
+    }
+}
+
+/// A name relative to the executable's folder (`local_dlls`: Windows' private assemblies
+/// `Microsoft.VC90.MFC/mfc90.dll`, DXVK's DLLs) as a `payload_at` name.
+fn exe_relative(name: &str, exe_subdir: &Path) -> &'static str {
+    if exe_subdir.as_os_str().is_empty() || !name.contains(['/', '\\']) {
+        // plain names are next to the executable already; a path then is one from the root
+        return Box::leak(name.to_string().into_boxed_str());
+    }
+    let joined = exe_subdir.join(name).to_string_lossy().replace('\\', "/");
+    Box::leak(joined.into_boxed_str())
+}
+
+#[cfg(test)]
+mod payload_at_tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn dot_paths_from_the_root() {
+        let sub = Path::new("_Cabinet/Shell/bin");
+        assert_eq!(super::payload_at("./GvrIO.dll", sub), PathBuf::from("GvrIO.dll"));
+        assert_eq!(super::payload_at("GvrIO.dll", sub), PathBuf::from("_Cabinet/Shell/bin/GvrIO.dll"));
+        assert_eq!(super::payload_at("_Cabinet/Hercules/USBIOExtreme.dll", sub), PathBuf::from("_Cabinet/Hercules/USBIOExtreme.dll"));
+        assert_eq!(super::payload_at("./x64/a.dll", sub), PathBuf::from("x64/a.dll"));
+    }
+
+    #[test]
+    fn executable_relative_names() {
+        let sub = Path::new("bin");
+        let at = |n| super::payload_at(super::exe_relative(n, sub), sub);
+        assert_eq!(at("Microsoft.VC90.MFC/mfc90.dll"), PathBuf::from("bin/Microsoft.VC90.MFC/mfc90.dll"));
+        assert_eq!(at("d3d9.dll"), PathBuf::from("bin/d3d9.dll"));
+        let root = Path::new("");
+        assert_eq!(super::payload_at(super::exe_relative("Microsoft.VC90.MFC/mfc90.dll", root), root), PathBuf::from("Microsoft.VC90.MFC/mfc90.dll"));
+    }
+}
+
+fn loads_payload_at_start(windows: bool, registry: bool) -> bool {
+    windows && registry
+}
+
+#[cfg(test)]
+mod payload_at_start_tests {
+    #[test]
+    fn windows_registry_games_only() {
+        assert!(super::loads_payload_at_start(true, true));
+        assert!(!super::loads_payload_at_start(true, false));
+        assert!(!super::loads_payload_at_start(false, true));
+        assert!(!super::loads_payload_at_start(false, false));
+    }
+}
+
+/// A profile file not installed on native Windows: the runner's vkd3d-proton (Hydro Thunder's
+/// d3d12.dll), Windows has its own Direct3D 12; another runner component the dump has a file of
+/// that name for (Xtom 3D's dgVoodoo Glide2x.dll, not gxvk's): the dump's DLLs win there.
+fn native_windows_skips(src: &str, in_dump: bool, windows: bool) -> bool {
+    windows && src.strip_prefix("{runner}").is_some_and(|rel| rel.contains("/vkd3d-proton/") || in_dump)
+}
+
+#[cfg(test)]
+mod native_windows_file_tests {
+    #[test]
+    fn vkd3d_skipped_on_windows_only() {
+        let d3d12 = "{runner}/lib/wine/vkd3d-proton/i386-windows/d3d12.dll";
+        assert!(super::native_windows_skips(d3d12, false, true));
+        assert!(!super::native_windows_skips(d3d12, false, false));
+        let glide = "{runner}/lib/wine/gxvk/i386-windows/glide2x.dll";
+        assert!(!super::native_windows_skips(glide, false, true));
+        assert!(super::native_windows_skips(glide, true, true));
+        assert!(!super::native_windows_skips(glide, true, false));
+        assert!(!super::native_windows_skips("files/vcthunder/vcthunder.ini", true, true));
+    }
+}
+
+/// A pre-launch helper's command: from the game's folder, without input (its output logged) (Mario Kart Arcade GP
+/// DX's PreprocessAmAuth.exe waits for a key after its messages, `getchar`: forever on native
+/// Windows with the launcher's open stdin).
+fn helper_command(mut cmd: Command, dir: &Path) -> Command {
+    cmd.current_dir(dir).stdin(std::process::Stdio::null());
+    cmd
+}
+
+/// A helper's printed lines, the empty ones left out.
+fn helper_lines(out: &[u8]) -> impl Iterator<Item = String> + '_ {
+    out.split(|&b| b == b'\n').map(|l| String::from_utf8_lossy(l).trim().to_string()).filter(|l| !l.is_empty())
+}
+
+#[cfg(test)]
+mod helper_lines_tests {
+    #[test]
+    fn printed_lines() {
+        let lines: Vec<String> = super::helper_lines(b"Checking....\r\n\r\nNG!\r\n").collect();
+        assert_eq!(lines, ["Checking....", "NG!"]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod helper_command_tests {
+    #[test]
+    fn a_helper_reading_its_input_ends() {
+        let dir = std::env::temp_dir();
+        let out = super::helper_command(std::process::Command::new("cat"), &dir).output().unwrap();
+        assert!(out.status.success() && out.stdout.is_empty());
+    }
 }

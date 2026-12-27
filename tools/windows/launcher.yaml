@@ -1,0 +1,9 @@
+# Windows machine settings of the Windows arcade loader (layer 2 of every game profile, see
+# systemprofiles/ and the launcher's defaults.yaml). Paths relative to this directory.
+
+payloads_dir: payloads
+# The games' run directories (links to their files, the payloads installed): data/drive_c/wal/.
+# On the dumps' drive, the file links need no Developer Mode (hard links).
+prefix: data
+# SquashFS images' writes (mount.exe's overlay): saves/<image folder>/<image name>/upper.
+squashfs_saves: saves

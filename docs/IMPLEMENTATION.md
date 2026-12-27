@@ -7,7 +7,7 @@ pieces talk to each other, the non-obvious decisions, and how to extend and debu
 ## 1. Overview
 
 ```
- Linux: arcade-launcher (crates/launcher)          Wine: game.exe + payload DLL (crates/payload-<system>)
+ Linux: arcade-loader (crates/launcher)          Wine: game.exe + payload DLL (crates/payload-<system>)
 
  SDL3 pads/wheels --+                              +--> TCP client --> 4 virtual sticks (atomics)
  evdev keyboards ---+--> mapping (YAML profile)    |                         |
@@ -32,7 +32,7 @@ Cargo.toml                 workspace; default members = protocol + launcher (Lin
 build.sh                   builds everything into dist/
 crates/
   protocol/                shared: virtual stick model + wire format (std only, no deps)
-  launcher/                Linux binary `arcade-launcher`
+  launcher/                Linux binary `arcade-loader`
     src/main.rs            CLI, run loop
     src/config.rs          layered YAML profiles
     src/defaults.yaml      built-in defaults, documents every profile key (include_str!)
@@ -60,7 +60,7 @@ systemprofiles/<system>/<game>.yaml   game templates (shipped)
 userprofiles/<system>/<gameid>.yaml   user overrides (optional, git-ignored)
 tools/fake_launcher.py     scripted stand-in for the launcher (payload tests)
 tools/scripts/             input scripts for `--input-script` (coin-start-mash.txt)
-dist/                      build output: arcade-launcher, payloads/*.dll
+dist/                      build output: arcade-loader, payloads/*.dll
 games/, wine-runners/, wine-prefix/   local data (git-ignored)
 ```
 
@@ -71,9 +71,9 @@ games/, wine-runners/, wine-prefix/   local data (git-ignored)
 * Payloads: `i686-pc-windows-gnu` (32-bit games) via rustup in `~/.cargo` (not in the shell
   PATH: `build.sh` prepends it) + `mingw-w64-gcc`. `x86_64-pc-windows-gnu` is installed too
   for future 64-bit games.
-* `./build.sh` (env `PROFILE=dev` for debug builds) produces `dist/arcade-launcher` and
+* `./build.sh` (env `PROFILE=dev` for debug builds) produces `dist/arcade-loader` and
   `dist/payloads/wal_nesica.dll`. A new payload must be added to `build.sh`.
-* Wine runner: the default runner is `GE-Proton11-15-x86_64` (`wine-runners/`); **all game
+* Wine runner: the default runner is `GE-Proton11-20-x86_64` (`wine-runners/`); **all game
   tests must run on it**. When rebuilding a wine DLL (e.g. `quartz.dll` hotfixes), build from
   the GE-Proton source tree (local clone `~/code/protonge`, GE patch set applied) — never from
   plain upstream wine: the GE video stack (`quartz` + `winedmo`/`msdmo`, GStreamer-backed) only
@@ -173,7 +173,7 @@ Layers, deep-merged in order (maps key by key, scalars/lists replaced):
 3. `<root>/systemprofiles/<system>/<gameid>.yaml` (template)
 4. `<root>/userprofiles/<system>/<gameid>.yaml` (user overrides, optional)
 
-Games are launched from their **dump**: `arcade-launcher <dump dir>` (or the file itself). The
+Games are launched from their **dump**: `arcade-loader <dump dir>` (or the file itself). The
 dump root holds `<gameid>.windowsloader`, a text file whose first non-comment line is the
 executable path relative to the dump root (`game.exe`, `game\Game.exe`; `/` or `\`). The game id
 (file name) selects the profile: `systemprofiles/*/<gameid>.yaml`, unique across systems (the
@@ -302,7 +302,16 @@ those profiles add `tricks: [d3dcompiler_47]`.
     = -32768 / 32767), gas -> `r2`, brake -> `l2`, clutch -> `+righty` (released 0, pressed
     32767: the gamepad triggers' range, the reference of the games' test menu calibrations), each
     end with a 3 % band giving exactly its value; wheel buttons and hat directions -> the gamepad
-    buttons chosen. A game's `input.devices` entry for the device wins (raw map, no calibration).
+    buttons chosen; an H shifter's buttons (a shifter plugged into the wheel is buttons of the
+    wheel's device, one held per gear) -> `gear1`..`gear7` / `gearr` (`RawKey::Gear`), sources
+    only a profile's `input.wheel` maps (a gamepad has none): held while in gear, none in
+    neutral, as a cabinet's lever (the wizard's last steps, or its gears alone on a calibrated
+    wheel: GUI "Shifter…"). The steering is calibrated stop to stop with the wheel's `rotation` (degrees,
+    the model's by default) and narrowed at launch to the game's lock (`input.wheel_lock`, 270):
+    full lock that many degrees apart, held beyond, the FFB spring center scaled the same way; the
+    rotation is the Linux driver's `range` when it has one (Batocera's lock: used as it is). The
+    wizard takes an axis only when it moved in the step over several events (a Logitech PRO's
+    unused axes jump once, 0 -> -32768, on Windows). A game's `input.devices` entry for the device wins (raw map, no calibration).
     The GUI reads them as gamepads in its Wheel tab captures (their own SDL gamepad events
     dropped); the Gamepad tab takes only the other gamepads.
   * Initial joystick axes are read at open time (pedals rest at non-zero values).
@@ -397,7 +406,7 @@ Blast's own prefix) is winetricks' too: Wine Mono removed if present, .NET 4.0 a
 Windows 7, which stays; no ngen run (winetricks' quoted `"${W_NGEN_CMD}"` never ran it). Winetricks
 is not used at all: an unknown verb is an error, and a unit test checks every verb of the
 profiles is known.
-`arcade-launcher prepare <dump|id>` creates the prefix and installs them without running a game.
+`arcade-loader prepare <dump|id>` creates the prefix and installs them without running a game.
 A new prefix is unpacked from `<prefix>.tar.gz` (`wine-prefix/full.tar.gz`) when present:
 `tools/prefix-archive.sh` builds it (`prepare` into a fresh prefix, packed), so a machine's
 first start downloads no winetricks verbs (Batocera: `install.sh` ships it). It is unpacked
@@ -444,7 +453,40 @@ game that cannot share the prefix sets its own `prefix` (and `prefix_tricks`).
 Runner hotfixes: `tools/runner-hotfixes.py [runner...]` patches known bugs of runner builds in
 place (exact byte match, `<file>.orig` backup, idempotent), until the fix ships in a release.
 
-GE-Proton11-15 (default runner since 2026-11-30) is the plain GitHub release
+GE-Proton11-20 (default runner since 2026-12-26) is the plain GitHub release, nothing rebuilt: it
+has the Global VR white window fix (GE pull request 1139). It has no gxvk (Xtom 3D, below): the launcher
+downloads gxvk's v0.1 release into the runner when a profile's `{runner}` file needs it
+(`component_file`); the local and rgs runners have the later build below.
+
+GE-Proton11-19 (default runner 2026-12-16 to 2026-12-26) is the GitHub release
+(`GE-Proton11-19-x86_64.tar.gz`, sha512 checked) plus `bin/winetricks`, with one file rebuilt:
+`lib/wine/x86_64-unix/win32u.so` (GE-Proton11-19's wine tree with the fix of GE branch
+`winex11-fullscreen-child-gl`). Since GE-Proton11-15 (GE commit 86f86f86, "draw the child
+windows of exclusive fullscreen GL windows scaled"), an exclusive fullscreen window with a
+visible child keeps its window surface and cuts holes in its GL client window over the
+children: the Global VR frontends (NASCAR Team Racing, Need for Speed Carbon, Redline Rampage,
+Twisted), whose GL window a docking window covers entirely, showed a white window. The fix
+presents the frames over a child covering the whole client area, as before. Only the 64-bit
+unix library: games run through WoW64. GE-Proton11-18 skipped. The prefix archives (`full`,
+`dotnet11`, `dotnet48`) are rebuilt on it. gxvk (Glide on Vulkan, `v0.2-WIP-6-gc6d68eae`:
+`lib/wine/gxvk/i386-windows/glide*.dll`, Xtom 3D's `{runner}` file) is not part of the GE
+releases: it was added to the GE-Proton11-12 runner and lost with the plain 11-14 / 11-17 /
+11-19 releases ("profile file ... missing": Xtom 3D did not start); each new runner gets
+`lib/wine/gxvk` copied from the previous one.
+
+Runner install (`crates/launcher/src/wine/runner.rs`): a missing runner is downloaded from
+GE-Proton's GitHub release into `runners_dir`, SHA-256 checked, unpacked aside then renamed; an
+interrupted download resumes. A release unpacked as it is (Wine tree in `files/`) is accepted
+too. Batocera: `runner_install: false`, its runner stays in `/userdata/system/wine/custom`. The
+Linux package has the same `launcher.yaml` for every system: off Batocera (no `/userdata/system`)
+its `/userdata` folders, runner and that setting are ignored (`config.rs`, `machine_settings`). A
+new default runner needs its `RELEASES` entry.
+
+GE-Proton11-17 (default runner 2026-12-06 to 2026-12-16) was the plain GitHub release
+(`GE-Proton11-17-x86_64.tar.gz`, sha512 checked) plus `bin/winetricks`, nothing rebuilt
+(GE-Proton11-16 skipped).
+
+GE-Proton11-15 (default runner 2026-11-30 to 2026-12-06) was the plain GitHub release
 (`GE-Proton11-15-x86_64.tar.gz`, sha512 checked) plus `bin/winetricks`, nothing rebuilt: it ships
 every runner fix sent since 11-14 too (GE patches 0135 winedmo bottom-up RGB for a negative
 default stride, 0136 the `mpg4c32` MS-MPEG4 Video for Windows decoder). The prefix archives
@@ -524,7 +566,9 @@ GE-Proton11-7 list (previous default runner):
   `DDCAPS_OVERLAY`; CRI Sofdec players (KOF Maximum Impact Regulation A) only play movies
   through a YUY2 overlay. The visible overlay is now drawn over its destination when that is
   presented. Needs wined3d on the game window (`dxvk: false` for a D3D8/9 game that also uses
-  the overlay). See `docs/KOF-MIRA-INTRO-VIDEO-DEBUG.md`.
+  the overlay). KOF Maximum Impact Regulation A no
+  longer uses it (2026-12-20): the payload's `WAL_DDRAW_OVERLAY` emulates the overlay on any
+  DirectDraw, DXVK kept.
 * `ge-master-video-dlls` (2026-10-09, supersedes the two `quartz` entries above): the video
   DLLs `winedmo` (PE and `winedmo.so`), `quartz`, `qasf` and `wmvcore`, i386 and x86_64, rebuilt
   from GE-Proton master (fork `aderumier/proton-ge-custom`, branch `windowsloader` = master plus
@@ -606,6 +650,87 @@ server folder being named after the prefix directory's inode), child exit → br
 Subcommands: `run` (default), `input-test` (prints the merged sticks; works without a game
 profile), `show` (merged profile).
 
+### 5.6 Windows host (`win/`, WIP)
+
+`WINDOWS_LAUNCHER=1 ./build.sh` also builds `dist/arcade-loader.exe` (Windows 10/11 x64, SDL3
+static). Same dumps, profiles, payloads and run loop; the platform modules are swapped in
+`main.rs` with `#[cfg_attr(windows, path = "win/...")]`:
+
+* `win/host.rs` is `wine::Wine` on Windows: no prefix (`prefix` only holds the run directories),
+  the game started directly (or through `wal-loader`), its processes in a job object
+  (`wineserver("-k")` = `TerminateJobObject`, `adopt()` after each spawn). Cabinet drives: the
+  payload's `WAL_DRIVES` only. `c_folders`: the payload's folder redirect `WAL_DIRS`
+  (`C:\Gvr=<run dir>\Gvr|...`, `paths::rewrite_folder`), no real `C:\` folder made. DXVK,
+  vkd3d-proton and d7vk: the runner's PE DLLs copied next to the executable (`local_dlls`).
+  Fonts: `AddFontResourceW` for the game's time. Registry files: rewritten to the payload's
+  registry redirect and `reg import`ed (below). Winetricks verbs: listed only.
+* Registry (`payload-common/src/registry.rs`, native Windows only, `WAL_REGISTRY_REDIRECT=0`
+  off): `RegOpenKey*` / `RegCreateKey*` of HKLM look in `HKCU\Software\WindowsArcadeLoader\HKLM`
+  first; a real key that cannot be written (no administrator) is copied there (`RegCopyTreeW`)
+  and the copy used. No 32/64-bit views there (`Wow6432Node` dropped from `.reg` files).
+* `win/process.rs`: kill-on-close jobs (the game's processes, `mount.exe`, the GUI's launcher)
+  and the stop event `Local\wal-launcher-stop-<pid>` (the GUI's Stop: SIGTERM's role).
+* `win/focus.rs`: the first 30 s, the largest window of the game's process tree brought to the
+  front when the foreground is another program's.
+* `win/guns.rs`: Raw Input mice, one by one (`RIDEV_INPUTSINK`). Guns: known USB ids (Sinden
+  16C0:0F01/0F02/0F38/0F39, Gun4IR 2341:8042-8045, AimTrak D209:1601-1608) or a product name
+  naming a gun; mice fill the other players. Absolute reports (0..65535) aim directly, with
+  the off-screen debounce; relative ones move over `mouse_screen`; `mouse_wrap` trackball.
+  `guns_grab` has no Windows equivalent.
+* `fsutil.rs`: run directory links: folders are junctions, files symlinks (Developer Mode or
+  administrator) else hard links (a file with several names counts as a link) else copies (DLLs,
+  programs, files up to 64 MB), else skipped: the launcher passes those files to the payload
+  (`WAL_RUN_FALLBACK=<run file>=<dump file>|...`), whose drive redirect opens the dump's file for
+  them (`drive::run_files`, the path made absolute with `GetFullPathNameW`). A dump on another
+  drive works without Developer Mode; the executable folder's listing lacks the skipped files.
+  (SquashFS images run in their mount instead: below.)
+* `win/keyboard.rs`: Raw Input keyboards (`RIDEV_INPUTSINK`, message-only window), scancodes
+  translated to the Linux key codes of `keys.rs` (evdev's names, checked against evdev by a test).
+* SquashFS images (`squashfs.rs`, `win::Mount`): `mount.exe` (squashoverlay,
+  github.com/aderumier/mount_squashfs_overlay: WinFsp, the image read in place) next to the
+  launcher or in the PATH, on a free letter from Z: down, writes in `<save_dir>/upper` (OCI
+  whiteouts, not overlayfs'); killed at the end to unmount. Needs WinFsp >= 1.10. No run
+  directory for an image: the game runs in its mount (`RunOptions::in_image`), the payloads
+  copied into it and the hidden files deleted through the overlay (`rundir::install_in_place`),
+  recorded in `<save_dir>/wal-installed.txt`; before the next mount `rundir::undo_in_place`
+  removes those copies and whiteouts from `upper`: the overlay keeps only the game's writes. A
+  patched executable is recorded too. The payload log goes to the save folder.
+* Screen (gamescope's role): the Windows launcher's defaults `WAL_D3D_BORDERLESS=1`,
+  `WAL_NO_MODE_CHANGE=1`, `WAL_WINDOW_POPUP=1`, `WAL_HIDE_CURSOR=1`, `WAL_WINDOW_SIZE=screen`
+  (not with `WAL_DESKTOP_SIZE`); a profile's values win (`WAL_WINDOW_SIZE: none`). The desktop
+  keeps its mode: fullscreen d3d8/d3d9 devices and DXGI swap chains are made windowed at the
+  game's own size, their window a borderless popup over the picture's rectangle of the screen
+  (`cover_aspect`), black strip windows around it (`bezel::black_strips`), Direct3D stretching
+  the whole back buffer to the whole window. Aspect kept (`borderless_aspect`: the back
+  buffer's, unless `WAL_KEEP_ASPECT_RATIO=0` and not 4:3; the profile's `WAL_D3D9_ASPECT` wins:
+  the whole screen, its letterbox in the present). Not a present to a part of a screen-sized
+  window: native Direct3D 8/9 allows a destination rectangle only with `D3DSWAPEFFECT_COPY`
+  (a Windows user's Fast & Furious, D3D8 640x480: its window never drawn, invisible). A 0x0 back buffer (the window's size)
+  takes the size the game asked for its window (`window::requested`). Checked under Wine
+  (Pleasant Goat: 1024x1536 portrait in a 1920x1080 window, pillarboxed).
+  DXGI (D3D10/11, dgVoodoo's output): a swap chain's top-level window is placed over its
+  picture's aspect rectangle (`screenshot::cover_aspect`), the window sizing retargeted to it
+  (`window::retarget`) and black strips around it (`bezel::black_strips`). OpenGL
+  (`WAL_GL_SCALE=auto`, also a Windows default; `glscale::init_generic`): `gdi32!SwapBuffers` /
+  `opengl32!wglSwapBuffers` of the game and its DLLs; a picture whose viewport is the size the
+  game gave its window, smaller than the real window, is scaled over it (`blit_scaled`, GL 3
+  framebuffer blit, aspect rule as above). DXGI and OpenGL: compile-checked only (no local dump).
+  Fallback per profile: `WAL_NO_MODE_CHANGE: "0"` and `WAL_WINDOW_SIZE: none`.
+* Native Windows details (payload, off under Wine): a fullscreen device made windowed with a 16
+  or 24-bit back buffer gets X8R8G8B8 (a window on a 32-bit desktop presents no other);
+  `DisableProcessWindowsGhosting` (a game loading without reading its messages keeps its
+  window); the game's `ClipCursor` / `SetCursorPos` ignored (`WAL_FREE_CURSOR=0` keeps them);
+  the Raw Thrills `sdaemon.exe` racing games (Fast & Furious, Drift, Super Bikes) create their
+  Direct3D 8 dynamic textures with D3DUSAGE_SOFTWAREPROCESSING (a known need on Windows
+  drivers). `WAL_DXGI_MAX_FPS=<n>` paces D3D10/11 presents (opt-in, any platform).
+* `win/ffb.rs`: wheels through SDL3's haptic API (DirectInput FFB): constant, spring (center,
+  saturation; else autocenter), damper (else friction), sine vibration, as `ffb.rs`; SDL's
+  steering axis (the same sign as evdev's 0x4000). Tested on a Logitech PRO (Speedstorm).
+  The spring of a calibrated wheel is computed by the launcher from its position every 4 ms (over
+  the game's steering lock, a little damping) and played in the constant force: a Logitech PRO's
+  driver accepts DirectInput's spring and plays nothing.
+* Not yet: touch, split screen, gamescope/`--headless`, device hotplug for guns.
+
 ## 6. Payloads
 
 ### 6.1 Common (`crates/payload-common`)
@@ -676,7 +801,9 @@ profile), `show` (merged profile).
   PCM / float, Initialize shared with `AUTOCONVERTPCM`, GetBufferSize one device period, the
   game's GetBuffer / ReleaseBuffer through a FIFO given to the device as it has room (spice2x's
   `-wasapishared`). Wine's IAudioClient / IAudioRenderClient vtables patched on the first device
-  (Bishi Bashi Channel).
+  (Bishi Bashi Channel). `WAL_WASAPI_STEREO=1`: `GetMixFormat` answers the device's format with
+  2 channels and the shared streams are opened with `AUTOCONVERTPCM` (Windows mixes them to the
+  device's channels): Pokkén Tournament's movies on a Windows PC with a 4 / 6 / 8-channel output.
 * `patches`: `WAL_PATCHES=<rva>:<hex>,...` game code patches from the profile (keeps game
   knowledge in profiles, e.g. known per-game patches). `WAL_PATCHES_EXE=<file>` limits
   them to one executable: test menus (`TestMode.exe`) load the payload too.
@@ -1022,6 +1149,28 @@ Verified headless: boot, attract, test menu and I/O test, free play, guest play 
 song select, songs), a new card (registration, name entry), a full credit with the card (song
 records and settings saved) and the returning card.
 
+#### Groove Coaster EX (Type X Zero)
+
+Profile `nesica/groove-coaster-ex`, `WAL_NESICA_GAME=groovecoasterex` (from pull request #18). Its
+indexed `game.exe` is 3,331,584 bytes, MD5 `23cc07168a920e0f8e0dd1f7d63fd407`, SHA-256
+`4c644c50681946756014e2b078a2940a0d0ab9242c4a3775fb69bde380923e6f`. The Groove Coaster 2
+integration above (boosters, NESYS card server, adapter, update downloader, portrait screen),
+without GC2's free play or GC4's executable patches; the image's `Original EXE.7z` (the encrypted
+executable) is left out of the share image.
+
+* **NESiCA reader** on COM1 (the game opens it), key `C:\TypeXZEROTemp.dat`. game.exe's
+  `SecInterval` (0x4F9D20) verifies the reply with its own LCG: `srand(reply seed)` (0x4FA250,
+  one step), then the second output of 0x4FA220 (`state * 0x22AD + 0x198F`, `>> 11`) XORed into
+  the reply word must have `key[index & 15]` as its low byte. `WAL_NESICA_RFID_LCG=<multiplier>:<increment>`
+  (hex, read once; default GC2's `2253:11D7`), the profile sets `22AD:198F`. With GC2's constants
+  the game logs "SecInterval failed" and reopens COM1 every 3 s. The first challenges are logged
+  (`rfid: security ...`); the game repeats one about every millisecond while its reader thread
+  waits for its state to become 2 (0x4F8290).
+* **Tested** (2026-12-22, Linux headless and the Windows test PC, from the share image): NOTICE,
+  attract and demo play, coin, guest play (tutorial), the card read (unregistered), "register now?
+  YES" -> NAME ENTRY. On Windows msxml6 throws a few handled C++ exceptions (0xe0000001) at boot.
+  Not tested: a confirmed name, saves across cards. No free play.
+
 #### Puzzle & Dragons Battle Tournament (Type X3)
 
 GungHo / Taito, 2016 (Champions of Lazuli), `game.exe` 2.130.003 JPN (32-bit; the dump's
@@ -1153,6 +1302,12 @@ cabinet and code base. Profile `nesica/gunslinger-stratos-3`, the same `WAL_NESI
   Output" the second device), else its mastering voice fails (device index 0x100), no output
   device is counted and the system check raises 10000008. The profile's `WAL_PATCHES` empties the
   pattern (+0x27703B8): the first device.
+* **No sound on the default output** (issue #54): the first device is the player's headset, its
+  mastering voice's volume the headset's knob (0-100, +0x5C of the object at +0x359A0A0, read from
+  a board absent here), set every frame: 0, silent (Gunslinger Stratos 2 leaves the volume alone
+  without the board). Only the other active outputs, which the game also plays on, were heard. The
+  profile's patch makes the knob's read (+0x1109C0, used by the sound code only) answer 100.
+  Windows 11, two outputs: the default one's peak 0 before, the same as the other one's after.
 * **Free play** (the common option): the credit control shows FREEPLAY when the settings object
   (pointer +0x310BD08, constructor store +0x3F0903) has +0x100 (free play) or +0xBC set; the
   payload keeps +0x100 as the option says. +0xF0 is no longer free play in this build (a 0-9
@@ -1431,7 +1586,14 @@ income mode 0x20, and (Million Arthur) HTTP posts 0x1B; later 0x4 game start, 0x
   +0x3C); the game requests a read with bit 0x40 of +0x74 (`WAL_NESICA_CARD_AUTO` then inserts the
   card). `GetStatus` 0x200.
 * Grip controller (left hand): an XInput pad (the executable's `XINPUT1_3` ordinals 2 / 3
-  hooked): stick, lower button A (jump), upper button LB (lock-on, the menus' decide), L3.
+  hooked): stick, lower button A (jump), upper button LB (lock-on, the menus' decide), L3. Its
+  connection state (test menu, the boot's "grip controller error" of an unpatched executable) is
+  the DirectInputPad plugin's: at least one DirectInput joystick, each valid (native at
+  +0x761DD0). The profile lists one fake joystick (`WAL_DINPUT_PADS=1`, no buttons); its X / Y
+  follow player 1's stick as the grip's: the plugin reports them on the gamepad's left stick
+  every frame while UE4's XInput reports only changes (centred axes recentred a held
+  direction). The directions are the grip's stick only, not also the control panel's lever
+  switches (`lup`...: the menus read both, every press moved them twice).
 * Leap Motion (right hand): `Leap.dll` (Leap SDK 3.2 C++ API, delay loaded by the plugin) is
   the payload too (`LoadLibrary*` of the executable answered with its module): the 223 imports
   exported under their MSVC names (x64 only: i686 `ld` cannot export them). Objects are the SDK's
@@ -1464,6 +1626,20 @@ income mode 0x20, and (Million Arthur) HTTP posts 0x1B; later 0x4 game start, 0x
   the card screen's handler crash on a widget it no longer has), `RequestSaveResult` (play count,
   results, character rank, missions, tutorials). Records `magiciansdead\<card>.json` in the D:
   data folder. National matches between cabinets (dedicated servers) are not available.
+* Language (`WAL_MAGICIANSDEAD_LANGUAGE`, option Language: `english` default, `original`): the
+  payload adds ` -culture=en` (or `ja`) to the command line (`GetCommandLineW`). The game has
+  English pictures and movies for the en culture (`Content/L10N/en`: tutorials, mode select,
+  title) and an English column in its message table (`DT_BppMessage`: NESiCA, tutorials,
+  errors), which its lookup (+0x6BD3D8) takes when the language byte (+0x38, `ELanguageType`
+  EN = 2) says so; nothing sets it (the boot widget's LanguageCheck event is never called): for
+  English the lookup always takes it and `GetLanguageType` (+0x707A35) answers EN. Its other
+  texts (`FText`s: test menu, boot screen, errors, matching, results...) have no translation:
+  the profile's `Localization/Game/en/Game.locres` (UE 4.12's first `.locres` layout: per
+  namespace its keys, the source's `FCrc::StrCrc32` and the translation) is built by
+  `wal-game-translation magicians` (`crates/game-translation`) from `files/magicians-dead/text-en.tsv`: the
+  texts of Blueprint code (`EX_TextConst`) and of text properties, keys of 32 hexadecimal
+  digits (some with a `_<name>` suffix). The developers' menus, the animation and camera
+  tables and layout placeholders are left untranslated.
 
 **Hoshi to Tsubasa no Paradox (Square Enix / Byking, Unreal Engine 4.16, 64-bit, `galaxy.rs`,
 `subwindow_d3d11.rs`).** `AcrGame-Win64-Shipping.exe` 1.1.5.0 (its PDB in the dump: the names and
@@ -1506,18 +1682,52 @@ payload's pipe. Profile `nesica2/hoshi-to-tsubasa-no-paradox`, the D: drive the 
   "カードを使用せずプレイ" only (guest play, computer players). The payload's server (protocol
   notes of ArcadeMachinist's StarwingParadox mock server, no code from it):
   * HTTP on 127.0.0.1:37705, `POST /<api>`, form bodies (lists as JSON text), JSON answers with
-    `X-GALAXY-API-ID` echoed: `version` (client / data 70571), `resource` (the game data tables:
-    the cabinet's copies in `D:\Saved\ACRSaved\SaveData`, served as `GET /sw-data/<name>.csv`),
-    `player/profile/load` (by `nesys_id`, the card: created on first use, the arcade server's
-    defaults), `player/register`, `player/login`, `player/login_bonus`, `game_data/load`,
-    `game_data/load/mission`, `game_data/save` (each list merged by its keys: missions by
-    `mission_id`, mecha set parts by `mecha_set_id` + `part_id`...), `battle/record*`,
+    `X-GALAXY-API-ID` echoed: `version` (client / data 70571, the stages offered),
+    `resource` (the game data tables: the cabinet's copies in `D:\Saved\ACRSaved\SaveData`,
+    served as `GET /sw-data/<name>.csv`), `player/profile/load` (by `nesys_id`, the card: created
+    on first use, the arcade server's defaults), `player/register` (the arcade server's starting
+    items: the first mech's five parts and five presets, twelve weapons and the three roles' five
+    presets of four, 5000 CP), `player/login` (login days, consecutive ones, the boss battle
+    open: `open_boss_matches` / `next_boss_matches`, `YYYY-MM-DD HH:MM:SS` text), `player/login_bonus`
+    (the wallet), `game_data/load`, `game_data/load/mission`, `game_data/save` (each list merged
+    by its keys: missions by `mission_id` (one whose rewards were taken, status 400, kept), mecha
+    set parts by `mecha_set_id` + `part_id`...; a progress never lowered; a part painted by the
+    shop keeps its colour when the game saves none), `battle/record*`, `battle/skip_rank`,
     `matching/server`, `matching/match_id/generate`, `ranking/*` (empty); others `{"result": 1}`.
-    Records `galaxy\<card id>.json` in the D: data folder.
-  * The matching server (TCP 127.0.0.1:37706, `PbMessage` framing of the game's `message.proto`,
-    its descriptor in the executable): `Ping` answered `Pong` (`UOnlineObserverWork`'s WebServer
-    bit: offline without it), `RequestEntryMatching`, `RequestCancelMatching`; others `Response`
-    Ok.
+    Records `galaxy\<card id>.json` in the D: data folder. The data tables are read by their
+    columns' names (`galaxy_tables.rs`).
+  * Progress: the menus the arcade opened with time (shops, customizations, missions, the boss
+    battle: 30 `progress_key`s) open once the tutorial is done with a partner; the store "burst"
+    battles (`coop`, `coop_2on2`, several cabinets of one shop) are shown closed.
+  * Earnings (`galaxy_items.rs`): a battle's record pays CP once a match (national 1500 won /
+    1000 lost, 2 on 2 900 / 600, boss 2500 / 1500, + score / 25 up to 500; mode 2 500, training
+    modes 3, 4, 10, 11 nothing), counts the winning streaks and the normal missions' figures
+    (`NormalMission` / `BuddyNormalMission` types: login days 100-101, play hours 200, battles
+    201, items owned 300-305, wins 400, score 402, roles' attack / taken / support 403-405, nice
+    plays 406, kills 407-408, damage 409-412, roles' minutes 413-415; a partner's wins and
+    streak), their titles given by `mission/normal`; `mission/reward/get` gives a cleared mission's
+    rewards (`Mission`, `MissionClear`, reward sets 99 of `RewardSetDetail`) once;
+    `gacha/draw` the battle's reward draw (`GachaReward` by rate, an item not owned while there
+    is one, else its CP exchange; a retry gets the same draw); `shop/buy` the reward for its CP
+    price (refused without enough); `shop/mecha_parts/change_color` a part's paint (the colour
+    owned, the part and the current set's one painted). Rewards by `Reward` item type: 1 CP, 3
+    weapon, 4 mech part (`RobotPartDesign`), 5 colour, 6 emblem part, 7 title, 11 line colour,
+    12 win pose. The battle's answer: streaks, the saved rank points (not updated), the stage's
+    `AvgMinuteScore`. The player's emblem is the equipped one (`emblem_id` of its emblems).
+  * The matching server (TCP 127.0.0.1:37706, `galaxy_match.rs`, `PbMessage` framing of the
+    game's `message.proto`, its descriptor in the executable): `Ping` answered `Pong`
+    (`UOnlineObserverWork`'s WebServer bit: offline without it); `RequestEntryMatching` (200)
+    answered `ResponseEntryMatching` (201) then a match against the computer at once:
+    `NotifyMatchMade` (302, packet id + 1: the match with the player's team, `VsCPU`, and the
+    dedicated server whose address is the stage's map, `/Game/Stage/<folder>/<map>` of
+    `StageTable`, the cabinet travelling to it) and `NotifyMatchBegin` (304). The stage follows a
+    rotation (`galaxy_rotation.json` in the D: data folder; a battle recorded to its end moves it
+    on): national (stages 1xxxx), boss (play mode 102, Kizana: the scheduled bosses 30000x of
+    `StageRotation` map type 256 rule 24, difficulty 10, rule 24, the boss as coop mode index),
+    2 on 2 (game mode 1: `StageTable` mode 1). `RequestJoinMatching` (206) answered (207) joined
+    when it is the connection's match; `NotifyMatchFailure` (204) forgets it;
+    `RequestCancelMatching` answered; the store burst group requests (208-216) answered at once
+    (short timeout, refused); others `Response` Ok.
   * The card screen allows card play only with a network interface (`CheckInfoNESYS`: the shop
     table and the LAN interface's MAC address): NESYS request 0x28 (`CLibMain::RequestNwifInfo`)
     answered as 0x17 (adapter info, reply 0x11F: status, DHCP, gateway, IP, mask, DHCP server,
@@ -1930,6 +2140,12 @@ silent).
 
 Harikiri Professional Baseball (2005, `launcher.exe` = the cabinet's `game.exe`, `-s`), a
 touch screen baseball card game (offline here: the 12 teams, no cards nor saves; 2 coins):
+* Started with `-offline` (the game's own offline mode; `-online` / `-nocard` / `-nodemoplay`
+  are its other switches, parsed in `SC_DxApplicationInit.cpp`, +0x1AA5).
+* Free play (`WAL_TYPEX_JVS_FREEPLAY=2`, the common `WAL_FREEPLAY`): the game has none, and no
+  start button either: the coins of a game (d:/game.ini `[Config] CoinRate`, default 2; it
+  takes them with JVS `30`) start one at once. Player 1's start puts coin slot 1 at 2 coins (not
+  added up); a slot kept full would start games from boot, without the attract mode.
 * Touch screen on the JVS screen position input (`25 01`, `WAL_TYPEX_JVS_TOUCH`): x, y big
   endian raw values (reply parser +0x87BBA: `0x8EE006` / `0x8EE008`), the touch switch is switch
   byte 3 bit 0x10 (`native_map` `b4: btn12`). The touch object (`0x8EDE90`) maps the raw point
@@ -2139,15 +2355,15 @@ spring stiffness, read every frame, sent as `FFB_CONSTANT` / `FFB_SPRING` (on ch
 every second).
 
 Guitar Hero Arcade EDITION (game 1.0.5 / OS 8.4) is a Guitar Hero III build. Its GHA payload
-bridge follows OpenParrot's GHA loader and shared `XInputEmu.cpp`: it emulates two connected
+bridge follows the known GHA loader approach (shared XInput emulation): it emulates two connected
 XInput controllers (the executable imports state, capabilities and audio GUIDs by ordinals
 2, 4 and 5), disables hardware state writes, feeds the internal controller state from both
 virtual sticks, writes `AspyrConfig.xml` and the Local AppData copy,
 and selects the unlocked main-menu or attract-mode PAK files. AWL's `HKLM\SOFTWARE\Aspyr\Guitar
 Hero III` open/create requests are redirected to a real per-user registry key, avoiding the
 invalid-handle/permissions failure under Wine. The payload also grants the Game Explorer
-`VerifyAccess` check and preserves OpenParrot's window title, sizing, drag, cursor, and right-click
-minimize behavior. Defaults follow the dump's `teknoparrot.ini` (fullscreen, HD resolution patch,
+`VerifyAccess` check and keeps the cabinet loader's usual window title, sizing, drag, cursor, and
+right-click minimize behavior. Defaults follow the dump's loader settings file (fullscreen, HD resolution patch,
 unlocked menu); `WAL_RAWTHRILLS_GHA_WINDOWED`, `WAL_RAWTHRILLS_GHA_HD_PATCH`, and
 `WAL_RAWTHRILLS_GHA_UNLOCK_MAIN_MENU` override those options. The launcher disables Escape and
 Back + Start exit shortcuts so those inputs remain available to the game. Without the shared
@@ -2164,7 +2380,6 @@ while water continued animating. The serial `WaitCommEvent` hook uses its three-
 Win32 ABI, avoiding stack corruption. HASP imports are stubbed, and the rebuilt executable
 loads at its preferred base (`exe_fixed_base: true`). Both players complete rounds; holding
 Test enters the service menu, volume buttons navigate, and Escape exits. User-confirmed 100%.
-See [FROGGER_CRASH_FINDINGS.md](FROGGER_CRASH_FINDINGS.md) for the decoder and report layout.
 
 All Raw Thrills games: the cabinet reboot (`ExitWindowsEx`, H2O Overdrive leaving its service
 menu) asks the launcher to start the game again, the process ended at once (its Direct3D
@@ -2525,7 +2740,11 @@ Time Crisis 5 code. Unlike Lost Land Adventure the game, not the launcher, owns 
   enumeration at 0x20b0, id 0x0c10, template 0x16f4350 `27371*2400**` or the script's at
   0x16f4330). Both are answered.
 - **Launcher.** Banapass reader on COM4 (`bpreader.rs`; absent: 07-01 / 07-02) and NEC
-  projector on COM1 (`projector.rs`). Its error page is a full-screen topmost window; behind it
+  projector on COM1 (`projector.rs`). With no network card at all its Poco interface list
+  (`GetAdaptersInfo`) throws `NetException` "cannot get network adapter list" on Windows'
+  `ERROR_NO_DATA` (only success and "buffer too small" are handled) and the launcher exits: the
+  payload answers that case with the loopback card alone. Its error page is a full-screen
+  topmost window; behind it
   the game window was minimized, and UE3 saved that size (160x31, clamped to 160x120) as
   `ResX` / `ResY` in `My Games\UnrealEngine3\TimeCrisisGame\Config\TimeCrisisSystemSettings.ini`,
   read back at every boot (`-NOINI` does not apply to it): a 160x120 game. The status overlay
@@ -2725,10 +2944,16 @@ game imports (bound to HASP exports, rewritten in the import table at attach). T
   tables, labels looked up from the code and the layouts (`resident_tlt.drp`). The dumps
   carry a Spanish fan translation; 24.05's resident archive is Pokkén Tournament DX's tables
   (move lists, ...), without the arcade's Card / System / Tips and many labels: empty
-  message boxes. `wal-pokken-text` (`crates/pokken-text`) exports the strings and rebuilds
+  message boxes. `wal-game-translation pokken` (`crates/game-translation`) exports the strings and rebuilds
   the archives from a translation memory; the English one is installed in the dumps (the
   originals as `*.orig`), 24.05 with the arcade resident archive of 26.02. The game takes 32
   tables at most in that archive (more: nothing drawn).
+- **Movie sound.** The movie player (`fr::movie`) starts a movie's sound only when its audio
+  player's WASAPI mix format has the movie's channels (2) and the movie 16 bits (26.02
+  0x1405c99a0); else it never takes the decoded sound, the decoder waits for room in its full
+  sound queue and the movie stops after its first half second (attract movies black, the
+  4-channel output of the Windows box). The profile's `WAL_WASAPI_STEREO=1` gives the game a
+  stereo mix format, Windows converts (winepulse's mix format is stereo already).
 - **Closing time.** The test menu's CLOSE TIME SETTING (the shop's): the game warns
   ("N min. until coins can no longer be inserted") and stops taking coins.
 
@@ -2768,8 +2993,8 @@ offline", the test menu's 5-24 / 5-1), the game plays as a guest.
   for.
 - **English.** The game's texts are keyed `FText`s and string table entries, looked up in
   the current culture's `Content/Localization/Game/<culture>/Game.locres`: the US locale
-  (en-US) loads the dump's `en` one, no asset is changed. `wal-jojo-text`
-  (`crates/jojo-text`) exports the Japanese texts to a translation memory and writes the
+  (en-US) loads the dump's `en` one, no asset is changed. `wal-game-translation
+  jojo` (`crates/game-translation`) exports the Japanese texts to a translation memory and writes the
   resource (version 1, `FCrc::StrCrc32` source hashes); titles spelled one text block per
   character are found in the widget trees (a panel's slots, in order) and the English shared
   out over the blocks. The PC port's fan patch (`AJB-ENG-PATCH-ALEXIOR.pak`, 39 replaced
@@ -2853,7 +3078,7 @@ loads the payload at the entry point (profile `payload_loader`, `payload_install
   created no device for the game (a null device at its first `CreateCommittedResource`).
 - **Two programs.** The game is a shop's cabinet (client type 1) that needs the shop's live
   monitor (LM, client type 2: the shop's server and display PC) on its network, else error
-  21-01 LIVEMONITOR DISCONNECT (TeknoParrot needs two PCs too). The profile's `background`
+  21-01 LIVEMONITOR DISCONNECT (other loaders need two PCs too). The profile's `background`
   starts the same executable as the LM (`-wal-lm`), without player input, its window unactivated,
   out of the taskbar and moved off the screen (GNOME keeps it at 0,0, behind the cabinet's). The
   cabinet is the game played: a borderless screen-sized window (`WAL_WINDOW_POPUP`,
@@ -2985,6 +3210,73 @@ GIB1 04.27, entry point 0x542110). What differs from OverBoost:
   records; `save_practice_result` (player level, navigators, mastery), `save_stage_result`
   received (no route battle high scores nor continue data kept).
 
+#### Synchronica
+
+32-bit (`crates/payload-namcoes3x/src/synchronica.rs`): Direct3D 11, 2015, `app\sync_release.exe`
+REV3.67.08 (ROM SYN300-1-NA-MPR0-X08, ALL.Net SDBB, MUCHA SYN1 67.08), the cabinet's 10-point
+touch screen. The payload is the game's `bngrw.dll` (the 32-bit module, chosen by the executable's
+link time and image size). No ARTEMiS, segatools or bananatools support and no open game server:
+the server (`crates/namcoes3srv/src/synchronica.rs`) follows the game's own `sync.proto` (proto2,
+recovered from the descriptor embedded in the executable) and its `.xtal` scripts (plain text in
+`data/`). Multi play (a second linked cabinet) stays off.
+
+- **Extra configuration.** The cabinet's launch script passes `boot_param.xml`'s `extra_conf`
+  as the game's argument: `wal.ini` (profile `files`) is read before `app\user.ini` and
+  `app\config.ini` (the developers' settings: offline mode forced, card reader off, last
+  authentication off). It sets a window, no cursor, the mouse not a touch, online
+  (`enable_force_offline_mode = false`), `auth.enable_last_auth_checker` (off, the last
+  authentication reads as failed once online: error 15), `bngrw.enabled`, and
+  `debug.enable_file_table` off (its "verify resource 0/75598" never moves under Wine). Saves on
+  F: and G: (the save library makes `save` in both, a missing G: is an assertion), dumps H:,
+  logs J:.
+- **USB dongle.** The Namco key enumeration (0x863890, `(index, out) -> count`, the 0x628-byte
+  record: id +0x22, serial +0x428) answers key 0x0c10, serial `273110000001`: the checker
+  (0x4e5a50) wants 12 digits, "2731" then "1" (else 19-1).
+- **ALL.Net.** The AMCUS daemon (`IAuth`, `CoCreateInstance` of the executable hooked) is the
+  32-bit `amcus.rs`, now given the game's identity (`set_identity`: SDBB 1.00, SYN1, cacfg 67.08,
+  the dongle's serial in the cabinet config, else "dongle changed" 6, the game server as the
+  ALL.Net answer's uri / host). The game builds `https://<host>/sync_v01r03/chassis/<name>.php`.
+  The self check pings the content router 192.168.132.49 with ICMP (25-3 without an answer):
+  the ping thread's four failure writes (-1, 0x75f729..0x75f8e0) write 0 (success, its
+  `is_succeed`). The shop's hours, in the answer's time zone (+0900), turn the network and the
+  cards off: closing (0x550dc0, minutes before the test mode's close schedule) and ALL.Net
+  maintenance (0x550d90, 2:00-7:00) always false.
+- **Game server.** `127.0.0.1:9030` (the other Namco ES3 servers use 9002: a second game's
+  requests reached it), HTTPS (rustls, the game accepts the certificate). `result` 1 is the
+  success. `heartbeat` 1 / 1 (game and card servers up: else the card icon "カード使用不可"),
+  `songbit` every song, `chassisoperation` 16 zero bytes (`operation_info`, a null bit field is a
+  script error), `baidcheck` without a BAID for an unknown card (the game asks for a name, sends
+  `playerentry`, then `baidcheck` again), its generic counters with one per song at 2000 + id
+  (the entrance's check throws without them), `playerinfo` the record's fields 2..136 as they
+  are (every level and visible song unlocked, `WAL_SYNCHRONICA_UNLOCK_ALL`), `playerscore` the
+  bests of the level, `playresult` (at the end of the credit, after the atelier): sync points
+  gained, settings, the items got as ids (bits `id % 8` of byte `id / 8`, the order of the
+  game's `bit_string`: `sample_bit_string.xtal`), the stages' bests; the players in the dump's
+  `WindowsLoader\F\syncsrv\<baid>`.
+- **Banapassport reader.** The 32-bit `bngrw.dll` exports: LED, beep and send-URL requests call
+  their callback (the reader was in error without the LED's, the cards refused), the callbacks
+  run on the game's thread when it polls `BngRwIsCmdExec` (the commands executing until then;
+  100 ms later from a thread when not polled). `WAL_NAMCOES3_BNGRW_TRACE=1` logs the calls.
+  `WAL_NAMCOES3_AUTO_CARD=1` (the profile's default): a touch while the game waits for a card
+  (the title) puts the card on the reader and never reaches the game (`wm_touch_screen`'s
+  `set_intercept`); for 30 s after, the touches are the game's (it waits for a card again once
+  logged in, the "Touch to Play" lasts 20 s).
+- **Atelier.** After a card player's credit it loads every fragment's `texture/txt_bottle`
+  pictures; the dump has none for fragments 12 and 13: the load throws at every frame and the
+  credit never ends (the play never saved). The executable's `CreateFile` / `GetFileAttributes`
+  open them as fragment 14's. Copies of the files in the run directory instead (with the motif
+  movies) hung the boot before the warm-up, every machine.
+- **I/O board.** `wajvio.dll` opens COM3 itself: the NA-JV emulation (`jvs.rs`) is installed on
+  its serial calls as well as the executable's (else 3-1). The test menu: select b6, enter b4.
+- **Touch screen.** `SM_DIGITIZER` / `SM_MAXIMUMTOUCHES` (else 23-2) and the executable's
+  imports of `RegisterTouchWindow`, `GetTouchInputInfo`, `CloseTouchInputHandle` are the
+  payload's (`wm_touch_screen`, in payload-common; `dwTime` filled). The window procedure
+  (0x469b40, its object in `GWLP_USERDATA`) scales the touches by the client size it takes from
+  `WM_SIZE`: a `WM_SIZE` is sent once the object is there (else every touch is at infinity;
+  `debug.print_raw_touch` is a bit mask: 1 down, 2 up, 4 move).
+- **Free play.** The I/O manager's copy of the setting (0x7a0db5, `movzx edx, byte [ecx+4]`)
+  is the common option; the setting itself ([[0x11f0b64]]+4) is kept at it for the test menu.
+
 #### Taiko no Tatsujin Nijiro Version
 
 64-bit (`taiko.rs`): Direct3D 12, 2020, `Taiko.exe` 12.00 (ALL.Net SBWY, game code S121, the
@@ -3065,7 +3357,9 @@ game's amLib (its own error strings name every function):
   `SRAM.bin` files (written by the payload when the profile asks; CRC-32 of bytes 4 on, then
   the data, a copy at +0x200 / +0x1000): the EEPROM's static record (record 0, 32 bytes, the
   main board's region at +12: `WAL_RINGEDGE_REGION=<hex>`; Dream Raiders wants 02, 04 or 08
-  matching the keychip's region, else error 0903 "wrong region") and the SRAM's credit
+  matching the keychip's region, else error 0903 "wrong region"; it is also the keychip's
+  `keychip.appboot.region` unless `WAL_RINGEDGE_PCP` sets one, default 01; the language of
+  Let's Go Island and Transformers: Human Alliance follows the region, 02 = English) and the SRAM's credit
   settings (record 7, 512 bytes: `WAL_RINGEDGE_CREDIT_RECORD=1`, all zero; Dream Raiders
   without it: error 0025 "main board malfunctioning", whose screen then spins on the
   uninitialized amCredit, a black "not responding" window). `\\.\columba` reads physical memory: amPlatform scans 0xF0000 for the
@@ -3148,6 +3442,39 @@ game's amLib (its own error strings name every function):
   `192.168.68.0` (rewritten to the machine's network). Free play: the credit object's
   `is_freeplay` answers yes (Elysion: its vtable slot 0x14; slot 0x10 is `jvs_is_error`,
   error 6401 when it answers yes). Ticket / GP purchase then costs nothing.
+- **Shining Force Cross Exlesia** (2013, the series' last game, game id SBVB 3.01, profile
+  `ringedge2/shining-force-cross-exlesia`, a RingEdge 2 dump): Elysion's profile with this
+  exe's addresses (found from Elysion's by byte patterns) and its own protocol (`0x07803A76`,
+  23 commands: Elysion's plus `guild_info`, read at boot): 8430 byte `card_body`; the
+  `start_request` carries 20 more bytes after it (8572 bytes), the answers' `card_body` stays at
+  offset 16. Card format `ver2013030800` (`0x72461A`): a new card is its `iccard.txt` only, the
+  game shows a new IC card (新規プレイ) and writes its 3980 byte `iccard.bin` after the
+  character creation. Its Top Mode Select comes up to 5 s after the start: the automatic card
+  press waits 6 s (`WAL_RINGEDGE_SFC_CARD_AUTO_DELAY`, 3 s by default), an earlier press is
+  taken by the card task but lost (the menu then asks for the card). On Mesa its lit objects
+  (characters, plants, fences, rocks: the `cloth`, `lambert`, `blinn_*`, `constant`, `cons_hall`,
+  `dsop`, `rimstg` programs of `rom/shader.farc`) compute a black color, cause not found (their
+  inputs probe fine, not the runner); `WAL_RINGEDGE_CG_TEXTURE_COLOR=<farc>:<family>,...` makes
+  those programs output their base texture's color (`TEX oCol.xyz, fragment.texcoord[0],
+  texture[0], 2D` before `END`, the computed alpha kept), unlit: the line Elysion's dumped
+  `shader.farc` carries in all its programs. The translator's `POW` now follows NVIDIA's
+  arithmetic (`EX2(b * LG2(a))` with a finite logarithm: `pow(0, 0)` = 1, Mesa's NaN).
+- **Shining Force Cross Exlesia Zenith Ver. 2.0** (Exlesia Ver.D bugfix01, build 2015-01-23,
+  SBVB 3.10, profile `ringedge2/shining-force-cross-exlesia-zenith`): Exlesia's profile with
+  this exe's addresses, found again in the exe alone (the older dump no longer at hand): the
+  `NetData*` classes from their RTTI (vtable slot 12 the structure's size, 13 its command),
+  zlib's `uncompress` (the `inflateInit_` call with `"1.2.3"`, 0x38) and its `NrsHttp` call
+  (output at +0x4d570), the IC card manager's device getter and the card task's Delete query
+  in `iccd::usb::DeviceUSB`'s vtable, the keyboard objects (0x8b0 bytes each, query slot 1),
+  the system settings' free play slot (5, beside the credit slot 4), the shop's closing time
+  computation (the state machine that warns 90/60/30/20/10/5 minutes before it). Its protocol
+  `0x0605FB0A`: 24 commands, `scratch_farm_conf` (0x1c) added after `guild_info`, the later
+  ones shifted by 2; 8634 byte `card_body` (`start_request` 8784 bytes: 28 bytes after it),
+  `recognize_response` 0x68 and `passcode_result_response` 0x30 (larger passcode). Card format
+  `ver2014091800` (`0x725C4A`, the recognize request's `card_key`): a new card is its
+  `iccard.txt` only, the game writes its 4018 byte `iccard.bin` after the character creation.
+  The dump's `.moviefix.exe` (a scene patch of the movie rectangle code at 0x140907b) is not
+  used: the original exe plays its movies.
 - **Shining Force Cross** (2009, the series' first game, SBRT 1.03, profile
   `shining-force-cross`): the same engine, devices and title server with its own protocol
   (`0x65D9ABBB`, 12 commands): bodies not packed, 23 byte request header, 44 byte
@@ -3378,7 +3705,16 @@ System `europar` (also `segaeuropa-r`), payload `wal_europar.dll` installed as `
   `WAL_EUROPAR_FFB` percent.
 - **Settings (`settings.rs`).** `WAL_EUROPAR_RESOLUTION` answers its `Resolution` read
   (`0x466ac5`: 640x480, 800x600, 1024x768, 1280x1024, else 1600x1200), full screen, scaled
-  by Wine.
+  by Wine. Its 2D layout is 640x480 scaled to the mode, except the car select strip: its 6
+  icons' x places (`0x52d7a4`: 15, 116, 219, 320, 423, 524) are divided by the mode's width
+  (`0x474380`, at `0x46066d` and `0x4608ab`), their size scaled: above 640x480 they overlapped
+  in the screen's left. The profile's `WAL_PATCHES` divides them by 640 (`mov eax, 640`).
+- **Sound.** Effects and speech through DirectSound; the music (`SND/MUSIC/*/*.MPC` banks of
+  MS ADPCM WAVs, `Sound/Pc/Mus.c`, `0x4a0540`) and the menu sounds through two DirectMusic
+  performances (`0x49f370`: `InitAudio`, the loader). Microsoft's DirectMusic (the prefix's)
+  needs Microsoft's dsound (`tricks: [dsound]`): with Wine's, `InitAudio` failed, the music
+  flag (`0x7fab00`) and the effects performance (`0x612b18`) stayed off, no music and no menu
+  sounds (coin, start, car change). Wine's DirectMusic initialises but plays silence.
 - **Input.** DirectInput (keyboard, joysticks) is the common fake without devices
   (`WAL_DINPUT_DISABLE`, which also covers `DirectInput8Create` resolved by `GetProcAddress`).
 - **Test menu (`testmenu.rs`, not enabled yet).** The operator menu is the GameShell's: TEST
@@ -3557,6 +3893,49 @@ System `europar` (also `segaeuropa-r`), payload `wal_europar.dll` installed as `
     (left, middle, right): `GameManager.SelectedStage` set (the stage played at the time's end,
     and the click animation `UISelectScreen` waits for), `UIStageSelectInteract.PlayerClickN`
     called (`Object.FindObjectOfType`).
+- **Drone Racing Genesis (2022).** `DroneRacing/DroneRacing.exe` (game 220726), Unity IL2CPP,
+  64-bit, a drone racing game with a joystick, a throttle lever and a big button: the same
+  payload (`WAL_EUROPAR_BOARD=drone`, `drone.rs`, `shell_mib.rs`'s `DRN` protocol), loaded at
+  the entry point by wal-loader64. The image holds the cabinet's files only: a community
+  launcher and hook (`drone_launcher.exe`, `drone_hook.dll`, `drone.ini`, its readme) removed.
+  - *Shell.* `sega.CommandShell` connects to 127.0.0.1:18888: header `"DRN"`, the operation
+    (u16 big-endian), the length (u16 big-endian), 4 bytes ignored, the data; one message per
+    TCP read (the payload pauses 40 ms after each). Game -> shell: 0 keepalive, 1 launched, 2
+    assets loaded, 3 attract, 4 / 5 attract picture / video, 6 credit used (the game takes it
+    itself), 7-31 the race's progress, 48 security challenge, 49 shut down; shell -> game: 64
+    cabinet configuration (`SET_SKU`: cabinet type, first view; sent at launch: `[0, 0]`, the
+    races' first view being the test menu's INITIAL PERSPECTIVE whatever is sent), 65 credits
+    (count, part credit, credits a game), 68 the answer, 69 reset, 70 exit. A game needs
+    `CreditValue` >= `GameSettings.ini`'s cost. The answers are checked by
+    `Sega.Sequrity.SecurityChallengeSuccessful`, replaced through IL2CPP (its compiled code
+    starts with a jump to the payload's, true): the payload echoes the challenge.
+  - *Settings.* `C:\Sega\ShellData\ShellData.ini` (the profile's copy: the joystick and
+    throttle calibration over the whole 0..4095 range, no link play) and `GameSettings.ini`
+    (the dump's); `[Credit] Freeplay` written by the payload. Scores and the operator's settings
+    in `C:\Sega\GameData` (`score.bin`, `system.bin`, made with the defaults when missing).
+  - *Board.* UnityPlayer registers Unity's input functions with `il2cpp_add_internal_call`
+    (taken from its `GetProcAddress`): the payload registers its own. `IOManager.init` picks its
+    buttons from the first `Input.GetJoystickNames()` entry: the payload's list is one empty
+    name, the cabinet's board (`segaJoystick`): `Button8` start / decide / boost (B1), `Button9`
+    view / shot (B2), `Button6` roll (B3), `Button2` SERVICE. The stick's axes are crossed:
+    `GetAxis("Vertical")` is its X (+1 left), `"Horizontal"` its Y (+1 pushed forward: up in
+    menus, a dive), `"ZAxis"` the lever (+1 released, -1 full); `ShellData.ini`'s calibration
+    keeps -1..1. Keyboard (`GetKey*`) and mouse report nothing.
+  - *Test mode.* TEST and the coins are the shell's: `IOManager.update` never sets the TEST
+    bit and `RootScene` clears `_enableTestSW` once the shell is connected. The payload replaces
+    `IOManager.getRawInputPadOn` (`raw_pad_old.buttons_on`, TEST added for one frame a press,
+    from `Time.frameCount`) and sets `_enableTestSW` again while TEST is held (from `GetButton`,
+    before `RootScene.Update2` checks it): the game's test mode opens from attract (not during
+    its video, `_bValidTestSW`). In it the stick moves, the trigger enters, TEST goes back.
+  - *Rumble.* The cabinet's bass shaker and woofer play from its sound (their own effects,
+    `SE_TestShaker` / `SE_Shaker88Hz` / `SE_WooferBoom`, only in the test menu's sound test);
+    the joystick has no motor and the game no lamp output (OUTPUT TEST only draws its menu, the
+    shell lights the cabinet). `drone_shaker.rs` detours `SoundManager.playSe(SE, volume, loop)`
+    (`patches::detour`, the original called first): impacts (`SE_clash*`, `SE_sa_clash*`,
+    `SE_hard`), the explosion, water, grass, trees, the boosts, the start, gates and
+    checkpoints are vibration pulses (`FFB_VIBRATION`, a strength and a length each, the
+    strongest kept while they overlap), times `WAL_EUROPAR_FFB` (percent, default 100, 0 off).
+  - *Memory.* A headless run (attract, a race) stays near 200 MB of GTT and 4.5 GB of RAM.
 
 ### 6.3h Konami e-Amusement PC (`crates/payload-konami`)
 
@@ -3809,6 +4188,14 @@ and return -1 done (true), 0 failed (false).
   one per pull; off the screen, the shot reloads (`offscreen`, the pointer out of the window).
   The game's 5-point calibration (test menu, `Data/TestDat/gun.1`) is skipped: the calibrated
   branch of the gun read (`jne` at 0x4d1303) is removed, the position is the screen's.
+- **Window size**: windowed, the game takes its window's client size as its view
+  (`GetClientRect`, 0x406c00; full screen, the configured 640x480) and casts the shots in it.
+  The Sinden frame forces the window to the screen: a 1920x1080 view drawn into the 640x480
+  back buffer (the picture right once stretched) but the shots cast up and left of the aim.
+  The profile gives the game a 640x480 desktop (`WAL_DESKTOP_SIZE`, the client size answering
+  in its units), fitted 4:3 on the screen (inside the frame: the letterbox's 4:3 picture); the
+  guns' aim, over the screen, is mapped onto that picture (`screenshot::picture_rect`, the
+  crosshair's), off it is off the screen.
 - **Coins**: `shaiolib_COIN_count` (coins inserted) then `COIN_consume`; the credits are the
   BM-System's (`bms_credit_coin_throw`). The dump's settings are FREE PLAY.
 - **Security plug**: the boot asks `shaiolib_SECURE_check_no_error` for each region's plug id
@@ -4484,6 +4871,41 @@ names (`ibb.rs`; the UDP link between cabinets fails to open, the cabinet runs a
 - **Input.** The game's DirectInput keyboard (`data/xml/IBBconf.xml`'s debug keys) gets no
   device (`WAL_DINPUT_DISABLE=1`).
 
+#### Mocap Sports (IMS)
+
+MOCAP SPORTS (2009-11-05 build `IMS:U:A:A:2009110503`, Direct3D 9, 1024x768) is `ims.exe`:
+baseball, tennis and boxing played with two motion controllers. `libacio.dll` is the payload
+(the card readers and the two IMSI controllers); the game also loads `dllibacio.dll` with
+`LoadLibraryW` (its HBHI board: test, service, coins, the players' START, security plug
+`GQIMSJAA`), which gets the payload again (`ims.rs`); its `libbms.dll` imports (BM-System) are
+pointed at the payload's functions. The dump's `d3d9.dll` is a third-party PC layer: hidden.
+
+- **Controllers.** `ac_io_imsi_get_control_status_buffer(node, buf)`, nodes 0x10 / 0x11 (players
+  1 / 2), 0x30 bytes: +4 bit 0x40 button 1 (the test menu's OPTION BUTTON), +6 bit 0x40 button 2;
+  +0xa/+0xb the stick (u8; x right, y down), mapped onto the game's calibration read from its
+  controller objects (0x5f2b34/0x5f2b38 +0x58..+0x5b; the dump's setting.dat has 0x1c..0xe4:
+  the menus move past 65% of it, edge triggered); +0xc/+0xd a 2-axis rate sensor (0x80 at rest);
+  +0x10/+0x14/+0x18 a 3-axis accelerometer (x, z, y; 2048 = 1 g, 0 at rest: the game reads
+  `|x|+|y|+|z| > 1 g` as moving). The boot measures the centres from 10 steady polls.
+- **Swings.** The game high-passes the accelerometer (`f = 0.9 f + delta / 2048`) and reads a
+  swing past 1.0 on one axis (0x4b6b00): x+ overhand (pitch, serve), y+ upward, z+ / z- forehand
+  / backhand; the sports also read the absolute values (swing strength). A gesture button sends
+  one pulse on its axis: 3 g in 2 polls, held 4, back to 0 in 40 (a faster fall reads as the
+  opposite swing).
+- **Boot.** Patched: the JOYSTICK CALIBRATION check (setting.dat's flag, error 0x35), the CLOCK
+  check (error 0x3e), SYSTEM DATA CHECK 1 (`ims.exe`'s SHA-1 trailer, 0x36) and 2
+  (`ValidCheck.dat`'s file hashes, 0x37). The sound setup (0x492d70) reads each wave device's
+  volume with the device number as its handle (`waveOutGetVolume(0)`), which Wine refuses: the
+  boot failed and its cleanup crashed in the font manager (`ims.exe+0x7fab0`). The game's
+  `waveOutGetVolume/SetVolume` are answered by the payload (the PC's volume untouched). Its
+  DirectMusic needs Microsoft's (`tricks`, with dsound: Wine's lacks an interface dmusic asks for).
+- **Picture.** It resets its device to a 1024x768 full screen mode: windowed 1024x768
+  (`WAL_D3D9_WINDOWED_SIZE`) in a screen-sized window, shown 16:9 (`WAL_D3D9_ASPECT`: the
+  cabinet's wide monitor widens its squeezed picture).
+- **Free play.** The test menu's FREE PLAY is settings item 13 (0x5f2aac, its first byte),
+  held at the common free play option from the board's first polls (before the game hands its
+  coin options to BM-System).
+
 #### Bishi Bashi Champ Online (E99)
 
 Bishi Bashi Champ Online (2005 build `E99:J:A:C`, Direct3D 8, 640x480) is
@@ -4509,6 +4931,56 @@ its `usb*` calls (cdecl).
   call (rva 0xc1501) answers true.
 - **Drive D:.** `D:/E99/data`, `D:/E99/save`, `D:\romcheck.*`: redirected to the dump root
   (`WAL_KONAMI_DDRIVE`, default `..\..` from `E99/bin`).
+
+#### Horse Riders 2 (I23)
+
+Horse Riders 2 (2009, `I23:J:B:A:2009051500`, Direct3D 9, 1360x768) is `game.exe`, run twice: the
+cabinet's game station and the shop's center station (the races the stations share, its own
+screen). The payload is installed as `EloPubIf.dll` (the Elo touch driver's library, three
+imports: `EloGetScreenInfo` one screen, `EloGetBeep` / `EloSetBeep` done) (`hr2.rs`). The dump's
+`d3d9.dll` / `d3d9_new.dll` (a PC compatibility layer) are hidden.
+
+- **MiCom bus (COM2, 57600 8N1).** `yaqexio/micom`: frames `0xAA node type cmd seq len data
+  sum` (sum of the bytes after `0xAA`; `0xAA` / `0xFF` sent as `0xFF, !byte`); answers carry
+  `node | 0x80` and the request's type, command and sequence. The bus starts with `0xAA` bytes
+  the boards echo (10 in a row). Node 1, the sub I/O board (type 0x300, firmware
+  `subio105.dat`), node 2 (type 3, `arw13t100.dat`). Type 0: 1 init (answer 2), 2 version (44
+  bytes: type, flag, major/minor/revision, product code, date, time; no firmware update). Node
+  1: 0x14 the I/O status (14 bytes: three switch bytes, bit n = byte n/8 bit n%8, 3 coin mech,
+  4 service, 5 test, 16 the game station's ACTION button; the two coin counters, 16-bit big
+  endian), 0x48 33 zero bytes, 0x62 / 0x72 / 0x92 the card sleeve dispenser (2: ready). Node 2:
+  0x34 the asked number of zero bytes. Other commands: `[0]`.
+- **Cameras (COM1).** The "creco" card cameras (`data/creco/prog.zin` downloaded at boot):
+  frames `0xAA n1 n2 n3 part1 part2 part3 sum` (sum from `0xAA`), the command in part 1;
+  answered present and idle (2 version "CRECO", 3 / 5 status, 6 calibration, 0xfc / 0xfb / 1
+  echoes). Their boot result is the station's role: answered, the game station; COM1 silent,
+  the center (the app object's flag +0xd4); COM1 absent is PCB error 2-1500-0001.
+- **Center station.** The profile's background program `game.exe -center`: its drives are
+  `nvram_center\D|E|F` (its setting.bin makes it the center), its kernel objects renamed
+  (`walhr2c_` prefix), its window hidden, its sound off, no inputs. The stations talk UDP
+  15700 (search, broadcast) and 5700: linked on the PC (`link.rs`, game station 127.0.0.10
+  cabinet 1, center 127.0.0.11). Each station gets its own card (MAC `00:0c:29:48:52:20/21`,
+  e-Amusement's hardware id) and one operational Ethernet interface, index 1 (`GetIfTable`),
+  its address on it with a /24 mask (`GetIpAddrTable`): with the PC's cards the center never
+  answered (5-2503 "cannot communicate with the center station").
+- **Boot.** The cabinet drives of the game's libraries redirected too (AVS's
+  `D:\avs_backup\dev\nvram`, mounted from `eam3util`'s `CEamuseUtil::Boot("D:\\")`: else
+  "mount /dev/nvram failed" and an AVS abort at the first write). e-Amusement: its adapter
+  search without WMI (`CEamuseUtil::SetNoWMIMode`; the WMI search renews the card's DHCP
+  lease under Wine and never returns), NETWORK OPTIONS e-AMUSEMENT set off (settings `0xa87e88`
+  +0x54; else 5-2002 "cannot communicate with the center server"; `WAL_KONAMI_EAMUSEMENT=1`
+  keeps it). Patches: the security plugs present (`0x5ce6d0`), the boot ROM CHECK re-hash
+  skipped (`0x462530`), the offline address check passing (`0x5b8a80`), the attract's
+  e-AMUSEMENT box hidden (`0x402b60`), the touch calibration off (`0x44e300`).
+- **Free play.** COIN OPTIONS FREE PLAY (settings +0x38) set from `WAL_FREEPLAY` once the
+  settings are loaded.
+- **Touch.** The game reads the window's mouse messages through a `WH_GETMESSAGE` hook: the
+  real mouse's become `WM_NULL` there; the touch is player 1's pointer posted as the mouse, in
+  the game's 1360x768 pixels (calibration off), once its extra I/O class exists (`0x19758d4`
+  +0x30c; a message before it is a null object).
+- **Picture.** Windowed 1360x768, stretched to a screen-sized borderless window
+  (`WAL_D3D9_WINDOWED_SIZE`). The game's master volume (`mixerSetControlDetails`) is left alone.
+- **Logs.** `WAL_KONAMI_AVS_LOG=1`: AVS's and the game's own log (MiCmd, boot steps).
 
 #### Dance Dance Revolution 2013 (MDX)
 
@@ -4773,6 +5245,148 @@ payload starts then, with gamekgg.dll as the game module (arkkgg's own lookups, 
 - **Flow (headless tests).** Touch → e-AMUSEMENT PASS (SKIP: guest) → story → "Charge Your STE"
   (1-5 credits, touch) → ... (not driven further headless).
 
+#### Monster Retsuden Oreca Battle (KEP, MKD)
+
+Monster Retsuden Oreca Battle (game code KEP, model `MKD:J:A:A:2020091000`, the Asian English
+release, Direct3D 9, a 1080x1920 portrait picture) is `modules/arkkep.dll` (the `.windowsloader`),
+run by `wal-avs-boot.exe` (AVS2 2.16.7); arkkep loads `game.dll`, the game, and the common payload
+starts then (`kep.rs`). A card battle game: monster cards (QR codes, 40 bytes) shown to the
+cabinet's camera summon the team, the winner's monster is printed as a new card.
+
+- **Boot.** `prop/eamuse-config.xml` has no `/ea3/soft`: wal-avs-boot takes the soft id from
+  `prop/bootstrap.xml` (`<security_code>` G?MKDJAA, `<release_code>`). The nvram is AVS's block
+  file system (`conf/nvram`), not plain files: wal-avs-boot copies `bootstrap.xml`'s `<default>`
+  files in with `avs_fs_copy` when missing (`/dev/nvram/coin.xml` otherwise: a fatal ea3-pos
+  error).
+- **Free play.** The e-Amusement credit system's `coin.xml` `<freeplay>` and the test menu's
+  `testmode-v.xml` `coinOptions/freeplay` (CRC-32 in `testmode-v.crc`) are set, but the game
+  starts on its PLAY FEE (`coin_value`): 32-38 are Free Play with 0-6 cards printed out.
+  `WAL_KONAMI_FREEPLAY_FEE` (33: the winner's card) is written there with free play on (off: 1
+  coin 1 credit when it was a free play fee). All edits go through AVS (copied out to
+  `/wal-nvram.tmp`, edited, copied back).
+- **P4IO** (`kep_io.rs`): found with SetupDi (`{8B7250A5-4F61-46C9-843A-E66806476A20}`, hooked on
+  arkkep: `\\.\P4IO`); `AA cmd seq len` packets (0x01 its version, "KEP"); `DeviceIoControl`
+  0x801 the 16-byte inputs: lever up / right bits 0, 1, down / left bits 8, 9 (the test menu's
+  INPUT CHECK), left / right buttons bits 2, 10, coin 24 (and the coin counter, bytes 12-13
+  big-endian), service 25, test 28.
+- **Printer.** arkkep imports CPUSBXPKM.dll (its MUsbPrIf.dll missing: error 126): the payload is
+  installed under that name (`payload_install`, 8 stdcall exports in `libacio.def`): one printer
+  ("KEP001"), 500 cards left, media type 2 (`WAL_KONAMI_KEP_MEDIA`; 3: "Invalid ink ribbon"). A
+  printed card (1072x712, a quarter turned) is saved as `printer\card-NNNN.bmp` in the run
+  directory, the job callback called (stdcall, 5 arguments).
+- **Camera.** `-nocam` (Camera Error 5-1504-0000 otherwise); arkkep's QR decoder (libzxing.dll,
+  cdecl `Decode(w, h, bgr)` every frame while a scan screen is up, `GetData(buf)`) is hooked: true
+  once per scan, then the card's 40 bytes.
+- **Cards** (`kep_cards.rs`). Monster cards are scrambled (type 6) with a checksum: the payload
+  calls the game's own functions (game.dll, `thiscall` on its card database at rva 0xc46704):
+  `make(code, card, -1, 0, 0)` (rva 0x2e0c0, a fresh level 1 card of the monster) and
+  `encode(card, out)` (rva 0x2f300, as printed). The game's QR writer (rva 0x1670d0) is hooked:
+  the data of each printed card is saved beside its picture (`card-NNNN.qr`, hex). The monster
+  list is `data/card/chd.bin` (LZSS, Okumura's 4096-byte ring; Shift-JIS CSV: code, Japanese name,
+  card number `OBnn-nnn`, stars): 784 cards. Player cards (`PLAYERID`) exist in the code but the
+  game printed none in a whole game and refused a made one: not offered.
+- **Binder** (`kep_binder.rs`, `kep_art.rs`): `card` (F4) opens it over the picture: the printed
+  cards (upright), then the monsters by series; the stick moves, start shows the card (the game
+  reads it on its scan screens: "Scan your leader card!", "Scan your next monster!"), b1 / b2 the
+  tabs, the game gets no buttons while it is open. The monsters' pictures are their archives'
+  art (`data/afp/01monsters/afp_c<code>.ifs`, Konami IFS: a big-endian header, a kbin manifest,
+  the images in `tex` named by the MD5 of their name, LZ77, DXT5 with 16-bit words byte swapped):
+  `C<code>_pic_a` (bosses `C<code>_pic`) and the English name, a picture only (`C<code>_name`).
+  690 of the 784 cards have art in this dump.
+- **Display.** A borderless 9:16 window centered on the screen (`WAL_D3D9_ASPECT=9:16`,
+  `WAL_WINDOW_SIZE=aspect`). The English text needs no Japanese locale.
+- **e-Amusement.** The fake server (`WAL_KONAMI_EASRV`): the game boots online
+  (`boot_status 2,0,0`).
+
+#### Otoca D'or (NCG)
+
+Otoca D'or (game code NCG, model `NCG:J:A:A:2019012900`, Japanese, Direct3D 9, a 1080x1920
+portrait picture) is `contents/modules/arkkep.dll`, an older ARK engine than Oreca Battle's, run
+by `wal-avs-boot.exe` (AVS2 2.17) from `contents/`. A music card game: a doll card (a QR code)
+shown to the camera brings the player's doll to a rhythm battle, dress-up follows and the doll
+is printed on a new card.
+
+- **Start.** arkkep loads `game.dll` twice (looking for `gameInit`, unloaded, then `gameMain`):
+  arkkep's `GetProcAddress` is hooked and the common payload starts on the copy whose
+  `gameMain` runs (`ncg.rs`). `-window`: fullscreen asks for a 1080x1920 display mode
+  (Application::initialize returns 5 without it).
+- **Security.** ESS.dll's four `ess_usbkey_*_check_*_key` return 0 (key found; error 5-1503
+  otherwise).
+- **P4IO** (`kep_io.rs` on `p4io.dll`'s imports): Oreca's board and inputs.
+- **Printer.** CPUSBXPKM.dll as Oreca's (`kep.rs`); arkkep keeps only printers of type 0x870
+  (the search entry's second word: "invalid printerID(0)", error 5-1506 otherwise).
+- **Camera.** libcamera.dll (cdecl, status 0) answered by a camera of grey 640x480 frames
+  (error 5-1504 otherwise); QRDecode.dll (stdcall `QRDecoderInit`, `QRDecode`, `QRGetCount`,
+  `QRGetInfo`) answers the binder's card once: version 3, level H, byte mode (the result's
+  header the reader checks: 3, 3, 3), 24 bytes.
+- **Cards.** 24 bytes: word 4 the type (high half; 0xd011 a doll card) and a byte-sum checksum
+  (low half, also the key's seed), the rest XORed with a 512-byte key of game.dll (per type).
+  A doll card (game.dll's reader at rva 0x126590): the card number (8 letters of
+  `0123456789ABCDEFGHJKLMNPRSTUWXYZ`, 5 bits each), the doll (word 1 bits 10-16), its card
+  background (17-26) and level (27-31), its outfit (six 10-bit pieces, words 2-3). The
+  binder's dolls are level 1 in their dollinitdata.csv outfit (card background 1). game.dll's encoder (rva 0x125fb0)
+  is hooked: each printed card's code is saved beside its picture (`printer\card-NNNN.qr`).
+  A rival card (type 0x417e, its own key at rva 0x1ea8a0; reader rva 0x127400, maker rva
+  0x127610): a card number, the rival (rivalcard_basedata.csv, word 2 bits 12-21), its rarity
+  (22-25; 3 Queen Rare) and seven 4-bit values. The binder's Rivals tab holds all 37 at rarity 3
+  (`WAL0R0nn`), shown after the doll card's play menu's "ライバルカードで遊ぶ" (play with a
+  rival card; `checkRivalCard` answered ok).
+- **e-Amusement** (`easrv/ncg.rs`, after Asphyxia CORE's otoca plugin): ealocal.dll's `game`
+  module: new players and dolls, the printed cards' numbers (`setCardInfo`), the scanned card's
+  player, doll, closet and scores (`getCardInfo`; an unknown card status 1, the game plays it
+  from its code: an offline play, its card printed "OFF"), stamps, items, key cards, missions;
+  kept in `dev/nvram/easrv/NCG.kbin`. Every play starts from a doll card (the "first time?"
+  question only explains it): the binder's fresh dolls are numbered `WAL0D0nn` (doll nn), and
+  the server makes a new player and doll of such a card each time it is scanned (as the shop's
+  cards bring one), so the play is online and its printed card is the player's. Its names are
+  "わたし" and the doll's (Shift-JIS, as every string of this module): the letter scene draws a
+  name with the picture of its length (`afp_name_<n>`), none for an empty name (a crash).
+- **Free play.** coin.xml's `<freeplay>` (plain nvram files here): wal-avs-boot sets it through
+  AVS for an arkkep game without `prop/bootstrap.xml`.
+- **Heap.** `WAL_KONAMI_AVS_HEAP_MB=64`: the 16 MB default runs out once a card is read
+  ("afpu-heap: malloc failed", a fatal error).
+
+#### Silent Scope: Bone Eater (NDD)
+
+`silent-scope-bone-eater-native`: the cabinet's own `game/modules/arkndd.dll` (AVS2 2.16.3, 64-bit),
+run by `wal-avs-boot64.exe` from `game/`; it loads `gamendd.dll` (Direct3D 11) twice, the game
+running in the second copy. The payload is its `libacio.dll` (`ndd.rs`: BMPU and NDDB boards, the
+projector on COM2, the test menu's gun calibration and free play). The cabinet has a portrait main
+monitor, a portrait LCD in front of it and the scope's 800x480 LCD; on one screen of any size:
+
+- **Scene.** gamendd.dll's display setup (rva 0x194008) gets the desktop's size (`ndd_screen.rs`).
+- **Portrait layers** (`ndd_fit.rs`), fitted to the height and centered: the front LCD's picture
+  (`-2Display` blends it over the scene, a multiply), the rear layouts' root nodes as they load,
+  the missions' rear interface and the dialogues' light (over the whole width), the rear movies'
+  sprite. Beside them black in the menus, titles and movies, the scene in the missions.
+- **Scope.** Its window's picture drawn over the main one on the aim while the scope is held, cut
+  to its opening (`subwindow_d3d11::cut`), the window hidden.
+- **Black menus.** The `.uanime` animations' types are Japanese words, converted from UTF-8 to the
+  ANSI code page and compared with Shift-JIS ones: on a non-Japanese system none loaded and the
+  mode select stayed black. gamendd.dll's conversions use code page 932 (`codepage::install_module`).
+- **Aim.** `arkNDDIOGetInput` given over the whole screen (800x1280 with margins on the cabinet): the
+  missions' rays; the menus' position in the portrait picture, and out of the missions the aim itself
+  as the cabinet's 800x1280 one: the reticle, the name entry, the passcode's keys and their picture in
+  the scope read it.
+- **Card** (`ndd_card.rs`). The reader is a touch one: a card counts when it comes while the entry
+  flow waits (`arkEntryFlowGetCurrentScene`: 1). One configured in the GUI (`WAL_KONAMI_CARD_PIN`,
+  unless `WAL_KONAMI_CARD_AUTO=0`) is touched 1 s after that, and its passcode put in the keypad's
+  object (its update's vtable slot, rva 0x10ca728: text +0x1f8, changed +0x409, in use +0x454,
+  complete +0x455), the registration's and the login's alike. Otherwise the `card` control touches
+  it and the passcode is shot in the scope. The player's data: `playerdata.usergamedata_send` /
+  `_recv`, records `USRDAT01`-`05`.
+- **Texts** (`ndd_text.rs`): Wine's GDI+ leaves the alpha of what it draws on a DC at 0.
+- **Shader cache.** `conf/raw/aska/AHSLDiskCacheDX11` (a file): the engine shows a cyan and black
+  checkerboard while it compiles a shader. Keep the dump's; the payload makes its folder.
+- **Native Windows.** gamendd.dll keeps heap pointers in 32 bits (rva 0x8c21a, `mov ecx,
+  [rbx+38h]`): `wal-avs-boot64.exe` is linked without high-entropy ASLR (`crates/loader/build.rs`),
+  its heaps under 4 GB (an access violation at the start otherwise; Wine's heaps are low). The
+  launcher's window fitting is off (`WAL_D3D_BORDERLESS=0`, `WAL_WINDOW_SIZE=none`): it took the
+  engine's first 1280x720 swap chain for the picture's size.
+- **e-Amusement.** The loader's server answers the boot and keeps the card and its play
+  (`dev/nvram/easrv/`); without a card, a guest. `WAL_KONAMI_ARK_LOG=1` logs the ARK
+  engine's trace.
+
 #### Silent Scope: Bone Eater (NDD), Widescreen Edition
 
 Silent Scope: Bone Eater (game code NDD, 64-bit, Direct3D 11) runs as its community Widescreen
@@ -4781,7 +5395,7 @@ with its own hooks; source at github.com/natemac/SilentScope-BoneEater-Widescree
 runs `arkndd.dll` / `gamendd.dll`, emulates the cabinet's boards itself (the gun on the BMPU
 status buffer) and draws the portrait main screen, the front LCD and the scope on one 16:9
 picture. The `.windowsloader` names `game\BoneEater.exe`, the profile gives it the edition
-launcher's arguments (`launch-settings.json` defaults). The payload (`ndd.rs`) is its
+launcher's arguments (`launch-settings.json` defaults). The payload (`ndd_ws.rs`) is its
 `dxva2.dll` import (override `n,b`, the one function forwarded to the system's), loaded before
 the runtime's `main`:
 
@@ -5230,6 +5844,183 @@ logs; its `TopData.db` (SQLite) holds the settings and the guns' aim calibration
 - **Dongle.** The developer's switch `C:\Boys` (`HASP.EnvConfig.IsBoys`: no retool request,
   unlimited time): the payload creates it.
 
+#### Dinosaur Era
+
+The "Boys" water gun cabinet (Coastal Amusements, `DinosaurEra.exe`, Unity 5.6, Mono
+`mono.dll`, 32-bit, version V7.9), four guns on potentiometers. The dump came with a community
+PC mod, removed from it (`DinosaurPC.dll`, `DinosaurOutputs.dll`, DemulShooter, an AutoHotkey
+launcher, `PCControls.ini`); its `Assembly-CSharp.dll` is the mod's copy without the outputs
+calls (`.cursor-hide.original`), which still calls `DinosaurPC` where the game's own code was
+deleted (no clean copy exists). `dinosaurera.rs` (`WAL_ARCADEPC_BOARD=dinosaurera`) rewrites
+those methods' IL from a thread attached to Mono once `Assembly-CSharp` is loaded, before the
+first scene, each checked against the dump's bytes (the tokens of `DinosaurPC`'s member
+references):
+
+- **Boot.** `BootLoaderBuilder.OnEnable`: `DinosaurPC.Initialize` turned into `nop`s (the scene
+  `RootGame` at once, no board search: the dump's `Uart/*.ini` are `UartSetting_2`'s).
+- **Board.** `UartToolsCreator.CreateTools` returned the mod's transport: replaced
+  (`Mono::replace`, after `Mono::no_inlining`: a 7-byte method is otherwise inlined into its
+  caller) by the payload's, which adds the game's own `UsbUartCommunication` to the object
+  (`GameObject.AddComponent(Type)`) and starts it (`InitCommunication`). It polls
+  `TOPUSB.dll`'s `USB_Routine` (stdcall), resolved to the payload's: 32-byte frames, `AA`, the
+  inputs at their `Uart_ReadSetting.ini` places (byte, bit 8..1 from the high bit, length; read
+  at start), the frame count at 30, the complement of the 31 bytes' sum at 31. The operator's
+  keys (`EnterMenuButton` / `MenuDownButton` share a bit, as `InsetCoinButton` /
+  `MenuLeftButton`), each player's `Coin<n>` and `StartButton<n>`, `LowWater` and
+  `NormalWater` set (as the mod's board: no water warning). The PC's frames
+  (`Uart_WriteSetting.ini`) to the network outputs.
+- **Triggers.** The layout has no `ShootButton<n>` (never pressed); each button's input also
+  asks its debug key (`HandleKeyboardInput.ReceiveInput`, `SoftDebugKey`: starts A S D F,
+  triggers Z X C V), replaced by the payload's: that player's start or trigger.
+- **Aim.** `ADMapTools.UpdateAD` replaced: the player's gun as `Percent` (-1..1, y up).
+  `GetCameraPosi(Camera)` returns a `Vector2` (a native returning a structure is avoided on
+  x86): its 13 bytes call `GetUartData()`, whose 78 bytes (only the calibration menu reads it
+  otherwise) compute `((Percent + 1) * 0.5) * Screen.width / height`.
+- **Dongle.** `RetoolHandle` (`BoysFrameworkTools`) no longer starts `HaspRetoolBuilder.Handle`
+  (`pop; ldnull`), `IsFinish` read as true; `C:\Boys` created. `DinosaurPC.CoinDown` and
+  `NeverMouse` answer false.
+- **Free play** (`WAL_FREEPLAY`, on by default): `GameSetting.IsFreePlay` (the menu's
+  `Value_FreeGame`) answers the option.
+- **Crosshairs** (`WAL_CROSSHAIR`, on by default: the game draws no sight). The common
+  crosshairs' pictures (style, size, each player's PNG image and tint, hidden while still) over
+  the Direct3D 11 picture: `crosshair::init_d3d11`, the pictures as `images_d3d11` quads at
+  each player's aim, their width following the screen's aspect; four players.
+
+#### Master Sniper
+
+SY's two-gun sniper cabinet (`MasterSniper.exe`, Unity 2019.3, Mono `mono-2.0-bdwgc.dll`,
+32-bit, portrait 1080x1920). The dump's `Assembly-CSharp.dll` is a PC conversion (the SY Fire
+board code of Top Gun's framework left out: `SYFireAndroidIO` opens no port, `IOManager` checks
+no dongle) hooked by a community mod: five calls into its assemblies at the start of
+`Main`3.Update` (`DesktopControls.Tick`), `MSMain.InitGameSettings` (`DesktopControls.Configure`,
+which also loads `MSMod.dll`), `MSGameFunc.SpawnFireEffect`, `MSPlayer.Update`,
+`MSSpawnCollector.OnBulletHit` (`MasterSniperOutputs.Shot` / `Poll` / `Impact`). The profile
+hides the mod's files (`MSMod`, `DesktopControls`, `NativeGunFeed`, `MasterSniperOutputs`,
+`MasterSniperBridge`, `MasterSniper.ini`, its log, AutoHotkey script and backup);
+`mastersniper.rs` (`WAL_ARCADEPC_BOARD=mastersniper`), from a thread attached to Mono once
+`Assembly-CSharp` is loaded (before the first scene):
+
+- **The mod's calls** turned into `nop`s, each checked against the dump's bytes (a `call` of a
+  member reference, the instruction after it).
+- **Settings the mod forced.** `useLicence` read as false (`MSMain.InitGameLicence`,
+  `MSFlowLogin.On`: the licence counts coins down to an "overdue" error), `setDefaultLanguage`
+  true and `language` from `WAL_MASTERSNIPER_LANGUAGE` (`MSMain.InitGameSettingsData`): each
+  `ldfld` replaced by `pop; ldc.i4.<n>` (the field's token from `mono_class_get_field_token`).
+  Free play (`WAL_FREEPLAY`): `switchModeData[0]` (`GameData.Set`), two seconds after the game
+  has loaded its data.
+- **The board.** The game reads its keys from `GameBase.IO.KeyController` (locked: the cabinet's
+  serial thread called it) and each gun's place from `SYFireAndroidIO.GetGunPosition` (Unity
+  pixels from the top left). The payload's thread finds them through
+  `SingletonComponent<GameManager>.m_instance` and calls `SetKeyState` / `SetKeyCumulativeState`
+  / `SetKeyData` / `SetGunPosition` (`mono_runtime_invoke`): per player (`key + 100 * player`)
+  the trigger (`P_FIRE` 116 pressed for one poll, `P_DOWN` 101 held), the scope (`P_UP` 100),
+  left / right (102 / 103), start (105), coins (`P_COIN` 106, counted), a shot off the picture
+  `P_OUT_RANGE` (119: the game's "please aim at the screen"); the operator's
+  `SETTINGS_CONFIRM` / `UP` / `DOWN` (2 / 3 / 4). `P1_CtmRecoil` / `P2_CtmRecoil` pulse at each
+  shot.
+- **Display.** `WAL_DESKTOP_SIZE=1080x1920` (its UI is laid out for it), the dump's bezel art
+  (`Bezel/MasterSniper-Bezel-2160p.bmp`, its opening fitted to the window), the payload's
+  crosshairs (Direct3D 11).
+- **Landscape** (`WAL_UNITY_LANDSCAPE=1`, the profile's default, `mastersniper_wide.rs`): the
+  portrait setup undone (`topgun2_landscape::prepare`), the game full screen at the desktop's
+  size. The bezel's parts are drawn beside a 9:16 column while no stage is shown; a stage is
+  the current `GameUIView` in place (the game moves hidden views to `Screen.width * 5`).
+  - `CanvasScaler.HandleScaleWithScreenSize` reads `m_ScreenMatchMode` as `Expand`: every canvas
+    keeps 1920 units high, so the whole 1080 wide portrait layout fits, centred, in a wider
+    canvas (`screen_w / screen_h * 1920`).
+  - The HUD is moved once per frame from `Main`3.Update`: the mod's former `DesktopControls.Tick`
+    call (a `nop` above) is made a `call` to `WindowsUtils.SetNoTitle` (static, unused), which
+    `Mono::replace` points to the payload. Its table (paths under `Canvas_03` / `Canvas_3D_Text`
+    / `Canvas_05`):
+    - the top frames (BULLET, TIME, their light effects) shifted to the canvas's sides;
+    - the tips and credits shifted to the sides;
+    - the dark backdrops (the HUD's, and those of the continue / game over / boss / ready /
+      round / tip screens) stretched to the canvas's width.
+    - The 3D numbers (`Canvas_3D_Text`, a perspective camera's canvas) are placed on the screen:
+      bullets and time, each 2P player's bullets, and the hit counter. Their roots' Animators
+      reset their transforms each frame, so each is put under a new `RectTransform` (same
+      parent and sibling index). That wrapper is turned around the camera onto the screen point,
+      x moved by a part of the extra width, and scaled by `(cos after / cos before)^1.5` around
+      the element, so it keeps the same size on screen.
+    - The game sets each value it owns again (a value other than the last one set is taken as
+      new).
+  - The scopes (`Canvas_02/p1_sight`, `p2_sight`): `ZoomFunc.ZoomIn` places them in screen
+    pixels on a canvas that is now scaled `screen_h / 1920`. Their position is divided by that
+    scale, so each scope circle is centred on its gun.
+
+The attract movies (H.264 in `sharedassets0.resource`, Unity's `VideoPlayer` through Media
+Foundation) need two runner fixes, not in GE-Proton11-17 (black screen there):
+- mfreadwrite: Unity sets shared D3D11 output textures on the source reader's video processor,
+  then changes the output type. The reader recreated its transforms, losing those attributes
+  (`MF_E_ATTRIBUTENOTFOUND`, then a NULL `GetSharedHandle`). It now sets the type on the
+  existing processor.
+- winedmo: the video processor's D3D sample pool stopped at 10 samples and then gave system
+  memory samples. Unity holds more and fails on `IMFDXGIBuffer` after about 15 s, so the pool
+  now grows to 32.
+
+#### Dinosaur Era X-Treme
+
+The same water gun cabinet's X-Treme edition (`DinosaurEraX.exe`, Unity 5.6, Mono `mono.dll`,
+32-bit, `85597412_Water`: `WATER_4P`, version V7.9, 13-point gun calibration), the board of
+`dinosaurerax.rs` (`WAL_ARCADEPC_BOARD=dinosaurerax`). The dump came with the same community PC
+mod: removed (`DinosaurPC.dll`, `DinosaurOutputs.dll`, `Controls` with DemulShooter, the
+AutoHotkey launcher, `PCControls.ini`, its log). Unlike Dinosaur Era's, the dump's
+`Assembly-CSharp.dll` was rewritten once, offline: the mod's copy without the outputs calls with
+its eight `DinosaurPC` call sites given back the game's code (the methods the mod replaced were
+gone; the compiler-generated coroutines they started were still there), no reference to the
+mod's assemblies left:
+
+- `BootLoaderBuilder.OnEnable`: the settings database opened (`DataBase.InitDataBase`, closed by
+  `DestroyBuilder`), its coroutines started: `UartHandle` (the board search through
+  `BoysUSB.dll`'s `hid_open`, the found board's `UartSetting_<n>` copied over `Uart/*.ini`, then
+  `RootGame`) and `TextHandle` (the loading text).
+- `UartToolsCreator.CreateTools`: `UartFileReader.InitReader()` (its only caller), then
+  `UsbUartCommunication` (`UartType` 0) or `SerialPortUartCommunication` added to the object
+  and started (`InitCommunication`).
+- `HaspRetoolBuilder.Handle`: its own coroutine (`<Handle>c__Iterator0`).
+- `ADMapTools.UpdateAD`: `Percent` from the mode (`ADDataPercent`): the board's potentiometers
+  (`GetUartData`) through the calibration (2 points: `GetPercent_P2(0, 1)`; 13 points:
+  `GetPercent_P13` with the centre 6 and the corners 0, 2, 10, 12), the mouse or the automatic
+  aim. `GetCameraPosi(Camera)`: `Percent` (the calibration's points at +-`Scale` of the screen,
+  0.7; the mouse's +-1 its edges) in the camera's `pixelRect`.
+- `HandleKeyboardInput.ReceiveInput`: `Input.GetKey(SoftKey)`; `UsedCoinsCounter.Update`'s
+  debug coin `Input.GetKeyDown`, `PlayerButtonDebug`'s debug fire `Input.GetMouseButton(1)` (the
+  mod's names, `CoinDown` / `NeverMouse`, kept their branches).
+
+The payload:
+
+- **Board search.** `hid_open` answers the second board only (`0483:5750`, the dump's
+  `Uart/*.ini` are `UartSetting_2`'s: the copy changes nothing).
+- **Board.** `TOPUSB.dll`'s `USB_Routine` (stdcall), answering for that board: 32-byte frames,
+  `AA`, the frame count at 30, the complement of the 31 bytes' sum at 31. Byte 1 the operator's
+  keys (menu / down 0x08, up 0x04, right 0x02, left / OK 0x01, which is also the service coin),
+  byte 2 the water tank (no low water warning 0x80, normal 0x20), each player's six bytes from 3:
+  coin 0x80, start 0x40, the gun's potentiometers (16 bits each, big endian).
+- **Guns.** The profile's `GunAdjustData.ini` (a file of the run directory) holds a linear
+  calibration for the four guns (point (u, v) of the 13 at `2048 + 1000 u`, `2048 + 1000 v`):
+  each gun's place on the picture is sent as `2048 + 1000 (2x - 1) / 0.7` (y up), kept while it
+  points off the picture. The common crosshair (`pointer_d3d11`, four players) is on by default:
+  the game draws only its water.
+- **Triggers.** The board has no trigger (`ShootButton<n>` is in no layout); the game also asks
+  the debug keys (`SoftDebugKey.PlayerShootButtonKey`: Z X C V): `ReceiveInput` replaced
+  (`Mono::replace`), those keys the players' triggers, the others never pressed.
+- **Dongle.** `C:\Boys` created (no retool request, no licence time).
+- **Free play** (`WAL_FREEPLAY`, on by default): `Value_FreeGame` of `BackstageDataBase.db`'s
+  `GlobalSettingTable` (`Name1`), written at start through the game's own `sqlite3.dll`.
+- **Display.** Unity full screen at `{aspect_width}` x `{aspect_height}` (`WAL_D3D9_ASPECT`
+  16:9); the profile's `BackstageConfig.ini` has `FullResolution = 0,0` (`GameWindowTools` then
+  keeps that size instead of 1920x1080). On a screen not 16:9 the payload gives the game a
+  desktop of that size (`WAL_DESKTOP_SIZE`, fitted, stretched with `WAL_KEEP_ASPECT_RATIO=0`):
+  the interface and the calibration are laid out for 16:9 (at the screen's size it was cut at
+  the sides and the aim off).
+- **Outputs.** The PC's frames (`Uart_WriteSetting.ini` of `UartSetting_2`): `Pn_WaterFire`
+  (small or big water gun), `Pn_LmpGun`, `Pn_LmpStart`, `Pn_GunMotor` / `Pn_CtmRecoil`,
+  `Pn_SeatMotor`, `WaterFog`, `MachineTopLight`.
+- Verified headless (2026-12-11): attract in free play, the operator menu (menu, down), coin and
+  start, stage select, a game: player 1 aims across the screen (the crosshair on the water's
+  splash), shoots, hits and scores; 1920x1080 and 1280x1024 (letterboxed 16:9); outputs (start
+  lamps blinking, the water gun while shooting, the seat motor).
+
 #### Hot Shots Fire Rescue
 
 Dacheng's "UAF" framework (`FireHero.exe`, Unity 2019.2, IL2CPP, 32-bit: `GameAssembly.dll`,
@@ -5567,10 +6358,67 @@ board `mame` (`mame.rs`):
 - **Startup popups.** The warnings screen is never skipped while the ROM load reports a missing file
   (the optional `gal3.chd`, replaced by the H.264 media): `WAL_PATCHES` removes the `first_time` test
   of `mame_ui_manager::display_startup_screens` (its later runs' path: no info, no warnings).
+  The fork's acknowledgements screen (gal3 only, "Press any key to continue", at each start)
+  waited for a key: `WAL_MAME_DISMISS=1` (`mame.rs`) presses F13 (no MAME default, no game input)
+  every 10 s in the first minute, an unattended cabinet reaches attract mode.
 - **Display.** DXVK's Direct3D 9; the dump's ReShade (`d3d9.dll`) is off by default (`reshade:
   false`: the game ran far below full speed with its effects). Under wined3d the laserdisc picture
   was green stripes (the emulation's own snapshots were right). `WAL_MAME_STRETCH=1` (GUI option)
   writes `keepaspect 0` to `ini\gal3.ini` at each start: the picture stretched to the screen.
+
+#### Michael Jackson's Scramble Training
+
+Sega's AS-1 motion simulator ride (1993, eight seats) in the dump's MAME 0.289 build (`mame.exe
+as1c`, the AS-1 driver `as1.cpp` of `segas32.cpp`): the laserdisc from `roms\as1c\as1.chd`, the
+ROMs in `roms\as1c.zip`. Same board as Galaxian 3 (`mame`, `mame.rs`: the payload's raw input
+keyboard and guns, `payload_loader`, `xinput1_3` native):
+
+- **Seats.** Each seat has a gun with a fire button (the game reads no aim), two landing floor
+  mats and a seatbelt. `ctrlr\wal.cfg` maps by port tag (`<system name="as1c">`): gun n's trigger
+  is seat n's fire, its trigger 2 both floor mats, any gun's start the attendant's start; the
+  operator panel's test mode F2, its menu previous / next / select the arrows and Enter. Seats 5-8
+  are unmapped (four virtual sticks).
+- **Seatbelts.** The interlocks are MAME toggles, off at each start: the autoboot script
+  `wal.lua` (`-autoboot_script`) fastens the eight (`set_value`). The ride's input test (about
+  85 s in) keeps only the seats that fire then: unused fastened seats do not ride.
+- **Startup popups.** The CHD is flagged as needing a redump, so the warnings screen waits for a
+  key whatever `skip_warnings` says: `WAL_PATCHES` turns `display_startup_screens`'
+  `test sil,sil` (its `first_time` test, RVA 0xA4D231) into `xor esi,esi`: no info, no warnings.
+- **Display.** `-view "mainpcb Game Screen"`: the ride's 16:9 screen without the operator
+  console's. MAME's OpenGL renderer (`-video opengl`): Direct3D 9 under DXVK showed the seam of
+  the screen quad's two triangles. `WAL_MAME_STRETCH` as in Galaxian 3. MAME's `cfg`, `nvram` and
+  `ui.ini` are hidden: written in the run directory, not in the dump.
+
+#### P's Attack
+
+Uniana's two-player gun game (2004, ADChips SE3208 + MagicEyes VRender0 board) in the dump's MAME
+0.289 build (`mame.exe psattack`: upstream's driver, flagged not working, plays fully): the ROMs
+in `roms\psattack.zip`, the CompactFlash in `roms\psattack\psattack.chd`. Board `mame` (`mame.rs`,
+`payload_loader`, `xinput1_3` native):
+
+- **Guns.** The driver's light pen ports (`P1_GUNX`...) follow `GUNCODE_<n>` axes: the
+  operator menu's gun check puts the shots where the guns aim (no calibration in the game or the
+  driver). The game's button 2 is its out-of-screen trigger (reload): `ctrlr\wal.cfg` maps it to
+  the gun's trigger while it points off the screen (the gun's button 5, `offscreen`: the
+  profile's `input.gun.offscreen: b6`; the trigger is button 1 only on the screen) or trigger 2.
+  Starts, coins per player; service (a credit) F1 (`WAL_MAP`), test mode F2.
+- **Free play.** The operator menu's COIN OPTIONS > FREE PLAY is byte 0x21, bit 0x10 of the
+  93C86 EEPROM (no checksum). The autoboot script `wal.lua` sets it from `WAL_FREEPLAY` in
+  MAME's EEPROM data (the `:eeprom` save item `m_data`) before the game reads it. A first boot
+  (no `nvram\psattack\eeprom`: the game writes its factory settings, the `APOR` header first)
+  is changed 2 s after the header appears, then a hard reset (MAME saves the EEPROM, starts the
+  machine again: the board froze on its boot screen after a soft reset); the next starts find
+  it saved. The launcher stops the game with `wineserver -k`: MAME saves nothing else at the
+  end (settings changed in the operator menu, rankings).
+- **Crosshairs.** MAME's own (OpenGL: the payload's Direct3D overlay does not apply): the common
+  `WAL_CROSSHAIR` option writes the `<crosshairs>` of `cfg\psattack.cfg` at each start (`mame.rs`:
+  MAME reads them nowhere else), auto mode (shown while a gun moves, an idle player's hidden)
+  or off.
+- **Display.** `-nowindow -video opengl`, 4:3 kept (`WAL_MAME_STRETCH` as in Galaxian 3), no mouse
+  cursor (`WAL_HIDE_CURSOR`: MAME's arrow showed over the picture with its mouse off). The
+  dump's `psattack.ini` (a window, a bgfx CRT shader, the dump's mouse mapping) is hidden, as
+  MAME's `cfg`, `nvram`, `diff` (the CompactFlash's writes), `ui.ini` and `ini` (the dump's folder:
+  through its link `mame.rs` replaced the dump's `ini\psattack.ini`): written in the run directory.
 
 #### Burning Striker
 
@@ -5722,6 +6570,41 @@ the entry point (`payload_loader`, `xinput1_3` native), board `robinhood` (`robi
   hit, tickets counted), the collect screen, the payout (`96`, then `0` answered), the admin
   switch's I/O check (the switches' names above); the user played it with a gun.
 
+#### The Price is Right Shell Game
+
+ICE's ticket redemption shell game (`data\game.exe` 1.41, "The Price is Right" licence,
+Direct3D 9, 32-bit, 1280x800), one player, three buttons (left, centre / select, right): the
+Robin Hood engine. The payload is loaded at the entry point (`payload_loader`, `xinput1_3`
+native), board `shellgame` (`shellgame.rs`):
+
+- **Working directory.** `.\game.ini` and `cfg\sg*.CFG` (the operator settings) are read from
+  the dump's root: the payload goes up one folder first, as for Robin Hood.
+- **Board.** `game.ini`'s `HIDENABLE=1` turns it on: the profile answers it (`WAL_INI_KEYS`;
+  the dump's community `game.ini` sets 0 for keyboard play). The game opens `COM1`, `COM2`...
+  until a board answers (9600 bauds, thread `0x45e010`). Packets of 10 bytes both ways:
+  `55 cmd sub w0 w1 w2 AA`, the words big-endian. Polls: `72 00` while offline (answered `C0`
+  with a 6-character version: online), then `64 02` and `71 02` every tick (answered `90 02`,
+  the switches, and `B0`, the dispenser). No answer needed for `13 n on` (lamps), `23 02 n`
+  (pay `n` tickets), `23 03` / `23 04` (coin meters). Switches (`90 02`, active low, `w1:w2`,
+  read at `0x45d690`): bit 3 coin 1, bit 2 coin 2, bit 5 service credit (counted per press by
+  the board thread), bit 9 test, bit 16 left, bit 18 centre, bit 19 right. `B0`'s `w1` is the
+  tickets still owed (`TICKETS OWED`): the payload pays at once (always 0).
+- **Dongle.** A HASP HL, its API linked in the executable (`hasp_login` `0x53bbc0`,
+  `hasp_read` `0x53c530`, `hasp_logout` `0x53bc30`, all stdcall), checked at boot (`0x45edc0`)
+  and again later (`0x45ef10`): 32 bytes of file `0xfff5` at offset 0x20 must hold `GWSG` at 0
+  and `UNIV` at 10, byte 16 the region + 1 (`SECURITY ERROR` otherwise). The profile's patches:
+  login returns 0 with handle 1, read writes the tags and region 1, logout returns 0. The dump
+  also has a community executable that skips both checks and reads the keyboard when
+  `HIDENABLE=0` (its `.pcinput` section): the profile works with either.
+- **Free play.** `coinfree` of the operator settings, loaded at `0x45d210`: `WAL_FREEPLAY`
+  replaces the loaded value (`mov ecx, 0/1` at `0x45d225`).
+- **Display.** DXVK's Direct3D 9 faults the GPU in the attract's 3D scenes (radv page faults
+  in `dxvk-submit`, a gfx ring reset, the picture frozen): dgVoodoo 2.79.3's `D3D9.dll` in the
+  dump's `data\` (Direct3D 9 on 11, DXVK's), `dgVoodoo.conf` borderless at the screen's size,
+  the aspect ratio kept.
+- Verified headless (both executables), then by the user (100%): the board online, attract, free play, select starts,
+  How to Play skipped, shuffles, picks, WIN / LOSE, tickets paid (`23 02 5`).
+
 #### Akuma Mortis Immortal
 
 A two-player lightgun game (`data\game.exe`, window class `NGUN`, Direct3D 9, 32-bit, 640x480).
@@ -5763,9 +6646,10 @@ the game reads `..\data\bin\`). The payload is loaded at the entry point (`paylo
 #### DCOP
 
 Klockworks' one-gun live-action police shooter (`DCOP.exe`, Unity 2020.3, Mono, 64-bit,
-Direct3D 11). The dump keeps BepInEx (Unity Doorstop's `winhttp.dll`, native) and Argonlefou's
-DemulShooter plugin (`BepInEx\plugins\DCOP_BepInEx_DemulShooter_Plugin.dll` + `.ini`), its
-`launch.bat` started DemulShooter first. `.windowsloader`: `DCOP.exe`. Board `dcop` (`dcop.rs`):
+Direct3D 11). The dump came with BepInEx (Unity Doorstop's `winhttp.dll`) and Argonlefou's
+DemulShooter plugin, its `launch.bat` starting DemulShooter first: all removed from the image
+(2026-12-21), the payload doing what the plugin did. `.windowsloader`: `DCOP.exe`. Board `dcop`
+(`dcop.rs`):
 
 - **Game input.** The game plays with the mouse: `GunScript` shoots at `Input.mousePosition` on
   `Fire1` (left button, the machine gun while held), reloads on `Fire2` (right button); any key
@@ -5774,17 +6658,21 @@ DemulShooter plugin (`BepInEx\plugins\DCOP_BepInEx_DemulShooter_Plugin.dll` + `.
   play by design (`WAL_FREEPLAY` has nothing to change). The payload plays the mouse with the
   gun (`post_mouse`, Unity's `GetCursorPos` answered: `own_mouse`): its place on the window's
   picture, trigger the left button, `b2` (or a shot off the picture / with the gun off the
-  screen) the right one; start, coin, test, up / down are posted keys (Return, 5, 0, arrows).
-- **Plugin.** Its TCP input packet (port 33610) is only two bytes here (`TcpData`'s fields sorted
-  by name: `EnableInputsHack`, `HideCrosshairs`); the game never reads the plugin's own aim or
-  buttons. Its Harmony patches: Uduino's serial port discovery given no port (the cabinet's
-  Arduino only drives lamps, recoil and the gun's light: outputs), `persistentDataPath` the
-  dump's `NVRAM\` (`SAVE_TO_GAME_FOLDER=1`), the pause menu's `Escape` made `0` (Escape is its
-  exit key), `SetMouseCursor` honoring the hidden crosshair, `Screen.SetResolution` from its
-  `.ini` (1920x1080 windowed). The payload (`WAL_DEMUL_PORT`) sends it `[0, 1]` once: the game's
-  cursor (the system cursor, at the real pointer) hidden; the common crosshair option draws the
-  gun (`WAL_CROSSHAIR`, `pointer_d3d11`).
-- **Operator menu.** `0` (test) opens "DCOP SERVICE MENU" (high scores, reset, Arduino pin test,
+  screen) the right one; start, coin, test, up / down are posted keys (Return, 5, Escape,
+  arrows).
+- **The unmodified game** (`dcop::patch_game`, a thread waiting for Assembly-CSharp, before the
+  first scene): Uduino's `UduinoConnection_DesktopSerial.Discover` port loop cut (its `blt.s`
+  popped: no port opened, the cabinet's Arduino only drives lamps, recoil and the gun's light);
+  `UduinoManager.arduinoWrite` prefixed (its pins the outputs: 2 recoil, 3 direct hit, 8 police
+  light bar, 13 green test light, 16 red light, 18 white strobe, 19 gun light), `GunScript.Update`
+  (`P1_Ammo`, 0 while `gunEnabled` is off) and `LifeTracker.Update` (`P1_Life`) too;
+  `Application.get_persistentDataPath` replaced (`Mono::replace`): the game folder's `NVRAM`
+  (`hs.txt`, the high scores); `SetMouseCursor.ShowCursor` / `SetCursor` set `Cursor.visible`
+  false (the game's crosshair is the system cursor, at the real pointer; the common crosshair
+  option draws the gun's: `WAL_CROSSHAIR`, `pointer_d3d11`); the first `PauseGame.Update` calls
+  `Screen.SetResolution(1920, 1080, full screen on a faked desktop)` (the overload found by its
+  Mono description). The pause menu's own key, `Escape`, is the test button.
+- **Operator menu.** Escape (test) opens "DCOP SERVICE MENU" (high scores, reset, Arduino pin test,
   volume, resume, exit): its items are hovered and clicked with the gun, or the arrows and Return.
 - **Display.** The 1920x1080 window made a borderless popup, the screen's largest 16:9 rectangle
   (`WAL_D3D9_ASPECT`, `WAL_WINDOW_SIZE=picture`), no system cursor (`WAL_HIDE_CURSOR`). That is
@@ -5794,14 +6682,15 @@ DemulShooter plugin (`BepInEx\plugins\DCOP_BepInEx_DemulShooter_Plugin.dll` + `.
   1920x1080 pixels. There `dcop::prepare` (before `payload-common` starts) gives the game a
   1920x1080 desktop (`WAL_DESKTOP_SIZE`, the window rectangle dropped) fitted on the screen,
   stretched over it with KEEP ASPECT RATIO off (`desktop.rs`'s new `WAL_DESKTOP_STRETCH=1`: each
-  axis its own scale, only with `WAL_KEEP_ASPECT_RATIO=0`), and the plugin's
-  `Screen.SetResolution(1920, 1080, false)` is made full screen on it (`bullseye.rs`'s Mono
-  replacement): a 1920x1080 swap chain, DXVK scales it into the window. The mouse is always posted
+  axis its own scale, only with `WAL_KEEP_ASPECT_RATIO=0`), and the game's 1920x1080 is set full
+  screen on it: a 1920x1080 swap chain, DXVK scales it into the window. The mouse is always posted
   in 1920x1080 units (the gun's fraction of the window's picture).
 - Verified headless (2026-11-09): attract, start, shots scoring (241, 567, 1134), reload,
   continue / game over, the service menu opened and resumed with the gun; on a 1280x1024 output
   letterboxed 16:9 (aspect kept) and stretched over the whole screen (`WAL_KEEP_ASPECT_RATIO=0`),
   the menu item under the crosshair highlighted and clicked in both, 1920x1080 unchanged.
+- Verified headless without the plugin (2026-12-21): attract, start, shots, the service menu
+  (Escape) hovered with the gun, no system cursor, 1920x1080 and a 1280x1024 output.
 
 #### Ballistics
 
@@ -6263,37 +7152,57 @@ build), loaded by `payload_loader`.
 #### The House of the Dead: Remake
 
 MegaPixel's 2022 PC remake (`The House of the Dead Remake.exe`, Unity 2020.3 HDRP, Mono, 64-bit;
-the dump's build is Steam v1.0, `Assembly-CSharp.dll` MD5 70997cdf…) with the community arcade
-plugin (Argonlefou's, BepInEx 5 by Unity Doorstop: `winhttp` native; its
-`HotdRemake_ArcadePlugin_202204.dll` runs on this build, the 2022-07 one removes itself).
-`.windowsloader`: `The House of the Dead Remake.exe`. Board `hotdr` (`hotdr.rs`, x64 build),
-loaded by `payload_loader`.
+the dump's build is Steam v1.0 of April 2022, `Assembly-CSharp.dll` MD5 70997cdf…), unmodified:
+our arcade mode makes it an arcade game. `.windowsloader`: `The House of the Dead Remake.exe`.
+Board `hotdr` (`hotdr.rs`, x64 build), loaded by `payload_loader`.
 
-- **The plugin.** Arcade title and attract (its logo, PRESS START / FREEPLAY / INSERT COINS),
-  coins and credits, free play, continues with their countdown, the PC menus skipped, the
-  name entry and rankings, saves in the dump's `NVRAM\saveData.sav`. Its settings are
-  `ArcadeMod_Config.ini`, read at its `Awake`: the profile installs its own copy (the dump's
-  untouched), the payload (at the entry point) sets the input type, the resolution, free play
-  (`WAL_FREEPLAY`), the crosshairs (`WAL_CROSSHAIR`) and `WAL_HOTDR_*` (difficulty, lives,
-  credits, language, blood).
-- **Guns: DemulShooter's shared memory.** The plugin's MULTIPLAYER input (`InputType=1`) reads
-  both guns each frame from DemulShooter's `DemulShooter_MMF_Hotdra` (mutex
-  `DemulShooter_Mutex_Hotdra`): `f32` aim x / y per player (Unity's screen pixels, y from the
-  bottom) at 0 / 4 and 8 / 12, trigger bytes 16 / 17, reload bytes 18 / 19, its outputs from
-  20 on. The payload creates the same mapping and writes the 20 input bytes every 4 ms from
-  the virtual sticks (`demul.rs`'s `player_state`: the window's picture, the resolution's
-  pixels): the plugin writes the whole block back each frame, as it read it. A shot off the
-  screen (or with the gun off it) only reloads; the right button (b2) reloads.
+- **The arcade mode: a C# assembly of ours.** `tools/hotdr-arcade` (built by `build.sh` with
+  `mcs -sdk:4.5`, no game or Unity reference: the game by reflection), installed beside the
+  game as `WAL.HotdArcade.dll` (`payloads64`). The payload waits for Assembly-CSharp, loads it
+  into the game's Mono (`Mono::load_assembly`) and calls `WAL.HotdArcade.Arcade.Init` with its
+  helpers and its block. It replaces the community arcade plugin (BepInEx), whose behaviour was
+  the reference (no code or pictures of it): arcade title and attract (the title's videos,
+  PRESS START / FREE PLAY / INSERT COIN and the credits, the arcade leaderboard between the
+  clips), coins and credits, free play, start and join from the title, joins and continues in
+  the game (a countdown per player, one for both, then GAME OVER), start skipping the
+  cutscenes, the level's end and rank closing themselves, the agent name (shot letters, start
+  confirms, AAA by default) saved in the arcade leaderboard, the PC menus, pause, focus pause,
+  hints, achievements and the controller popup off, saves in the game's `NVRAM\saveData.sav`.
+- **Hooks without Harmony.** Unity's Mono has no `DynamicMethod.EmitCalli`, so the prefixes and
+  postfixes are a native stub of the payload (`mono::hook_at`): it saves the arguments
+  (`rcx`, `rdx`, `r8`, `r9`, `xmm0`..`3`, the stack ones), calls the C# prefix with them and the
+  frame's address (a prefix rewrites an argument there), returns the prefix's value unless it
+  is `RUN_ORIGINAL` (`i64::MIN`), else runs the original (its first instructions copied to a
+  trampoline) and the postfix with its result. The C# side (`Detour.Hook`) marks the method
+  NoInlining, compiles it, and passes its code and the hooks' (`MethodHandle`); a struct
+  return of more than 8 bytes counts its hidden buffer. Its per-frame work (inputs, timers,
+  lamps, our coroutines) runs in a prefix of `MP_ApplicationManager.Update`.
+- **Settings.** Set on the save data when it is loaded (`onLoadingDataFinished`): the picture
+  (`WAL_HOTDR_WIDTH` / `_HEIGHT`, the payload's: the screen's or `WAL_HOTDR_RESOLUTION`, a full
+  screen window), sound, language, no aim assist / auto reload, the crosshairs
+  (`WAL_CROSSHAIR` as `WAL_HOTDR_CROSSHAIRS`), the arcade playthrough (original, competitive,
+  classic score); free play (`WAL_FREEPLAY` as `WAL_HOTDR_FREEPLAY`), difficulty, lives,
+  credits, language and blood from `WAL_HOTDR_*`.
+- **Guns: the payload's block.** 64 bytes of the payload: per player the aim `f32` x / y
+  (Unity's screen pixels, y from the bottom) at 0 / 4 and 8 / 12, trigger bytes 16 / 17,
+  reload bytes 18 / 19, written every 4 ms from the virtual sticks (`demul.rs`'s
+  `player_state`: the window's picture, the resolution's pixels); the arcade mode reads them
+  each frame (its `handleSendingInput`: aim, a shot per press, reload). A shot off the screen
+  (or with the gun off it) only reloads; the right button (b2) reloads. Outputs from byte 32:
+  start lamps, lives, ammo, credits (`P1_LmpStart`, `P1_Life`, `P1_Ammo`, `Credits`), the
+  recoil and damage pulses (`P1_CtmRecoil`, `P1_Damaged`) set by the arcade mode, sent and
+  cleared by the payload.
 - **Keys.** Start `1` / `2`, coin `5`: Unity's keys, posted to the window (`demul.rs`'s
-  `update_keys`, player 2's start by `WAL_DEMUL_KEYS_P2`); the trigger is start too (game
-  start, join, continue, cutscene skip). The real keyboard and mouse are filtered, Rewired's
+  `update_keys`, player 2's start by `WAL_DEMUL_KEYS_P2`), read by the arcade mode; the trigger
+  is start too (game start, join, continue, cutscene skip). The real keyboard and mouse are
+  filtered, Rewired's
   DirectInput is the payload's fake (`WAL_DINPUT_DISABLE`).
 - **Resolution: 1280x720 (`WAL_HOTDR_RESOLUTION`).** At 1920x1080 the game reset an AMD iGPU
   (Radeon 860M, RADV) at its first loading screen, with or without the plugin: an `amdgpu` gfx
   ring timeout from DXVK's submit thread, no VM fault. `RADV_DEBUG=hang` showed the draw: a
   full screen triangle whose pixel shader loops 8192 samples (a GGX BRDF integration) over a
   1920x1080 target, longer than the kernel's timeout on 8 CUs (not `nodcc`, `syncshaders`,
-  `zeroWorkgroupMemory`, `-force-gfx-direct`, the plugin's graphics settings). At 1280x720 no
+  `zeroWorkgroupMemory`, `-force-gfx-direct`, lower graphics settings). At 1280x720 no
   reset; Unity scales the picture to the screen and the guns aim in its pixels
   (`WAL_DEMUL_RESOLUTION`, set by the payload). The option offers 1600x900 and 1920x1080 for
   stronger GPUs.
@@ -6722,6 +7631,210 @@ retail game (its `Run.exe`, menus, a save): not used.
 - Verified headless (2026-11-24, a new prefix): attract, start (free play), pilot and mode
   select, boat select videos, a race (throttle, steering, nitro), results, continue screen,
   name entry.
+
+#### SuperSpeed
+
+Golden Dragon Amusements' driving game (2012, `Bin\Release\SuperSpeed.exe`, Ogre 1.7, CEGUI,
+PhysX 3, Direct3D 9, 32-bit, MSVC 9 / MFC 9). Board `superspeed` (`superspeed.rs`, x86 build,
+the payload as `xinput1_3.dll` loaded at the entry point). The dump carries a community fix
+(`dinput8.dll`, `ss_setup.exe`, `ss_launcher.ini`, its logs): the profile hides it, the game runs
+unmodified but for the payload's patches.
+
+- **Board.** COM1, 115200 bauds 8N1, request / answer (20 ms, 100 ms for the security check),
+  packets `FF FF 00 <command>`, checksums the 8-bit sum of the data. `CC` (the poll, ~500 per
+  second) answered `DD`: steering, gas, brake (16-bit big endian; 100 / 514 / 929 left / centre
+  / right, gas 87-876, brake 419-765: `ComSetting.xml`'s factory ranges), two button bytes
+  (active high; byte 6: `01` menu up, `02` right, `04` down, `08` left, `10` START, `20` VIEW,
+  `40` gear up, `80` gear down; byte 7: `01` the operator's settings menu, `02` adjust), the
+  coins since the last report. `AB 01` acknowledges the coins (no answer). `BB` (the
+  calibration, four words) and `AA` (lamps, motor) are answered `EE 01`.
+- **Board security.** Every 60 s (attract included) the game sends `AF` and 8 random bytes;
+  the answer `AE` r0..r7: r0 free, `r[i] = c[i-1] ^ T[idx(s)]`, s the previous byte (xor c7
+  after the first), `idx(s) = (((s>>2)+(s>>6))&7)*8 + ((s+(s>>4))&7)`, T the game's 64-byte
+  table (RVA 0x1c7c18, read in memory). Four failed checks in a row: the game quits.
+- **Dongle.** A thread reads a USB key about every second and the game quits without it: the
+  comparison (RVA 0x15ca40) is `mov al, 1; ret`.
+- **Console.** The engine (`GameEngine_st.dll`) opens a console for its debug output, a window
+  over the game: its `AllocConsole` succeeds without one.
+- **Display.** Ogre's `Renderers.cfg` (hidden) is the payload's: windowed 1920x1080, FSAA off
+  (the renderer breaks with it), VSync (`WAL_SUPERSPEED_VSYNC=0`: off).
+  `WAL_D3D9_WINDOWED_SIZE` / `WAL_DESKTOP_SIZE` 1920x1080 with `WAL_DESKTOP_CLIENT` (as Crazy
+  Speed Arcade: Ogre refuses a mode the adapter lacks and sizes its view from the client
+  area), a popup window fitted onto the screen, black bars (`WAL_BEZEL`; stretched with
+  `WAL_KEEP_ASPECT_RATIO=0`, `WAL_DESKTOP_STRETCH`). Not managed by the window manager
+  (`WAL_DESKTOP_UNMANAGED`, `WAL_DESKTOP_ACTIVE`): GNOME opened it behind the other windows,
+  pushed below its top bar. The d3d9 screenshot shim sees nothing (Ogre's late-loaded
+  renderer): `gamescopectl screenshot` in headless tests.
+- **Force feedback.** No OIS effects: the board's `AA` packet (`o0..o4`, sent on change, up
+  to ~30 per second in a race). `o4` the steering's resistance (0..200; 20 at rest; in a race
+  every 32 ms from the front wheels' physics, `70 + 80n + (Friction-3)*20`, 110..190 at
+  Friction 5): the centering spring (o4/200) and a damper (half). `o2` a collision jolt (a car
+  hit, 0.75 s apart at least; low nibble 1..3 a hit on the right, high nibble on the left, the
+  level from the impact angle; repeated in the next packet): a 120 ms constant force away from
+  the hit, level/3. `o1` bit 1 the vibration motor (a wall hit 0.3 s, gated by `useffb`; a
+  landing 0.2 s) at strength `o3`: a vibration (40 ms period). `o0`: the lamps (bit 6 the
+  brake lamp, bit 4 START). Vibration / Friction (operator menu 1..9; 9 overflows in the
+  game: a weak force). `WAL_SUPERSPEED_OUTPUT_LOG=1` logs the packets.
+- **Inputs.** OIS's DirectInput is the fake one without devices (`WAL_DINPUT_DISABLE`), the
+  window messages filtered. Pads: RT gas, LT brake, b1 view, b2 / start START, b3 / b4 gear up
+  / down, the d-pad the menus, service the adjust key, test the settings menu.
+- **Free play** (`WAL_FREEPLAY`): `<free val>` of `Media\SuperSpeed\Config\GameSetting.xml`
+  ("FREE MODE" on screen). The game saves its settings and statistics in that folder (the
+  dump's). The card reader (`CRT_288.dll`, COM3) is unused (`usecard` 0): "NO CARD USER".
+- User 100% (2026-12-06, desktop 1920x1200). Verified headless (2026-12-06): attract, title,
+  coin (CREDIT 1) and start with free play off, free play, menus (mode, car, colour,
+  transmission, cup), a race (steering, gas, brake, nitro, the outputs), results; five board
+  security checks answered in 6 minutes.
+
+#### Allied Tank Attack
+
+Injoy Motion's Allied Tank Attack (`TankII-single.exe`, Unity 3.3, Mono, Direct3D 9, 32-bit, DXVK).
+On the cabinet an I/O program fed the game through `MemAPI32.dll`'s shared memory (`WinPC32`:
+`GDEGetBit` / `GDESetBit`, register 0x30, as Powerboat GT): the controls encoded at 911-916 and
+decoded through `VectorUtility.dll` (`WinPC32.MyProtectCode`, loaded by `LoadLibrary`;
+`InitialVector3` failing quits the game), the start / continue request at 456, the page at 36,
+the seat belts at 457, the emergency button at 458, the motion seat at 30-35 and 399. Neither
+library nor the I/O program is in the dump. The dump as first received carried a community PC
+package (its own `MemAPI32.dll`, `MyMemAPI.dll`, `VectorUtility.dll`, `Plugins\Memapi32.dll`
+emulating that board, the `ta_setup.exe` launcher, `tankattack.ini`, a bezel, the executable
+patched large address aware): removed, the executable's header restored (flag and checksum);
+`WINE_LARGE_ADDRESS_AWARE=1` gives the address space a level needs. Board `tankattack`
+(`tankattack.rs`, x86 build, the payload as `xinput1_3.dll` loaded at the entry point).
+
+- **I/O layer.** A thread waits for Mono's `Assembly-CSharp` (before the first scene's scripts)
+  and replaces ([`Mono::replace`], x86: cdecl) `WinPC32.Initialize` / `CloseVram` /
+  `GDEGetBit_WinPC32` / `GDESetBit_WinPC32` (the payload's registers: `MemAPI32.dll` never
+  loaded), `MyProtectCode.InitialVector3` (true), `FreeVector3`, `GetVector3Version` /
+  `SetVector3Version` (nothing: `VectorUtility.dll` never loaded) and
+  `WinPC32_Connecter.DecodeController` (each frame): the I/O program. It fills `m_ControlData`,
+  the decoded controls `GetWinPC32BitsData` reads: the yokes (0 / 1 player 1's turn / cannon,
+  2 / 3 player 2's, 0..65535, 32767 centered, high turns right and lowers the cannon), change
+  weapon 4 / 5, fire 6 / 7, credits 8 (games), coins 9 (short of a credit: `UICoin` shows both),
+  starts 10 / 11, coins per game / continue 12 / 13, free play 14, language 15, the pedals
+  16 / 17 (above 0: pressed). The page 36 is 4 while a game can start (a credit, free play) or
+  is on, else 2: the title's opening movie turns to HOW TO PLAY, whose start is taken, only on
+  4. A start, a continue or player 2's (`SubPlayCount`: 456 = 1) takes its coins, answered
+  456 = 0; the game over's idle request (36 = 5) ends the game. Seat belts fastened (457 = 3).
+- **Controls.** Players 1 and 2 from their virtual sticks: the yoke on the left stick (x turns,
+  y up raises the cannon, the right stick's y too; the directions at full deflection), fire,
+  change weapon, start; player 1's pedals (forward, brake; also the `accel` / `brake` axes).
+  Native `coin` adds a coin, `service` a credit. Prices `WAL_TANKATTACK_COIN_PLAY` /
+  `_CONTINUE`, free play `WAL_FREEPLAY` (off by default). The real keyboard is filtered
+  (`input_filter` on the executable: the game's debug keys, Esc, Tab, Left Ctrl free play).
+- **Screen.** Unity 3.3 has no command line options; it reads its size from the registry
+  (`HKCU\Software\InjoyMotion\Tanks_II`, `Screenmanager Resolution Width` / `Height`, `Is
+  Fullscreen mode`), 16:9 only (a 1280x1024 fullscreen became 1280x720). The payload writes the
+  screen's largest 16:9 size, windowed. The player still makes its device full screen (the
+  settings' default in `mainData`, whatever the registry): a 1920x1080 mode on a 1920x1200
+  screen, which Wine scales, the screen-sized window in it cut at the bottom (user,
+  2026-12-23). The d3d9 shim creates it windowed at that size instead
+  (`screenshot::set_windowed_size`, as `WAL_D3D9_WINDOWED_SIZE`). The window options (`WAL_WINDOW_POPUP`,
+  `WAL_WINDOW_SIZE=picture`, `WAL_D3D9_ASPECT=16:9`, `WAL_KEEP_ASPECT_RATIO=0`) make it a popup
+  over the screen, the game's own `MoveWindow` (a Mono `DllImport`, `Procedures.Start`) is the
+  payload's (no move), and a thread puts the window back over the screen after Unity sizes it to
+  its picture: stretched on a 4:3 screen.
+- Unity 3.3 writes `TankII-single_Data\output_log.txt` (in the dump's data folder).
+- User: works (2026-12-06 with the package's library; 2026-12-10 with the payload's I/O layer).
+  Verified headless (2026-12-10, free play off): attract, a coin, HOW TO PLAY, start, mode /
+  tank / gun / route select, the story mission (driving, turning, the cannon up, firing,
+  destroyed and respawned), the time out's CONTINUE countdown, a second coin taken as the
+  continue after the failure screen.
+
+#### Zombie Land
+
+ICE's Zombie Land (`CrazyZombie.exe`, version `0425679653_Normal_ShootZombie`, Unity 5.2, Mono,
+Direct3D 11, 32-bit, DXVK) in a community PC package: `Assembly-CSharp.dll` patched to call
+`DesktopControls.dll`, which replaces the cabinet's USB I/O board (`TOPUSB.dll`, a UART over HID;
+without it the game runs on): `ZombieInputBridge`, a TCP server on `127.0.0.1:33610`, takes
+64-byte frames, and the game starts the package's `Controls\ZombieLandInput.exe --attach <pid>`
+(raw input mice, its `ZombieLand.settings.xml` player entries) to send them. Board `zombieland`
+(`zombieland.rs`, x86 build, the payload as `xinput1_3.dll` loaded at the entry point,
+`xinput1_4` disabled).
+
+- **Bridge.** The profile hides `Controls` (the game then starts no input program); the payload
+  connects and sends a frame every 8 ms (the game drops a state older than 250 ms, one client at
+  a time): magic `0x32494C5A` (LE), `4+i` player connected, `8+4i` / `24+4i` aim x / y (floats
+  0..1 of the game window, y from the bottom: the mod maps them onto its letterboxed internal
+  picture), `40+i` start, `44+i` trigger, `48+i` coin (a credit on the press, outside the
+  menu), `52..57` the operator keys `KeyM` (menu), up, down, left, right. All four players are
+  connected (the cabinet's four guns); aim from `gun::gun_of_player_in_picture`. The real
+  keyboard and mouse are filtered (`input_filter` on the executable).
+- **Display.** The mod makes Unity a borderless window over the monitor and renders to an
+  internal picture it letterboxes in it; its size is `ZombieLand.settings.xml`'s (the profile
+  hides the dump's): the payload writes the screen's largest 16:9 size, `antiAliasing="0"`
+  (the game's), `hideCrosshairs` from the common crosshair option (default shown). On a 4:3
+  screen the picture keeps 16:9 (black bars).
+- **Free play.** `Root.GameMode.Free Play` in `StreamingAssets\SetUp\TOP_htGameSetting.ini` (the
+  operator menu's) set from `WAL_FREEPLAY` (rewritten only when it differs). The game writes its
+  logs and coin counters in `StreamingAssets` (the dump's).
+- **No board.** The package also removed the board's polling: `Framework_UART_Manager.Read` /
+  `OnDisable` (`UART.Routine` -> `TOPUSB.USB_Routine`, `CloseUSB`) are bare `ret`s and
+  `ADMapTools.GetUartDataRate` (the guns' 8-bit `nPADX` / `nPADY`) only calls
+  `DesktopControls.Aim`: an emulated `TOPUSB.dll` would never be called. The original
+  `Assembly-CSharp.dll` (not in the dump) would be needed for that.
+- **Outputs** (`WAL_OUTPUTS`). The game still writes the board's outputs (the names of
+  `TOP_UART_Write.ini`), each `<Name>value</Name>` added to the static
+  `Framework_UART_Manager.UART_strHardWareOutput`, which its `Update` parses each frame
+  (`SetMCUData`, into `UART_Write_ControlData`: read only by the removed polling) and empties.
+  `SetMCUData` is replaced (`Mono::replace`, `this` on the stack) by a parser to the network
+  outputs: `nPSureButtonLight` `Pn_LmpStart`, `nPGunLight` `Pn_LmpGun`, `nPShakeMotor` (the
+  weapon's `UartGunPower` while it fires, 0 after) `Pn_GunMotor` + `Pn_GunRecoil` (on while it
+  runs) + `Pn_CtmRecoil` (pulses), `nPBlowerControl` `Pn_AirFront`; `GameStates0..3`,
+  `MachineSideLight1..3`, `MachineRGB..`, `SeatLight`, `BoxLight`, `Ticket..` by their names.
+  The hook waits for Mono's root domain before `mono_image_loaded` (earlier: a crash in it), and
+  attaches from a thread started then: this `mono.dll` crashes in `mono_thread_attach` for a
+  thread created before its garbage collector started.
+- **Stages** (`WAL_ZOMBIELAND_UNLOCK`, GUI option, on by default). The stage select shows six
+  stages, the bottom three locked: `SelectStageData` keys are `Key:ID:-dep-dep`, and
+  `IsLock(StageList)` is true while a stage of the list not yet played this game (played ones
+  get `StageID` -1, `SetPass`) is one of its `DependStageID`. Its IL is patched to `ldc.i4.0;
+  ret` before its first compilation (from the Mono thread, as Mars Sortie's patches): every stage
+  open. When the select's timer ends, the game picks the last open stage not played: with all
+  open, the last of the list.
+- The package's ReShade (`dxgi.dll`, its ini, log and shaders) is hidden.
+- Verified headless (2026-12-06, 1920x1080): stage select with the six stages open (the three
+  padlocks with the option off); attract demo, coin and start through the bridge, a
+  player 1 game (intro, mission), the gun aimed at the upper left and firing there. Outputs: the
+  four start lamps blinking in attract (steady once players 1 and 2 joined), gun lamps,
+  `SeatLight`, the cabinet lights, `GameStates0` 1 on player 1's start, `P1/P2_GunMotor` 35 with
+  `Pn_GunRecoil` / `Pn_CtmRecoil` while both guns fire.
+
+#### Afterlife Arcade
+
+Team 5's zombie survival FPS (`Afterlife Arcade.exe`, Unity 2018.2, Mono, 64-bit, DXVK), the PC
+game as released: a title screen ("INSERT COIN  Press start"), then a PC menu (single player,
+split screen multiplayer, options, credits, exit), XInput pads through XInputDotNetPure
+(`XInputInterface.dll`, which loads `xinput1_3.dll`), START the pause menu, the game over screen
+back to the title. Board `afterlife` (`afterlife.rs`, the payload as `xinput1_3.dll`,
+`xinput1_4` and `windows.gaming.input` disabled). The dump as first received carried a
+community coin-op mod (a patched `Assembly-CSharp.dll`, `CoinOp.dll`, its launcher
+`aa_setup.exe`): removed, the original assembly (its `.orig` backup) restored.
+
+- **Pads.** `pads::custom(afterlife::gamepad)`: players 1 and 2 are full XInput pads from their
+  virtual sticks (both sticks, triggers, buttons; natives `a b x y lb rb lt rt back l3 r3 dup
+  ddown dleft dright`). The panel follows the reference pad layout with the PC game's own buttons
+  (X reload, Y weapon, A jump, B interact, RT shoot, LT aim) and the stick clicks it uses on the
+  free shoulders (R1 knife = R3, L1 run = L3). The game moves with the left stick only: the d-pad
+  is also the left stick at full tilt. START is never sent (native `start` is the payload's): no
+  pause menu; the game over screen also takes A / B.
+- **Mouse.** The launcher's mouse is player 1's "gun", its position a wrapping counter on
+  `accel` / `brake`; its speed (over at least 10 ms: Unity and the game both poll) is added to
+  the right stick (`WAL_AFTERLIFE_MOUSE_SPEED` pixels a second = full tilt). The real keyboard
+  and mouse are filtered (`input_filter`).
+- **Coin-op title.** Once Mono has loaded `Assembly-CSharp` and `UnityEngine.UI`, a payload
+  thread replaces `MainMenu_Script.Update` (the title's press start gate and the PC menu's
+  navigation; Mono's compiled code jumps to the payload's, called each frame on Unity's main
+  thread). It sets the text of `m_pressStartButton` (its `Text`, `GameObject.
+  GetComponentInChildren(Type, bool)`): INSERT COIN, or PRESS START with a credit or in
+  free play (`WAL_FREEPLAY`, on by default). Player 1's start (a credit) calls `Enter` (one
+  player), player 2's (two credits) `EnterMultiplayer` (split screen): the PC menu never opens.
+  Native `coin` (a payload thread, at any time) adds a credit, at most 9.
+- **Unity's Configuration dialog** (the player's resolution dialog, on in the build): a payload
+  thread clicks its `Play!` (`#32770` window titled "... Configuration").
+- Verified headless (2026-12-10, the original assembly, free play off): dialog skipped, INSERT
+  COIN title, player 1's start refused without a credit, a coin: PRESS START, start: a 1 player
+  game (no PC menu), START in game no pause menu, walk to the perk machine (prompt "PRESS B");
+  two coins and player 2's start (refused with one credit): split screen.
 
 #### Subway Surfers Arcade
 
@@ -7371,6 +8484,1177 @@ x64 payload). The game is installed in the NAND as the system menu (`User\Wii\ti
   character select, player 2's start and lever, the test menu (system configuration), free
   play set by the payload ("FREE PLAY", START without a coin).
 
+#### Dino King Battle - King of Jurassic
+
+Netdol / D-Gate's Korean dinosaur card battle game (2005, `Game.exe` "KingOfJurassic" 1.0062,
+Direct3D 8, 32-bit, 640x480 full screen; English texts). `.windowsloader`: `Game.exe`. Each
+player scans a dinosaur card and skill cards under the cabinet's camera, then plays
+rock-paper-scissors with three buttons (blue rock, yellow scissors, red paper). Board
+`dinoking` (`dinoking.rs`, `dinoking_binder.rs`), loaded at the entry point (`payload_loader`),
+the real keyboard and mouse filtered:
+
+- **COM1 board** (9600 8N1; COM1, else COM2), single bytes, received on the serial thread, the
+  window told with `0x401`, walked each frame (`0x407890` buttons, `0x407b60` dispenser,
+  `0x408830` coins, `0x409fa0` errors). Board to PC: 1P yellow / blue / red `E0 D0 C8`, 2P
+  `C4 C2 C1` (a "pressed" event each; no held state on the real board), their releases
+  `3C 3A 39` / `34 32 31` (the input test only); `A` the test switch, `B` coin / service, `0` its
+  release; dispenser `80` cards there (`85` empty), `88` card out (`82` jam). Never sent: `D`
+  (COIN ERROR) and `C0` (SERVICE SWITCH ERROR), which stop the game for good. PC to board:
+  `8C` dispenser status, `90` give a card (the starter card at each game start), lamps
+  (`A?` / `C?`), attract and coin settings (`20 48 60 1?`, `83 73` at the start).
+- **COM2** is a watchdog board (`0x482290`: `05 05DC`, then kicked each second): absent, the
+  game does without it.
+- **Cards.** The camera (a DirectShow capture graph, `0x429530`) feeds ColorZip's
+  `DecoderLib.dll` `czDecoder`: each card's colour code (the `ColorCode` column of
+  `Data\DB\DinoDB.txt`, `SkillDB.txt`). The profile's patch makes the camera's setup return
+  success without building the graph (no "ColorCode Device could not init" box, no camera
+  opened; the reads return nothing). The cards come from the game's own developer scan
+  (`0x41fea0`, every frame of the card scan): `GetAsyncKeyState` Shift + a key = dino card n,
+  Ctrl + a key = skill card n (`1`..`9`, then `A`..`Z`), answered by the payload for 150 ms. The
+  players scan in turn (1P, then 2P), so the keys need no player. Without a dino card the game
+  plays Ceratosaurus.
+- **Card binders** (`dinoking_binder.rs`): each player's, drawn over the game (the `card`
+  button, the game gets none of that player's colored buttons while it is open): the 39 cards
+  (18 dinosaurs, 21 skills; English names from the game's name textures) in tabs (all,
+  dinosaurs, skills, scissors, rock, paper); stick: move, blue: scan, yellow: next tab, red:
+  close. Pictures: the game's `Sprite\dino_NN.jpg` and hand emblems `3d\scan\mark_y/b/r.tga`
+  (TGA decoding added to `card_ui`). Drawn by `overlay_d3d8.rs` (new): a back-buffer-sized
+  BGRA canvas in a managed texture, alpha blended before each Direct3D 8 `Present`.
+- **Free play** (the common `WAL_FREEPLAY`, on by default): the operator menu's EventMode
+  (`EVENTMODE = TRUE` in the cabinet's `D:\DKOption.txt`, set at each start): a colored button
+  starts a game, no coins ("EVENT MODE" on screen).
+- **Display.** The 640x480 full-screen device windowed (`WAL_D3D9_WINDOWED_SIZE`), presented
+  4:3 in a borderless screen-sized window, black around.
+- Verified headless (2026-12-02): boot, attract, free play, the starter card, one-player easy,
+  binder scans (Albertosaurus, Running Power Slam taken by the game; a second dino card refused
+  by the game), battles won with the buttons (round 2, Special Skill Chance).
+- The user: 100% (2026-12-02, desktop: binder scans, battles).
+
+#### Frost Island
+
+UNIS's two-player water gun game (2013, `FrostIsland 2013 Ver2.8_TimeVersion`; Virtools 4,
+32-bit, 1280x720). The dump holds the game's object files (`nmo\*.nmo`), its settings and the
+Virtools engine (`ck2.dll`, `vxmath.dll`, render engines, managers, plug-ins, building blocks)
+but neither the cabinet's player nor its root composition (`main.vmo`, which `setting.ini`
+names). It came as a PC repack: a .NET host embedding the Virtools web player in Internet
+Explorer (it hung under Wine at the page's navigation), a P1 position plugin, an outputs DLL, an
+AutoHotkey launcher, light gun settings and logs; all removed from the dump (with the web
+player's `WebPlayer.ocx`, `webplayerconfig.exe`, its manifest and `virtoolsview.dll`).
+
+- **Player.** `wal-virtools.exe` (loader `virtools.rs`), installed by the profile's `files:` as
+  `FrostIsland.exe` (the `.windowsloader`'s, absent from the dump: the launcher takes a
+  missing executable from the profile's `files:`), is a generic Virtools player: it starts the
+  engine (`CKStartUp`, the plug-in folders beside it), creates the context, the render context
+  on the first Direct3D 9 hardware driver at the game's size (`WAL_VIRTOOLS_SIZE`, whatever
+  the window became: the scripts place their 2D frames and pick in its pixels), then runs the
+  boot script `virtools.txt` (`WAL_VIRTOOLS_SCRIPT`) between NeMo's frame loop (time manager
+  limits, `CKContext::Process`, the render context's `Render`). The script's commands: `path`
+  (asset folders), `load` (`CKContext::Load`), `level` (the level, its scene, the render
+  context), `add` (an object and its scripts in the level, waiting for it), `camera`, `play`,
+  `wait`, `activate` (a script in the scene), `message` / `broadcast`, `cell` (a data array's
+  cell); debugging: `graph` (an object's behavior trees with their parameters), `messages`
+  (the message types), `load ... list`, `WAL_VIRTOOLS_WATCH` (data arrays logged as they
+  change). It removes the engine's stale `%TEMP%\VTmp*` folders (25 MB a run, left when the
+  launcher ends the game).
+- **Boot.** Frost Island's script does what `main.vmo` did: the asset paths (English,
+  `Setting\Config.ini` `Language=0`), `UNIS_Main_Entrance.nmo` (the UNIS framework and the
+  main flow, their scripts activated, `UNIS_Game_Start`), `UNIS_UART.nmo` (the I/O board's
+  fields: `UART_Read_ControlData`, `UART_Write_ControlData`), the operator menu
+  (`UNIS_Menu*.nmo`), then `StartGameLoadControl` once the main flow loaded the attract and
+  stages.
+- **I/O board.** The cabinet's USB HID board (`USB_C8051F320RunTime.dll`) was read by
+  `main.vmo` into `UART_Read_ControlData` (rows `Setting\UNIS_UART_Read.ini`'s fields, value in
+  column 1); its buttons were messages to every behavioral object, named as the fields. Board
+  `frostisland` (`frostisland.rs`) does that before each `CKContext::Process` (the host looks it
+  up with `GetProcAddress`: the payload's in its place):
+  - **Guns.** With `Setting\WaterShooterConfig.ini`'s `MouseControl=0` (the cabinet's mode;
+    the dump had the repack's 1: player 1 on the arrows, player 2 on the mouse) the scripts of
+    `Point_Left` / `Point_Right` read `Player1X`/`Player1Y`/`Player2X`/`Player2Y` (8 bits)
+    through the operator calibration (`Setting\dianweiqi.ini`, 9 points a gun; the profile's:
+    linear 0..255) and place each gun's mark; `Mouse Main` picks under it and the water hits
+    (sprayed as long as the player plays). On the 1280x720 picture player 1 picks at
+    `(5 x + 30, 2.8125 y + 29)` (its mark drawn 30 pixels up and left of that), player 2 at
+    `(5 x, 2.8125 y)`: the payload writes the values putting the pick where the gun points.
+  - **Buttons.** `KeyLeft` / `KeyRight` (player 1's / player 2's start; the operator menu's
+    left / right), `KeyMiddle` (the console's middle button), `KeyM` (the operator menu),
+    `KeyUp` / `KeyDown` (its moves) broadcast at a press, again after 30 frames held, then every
+    10 (`Config.ini`'s `ButtonWait`, `ButtonFrame`).
+  - **Coins.** `UNIS_keyboard.nmo`'s `KeyEvent Coin In_0000<n>` adds a coin (`UNIS_Coins`) at
+    a key of the engine's DirectInput keyboard (`dx5inputmanager.dll`, given the fake
+    DirectInput: `WAL_DINPUT_DISABLE`, `WAL_DINPUT_LATE`): `1` / `2`, the coin managers' start
+    keys too. The board moves them to `5` / `6` (the `Key Event` blocks' key parameter) and
+    holds them for the coin buttons. The fake keyboard reports its key changes as buffered data
+    too (`GetDeviceData`, `dinput::buffered_keyboard`), where the input manager takes key
+    presses from.
+  - **Free play** (the common `WAL_FREEPLAY`, on by default): the operator menu's Free Play
+    (`UNIS_GameSetting` and `Menu Save Value`, row 0 column 0), kept as the option says.
+  - **Outputs** (`WAL_OUTPUTS`): `UART_Write_ControlData`'s start lamps, gun valves and shakers
+    (`P1_LmpStart`, `P1_GunValve`, `P1_GunMotor`, player 2's).
+- **Display.** The 1280x720 window on a 1280x720 desktop fitted onto the screen
+  (`WAL_DESKTOP_SIZE`); the engine presents its back buffer to a 1280x720 destination (the
+  screen-sized window's corner): `WAL_D3D9_WINDOWED_SIZE` drops the rectangles, the picture
+  stretched to the window. The payload hooks the engine's later DLLs as they load
+  (`late_hooks::watch_all_loads`: the rasterizer's Direct3D 9, screenshots). The player's
+  window has no mouse pointer (`WM_SETCURSOR`): the launcher's mouse place drifts from the
+  desktop's pointer, the game draws each gun's mark.
+- Verified headless (2026-12-11): UNIS logo, attract, free play, both players' starts, stage
+  select (timed out to a stage), both players aiming and scoring (Cave), coins in pay mode
+  (player 1: 1, player 2: 2, a start spending one), the operator menu (opened, moved).
+- The user: OK (2026-12-11, desktop: picture scaled, pointer hidden).
+
+#### Monster Eye 5D (IGS, `monstereye.rs`, work in progress)
+
+IGS Unity 4.6.6f2 lightgun (2017), 32-bit stock player. The cabinet disk was copied without
+IGS's decryption: 20 DLLs and 66 asset files are encrypted. The cipher works on 16-byte blocks
+and does not depend on the block's position (the zero block always encrypts to `b7231ecd...`).
+The clusters of the protected files hold leftovers of an older, fully encrypted install of
+another build, so their own data is not on the disk. The MBR and the system volume's boot
+sectors use the same cipher, with no decryptor in plain x86 code. A BIOS needs `55AA` in plain
+text, so decryption happens below the BIOS (disk bridge, controller or IGS firmware), and the key
+is not on the image. The playable copy is rebuilt from what is readable:
+
+- `tools/monster-eye/prepare.sh <extraction> <candidates> <UnitySetup-4.6.6.exe> <dest>`:
+  reflink copy; the encrypted engine and .NET DLLs replaced by the SDK's (SHA-256 checked),
+  I18N/I18N.CJK cross-copied inside the dump, DecalSystem.Runtime, OpenNI.Net, pthreadVC2 and
+  LFHHelper carved from the disk image (checked); HunterIO, LightBoardIO and A36Controller
+  removed (the payload answers them). `MANIFEST.monster-eye` lists every replaced file and its
+  source (recovered, SDK, reconstructed).
+- `tools/monster-eye/MonsterEyeRebuild.cs` (mono, `mcs`): writes `sharedassets0.assets` (all the
+  MonoScripts were there, encrypted) from `monoscripts.tsv`, and empty scenes for the lost
+  `level0` (root `Empty`) and `level10` (root `Cut13_battle`, `SceneManager` finds the root by
+  name). Its serialized-file reader/writer round-trips the readable files byte for byte.
+  Reconstructed objects (rerunning it changes nothing):
+  - an `AutoPlay` component on `mainData`'s `Root`, beside `IdleStagesResources`. `AwaitPageBase`
+    (every attract page) uses the `AutoPlay` singleton, whose scene is lost; it has no
+    serialized field.
+  - the movie planes' lost mesh (sharedassets0 id 3, Resources' `builtin models/quad_center`)
+    and material (id 2, where `AVProWindowsMediaMaterialApply` puts the movie). The mesh is a
+    unit quad facing -Z, cloned from a readable 4-vertex mesh of the build (sharedassets17's
+    `EffectPlane_2`); the material uses the `Unlit/Texture` stand-in.
+  `tools/monster-eye/build.sh <game folder>` compiles and runs it.
+- `tools/monster-eye/shaders/*.shader` (reconstructed): stand-ins for lost shaders that the code
+  asks `Shader.Find` for, or that the AVPro manager references. Most are fixed-function
+  ShaderLab (Unity 4 parses it at load). The AVPro video converters (ids 5, 7..10, 12, 13) are
+  Direct3D 9 assembly (`vs_2_0`/`ps_2_0`, stored as text like the build's own compiled shaders):
+  the packed 4:2:2 formats (YUY2, UYVY, YVYU, HDYC; BT.601 or BT.709 video range, bytes in
+  BGRA order in the half-width raw texture) and BGRA/Hap copies. They are written into
+  `sharedassets0.assets` at each file's `path id` comment (`Unlit/Texture` and the AVPro
+  converters at their own ids 4..13; the others, lost in sharedassets2/129/130 or never in the
+  build, at 100001+). `mainData`'s ScriptMapper (Shader.Find's name -> PPtr table; its other
+  lost entries point at encrypted files or nothing) is patched to point those names at them.
+  Without `Unlit/Texture`, `new Material(null)` threw in `UIMovieLogic.CreatePlane`: the movie
+  plane kept no material and covered the screen in magenta. Materials of readable files that
+  use a shader of an encrypted file still have none (magenta). NV12 and YCoCg (Hap HQ)
+  converters are not written: the movies decode as YUY2.
+- `tools/monster-eye/lost-objects.tsv` and `standins/*.shader` (reconstructed): the encrypted
+  asset files that readable files reference (30) are replaced in the game copy by stand-in
+  files. Each holds objects at the referenced path IDs:
+  - the 23 lost shaders that 358 readable materials use: an unlit version of the base texture
+    for the game's lit surface shaders (alpha-tested where the name says cutout, hair or
+    tree), Unity's particle shaders, alpha blending for UI pictures, water and glass, Unity's
+    skybox (its colour as `texture * primary double`, not the `+-` signed add of Unity's own:
+    under Wine's fixed-function path that drew the sky black where its faces' alpha is 0, the
+    clouds of Stage 5's and the Stage 4-1 hall's dusk skies). Names come from `mainData`'s ScriptMapper; for the 6 unnamed ones, the template
+    is chosen from their materials' properties;
+  - the 235 materials that renderers reference there (112 particle systems, 143 meshes): they
+    are lost with their textures, so their stand-in draws nothing. Without a material, Unity
+    draws the renderer in magenta (the coin page's fire and smoke effects).
+  The materials' invisible shader sits at path ID 2^31-1, which no file references (at the
+  highest listed ID + 1 it took a lost mesh's ID in sharedassets25 and 125: MeshFilters linked
+  their renderers into a shader, a crash). The other 31 encrypted asset files become empty
+  files and the encrypted level111 and level113 empty scenes: Unity does not reject an
+  encrypted file cleanly. The rebuild refuses to replace a readable file. Its own stand-ins
+  carry a marker in the file's user information, so rerunning it is safe.
+- Lost camera paths (not reconstructible): each cut's `CutInfo` (resources.assets, levels
+  122-127) lists its camera `AnimationClip`s, stored once, in the cut scene's own sharedassets.
+  228 references point into encrypted files: nearly all of Stage 1-1 (sharedassets11), Stage
+  1-2's Scene01B battle cuts (33/35/36/37/39), Stage 3's cuts in sharedassets126, part of
+  Stage 5, one cut of Stage 4-1. Those cuts keep the camera where it is (`CutInfo.
+  get_CameraClipName` null): the scene seen from below the sea floor. Stage 4-1 is nearly
+  intact.
+- `tools/monster-eye/monoscripts.tsv`: script path id -> class (970 rows). The 497 ids that
+  readable components use were solved from evidence: every class's serialization layout
+  (type trees from the assemblies) parsed against all 93,139 readable components (exact size),
+  the components' typed references (a field `PPtr<T>` must point at a component whose class
+  derives from T: Unity 4 does not check, a wrong class crashes in JIT code), MonoBehaviour vs
+  ScriptableObject, GameObject names; one assignment (integer program) with every reference a
+  hard constraint (0 violations over all instances), and `[RequireComponent]` (a class only
+  where its required components are beside it). UnityPy's type tree generator is fixed for
+  Unity 4.6 (`string[]` fields, `AnimationCurve` without Unity 5's `m_RotationOrder`). NGUI's
+  runtime-only `UpdateManager` (it destroys its object) and `AutoPlay` (added by the rebuild)
+  are never placed on a component. `pins.tsv` fixes, with the reason for each, ids the layout
+  cannot tell: empty-layout singletons, same-layout tweens, the first scene's movie players and
+  their `MaterialApply`, and one guess (835). Solving again reshuffles tied ids: the table is
+  edited by hand from the version tested in game. A bool field (`UInt8` in the generated
+  trees) must read 0 or 1 in every component: the first stage start crashed in
+  `AnimationPlayingTriggerCondition.Update` on id 934, really `PlayerEPTriggerCondition`
+  (objects `Condition_1P_Energy>=100`, value 100 read as a bool, a file asset as an
+  `Animation`). That check moved 62 (`Hitframe`, monster bones), 358, 746 and 175, and left
+  nine low-confidence ids empty rather than give them a class with behaviour (OpenNI texture
+  generators on attack objects, camera actions on `onDie`). Unity reads a component with its
+  class's layout and no bounds check on array counts: 747, given the weakness-group condition,
+  is `AudioSourceController` (393 objects `Sound/<clip>`), whose fade-in 3.0 read as an array
+  count overflowed a buffer while Stage 1-2's first cut loaded; `DebugTriggerAction` (1127)
+  read a reference id as a count and is left empty. Every component must decode without running
+  past its bytes (UnityPy fails on `string[]` fields: those are checked by hand). Ids with components but no fitting
+  class are left out (Unity: "missing script", the component skipped); ids with no readable
+  component get the remaining classes (`AddComponent` needs a MonoScript).
+- Payload (`WAL_ARCADEPC_BOARD=monstereye`): HunterIO (both guns' VR position from the
+  launcher's gun, trigger, action, coins with ACK, service/test/up/down, outputs), LightBoardIO
+  (exact stdcall arities), A36Controller (the game's fake-A36 mode, `rewrite/fake36.txt`),
+  motionlib (dual camera: found, a motion QTE is the action button). `IOEX.csv` calibration
+  linearised (100..4000).
+- Status (2026-12-16, headless): the attract loop runs: copyright, warning, sponsor logo
+  (`data/movies/*.avi` through AVPro), opening movie, coin page, how to play, score ranking,
+  coin page. The IGS logo (a `MovieTexture` in encrypted sharedassets131) is skipped; no
+  magenta left. Open: a black score ranking (assets in encrypted files), a game
+  start, the 2 ids left empty, `Screen.SetResolution(1920,1080)` (any-resolution rule), free
+  play.
+- Status (2026-12-16, desktop): Stage 4-1 plays to its boss with monsters and shots.
+  - *Stage choice* (payload): the stage select's screen is lost (its NGUI atlases and fonts
+    are in encrypted sharedassets129..131: black). `UISelectStageLogic.ChooseStageRandomly`,
+    run when its countdown ends, enters `WAL_MONSTEREYE_STAGE` (`Enter(n)`: 1-1 1, 1-2 2,
+    3 4, 4-1 5, 5 6; `random` the game's own). The profile's default is 4-1. Stage 5
+    (Adam City) is offered from the start: `SelectStage.CanPlayStage` (for Stage 5: the four
+    others played and not itself) is replaced by `!HasPlayedStage(n)` for every stage;
+    `WAL_MONSTEREYE_STAGE5=0` keeps the cabinet's rule.
+  - *Damaged objects* (rebuild, `damaged-objects.tsv`): readable files hold some objects
+    with encrypted blocks: sharedassets70's AnimationClips 76..79 and sharedassets88's 8
+    (`s4-1_12-1_Jack`) made Unity throw `length_error` in Stage 4-1's ninth cut. They are
+    dropped from their files (the cut plays without them).
+  - *Script table* (reconstructed): 589 was `UIOrthoCamera`, whose `Start` makes its camera
+    orthographic: every stage camera drew a few pixels of the scenery (the "camera out of
+    the map"). 449 was `CameraShakeExample` on the camera rig. Both are left empty. 1050 is
+    `LifeObject` (`m_maxHp`, 100 on the monsters), 1161 `CombatObjectPrefabRoot` (each
+    monster prefab's root): before, `CombatObject.get_MaxHP` threw and no monster spawned.
+  - *HUD* (lost): the health bars, scores and sights are NGUI sprites from the encrypted
+    atlases. The common crosshair option (`WAL_CROSSHAIR`, on) draws each gun's aim over the
+    Direct3D 9 picture.
+  - *The heroes* (lost, rebuilt: `lost-objects.tsv` sharedassets2 rows, `BodyMesh()`,
+    `HairMesh()`, `MonsterEyeHeroes.cs`, data in `hero-bodies.tsv`): Jack, Betty and Bruce's
+    body, face and hair meshes, their materials and every texture but Jack_Diffuse are in
+    encrypted sharedassets2 (no partial decode); the Doctor's (Stage 5's ending) in
+    encrypted sharedassets103 (see *The Doctor*). Their skeletons, face rigs (`<name>Face:` markers, eyes, nose)
+    and 250 animation clips are readable in the levels, so the stand-ins move with the scenes.
+    The only readable copies: Jack_Diffuse (2048, sharedassets61) and Stage 3's punch QTE first
+    person arms (sharedassets61: Jack's left arm with its sleeve, watch and glove, on
+    Jack_Diffuse, Betty's right arm, its texture lost). The face meshes
+    (`*Face:jntBipHeadPoint`) and Bruce's hat and sunglasses have no copy, nor has any other
+    readable file a hero surface (the NPCs of sharedassets31 are other people on a 21-bone
+    rig). Each body (`body:<scene>:<object>:<options>`, `shape=<hero>`) is lofted over the
+    scene skeleton (`LoftBody()`): a torso of superellipse sections along pelvis, spines and
+    neck (the `torso` row: half widths, front and back depths at crotch, hips, waist, chest,
+    shoulders, shoulder tops and neck, in head-to-pelvis units; `bust`, `pecs`, `belly`), legs
+    and arms as tubes through their joints (`limbs` row: radii), shoes, Bruce's hands and
+    fingers, Jack's open shirt collar (`collar` row); rings skinned between their bones (Bruce's
+    calves and forearms are not renderer bones: the nearest one), the shoulders blended into the
+    clavicles and upper arms. `arm=` grafts the readable arm on a short stub: posed on the
+    body's skeleton through its own bones by name, mirrored for the other side (a Biped side's
+    bone frame is the other's with local z negated); `armuv=keep` keeps Jack's real UVs.
+    Textures `hero:<hero>[:<file>:<id>]` are painted by region (torso, arm, leg, shoe, hand,
+    collar, neck, face cells) from the `colours` row and the cabinet video: Jack's white shirt,
+    pinstriped dark vest with buttons and pockets, the bag strap across, belt, dark trousers,
+    boots and gloves (his texture 4096x2048: Jack_Diffuse decoded on the left for the grafted
+    arm, his painted sheet with his face on the right, `wide=1`, `hero-faces.tsv` `wide=2`); Betty's plum ribbed camisole with a
+    lace top edge and straps, dark shorts, knee boots; Bruce's yellow shirt open on the chest
+    with a palm print, camo cargo shorts, sandals, his straw hat woven (`hat=1`). Hair is strand
+    cards (`hair` row: `style=swept` Jack, `ponytail` Betty with her three hair chains,
+    `chaincards`, lengths, droop, sweep, fringe): ribbons rooted over the scalp above the
+    hairline in three layers, kept out of the head, on an alpha-tested strands texture
+    (`strands:<base>/<light>/<dark>`, its mips keep the strands' alpha) through the cutout
+    stand-in shader (`shaded:179:...`, Cull Off); Bruce's short hair stays on his head mesh.
+    The faces (`face:<hero>` rows, `MonsterEyeFaces.cs`, data in `hero-faces.tsv`) are head
+    meshes made from each face rig: a cranium bent through the rig's 51 markers, nose, eyes and
+    jaw at rest (a wide radial basis on directions, `sigma=`; `smooth=` leaves markers out of the
+    shape), with the features modelled over it (`Face.Detail()`: the nose's ridge, tip and wings,
+    sockets, lids, brows, cheekbones, lips, chin, placed by the markers; `nosetip=`, `nosebridge=`,
+    `nosewidth=`, `socket=`, `lid=`, `brow=`, `cheek=`, `lips=`), skinned to the markers and the
+    jaw, so the game's own face clips move the mouth, the brows and the blinks; ears, Betty's sunglasses up on her head (`glasses=up`) and Bruce's on his
+    eyes (on `jntSunGlassRoot`), Bruce's hat and short hair on the head mesh. Jack's
+    readable atlas (`uv atlas`, half a face, its lost mesh's UVs) stretched on this head: no longer
+    used. All four faces are painted at build time from frames of a cabinet video (`photo` rows:
+    time, landmarks, levels, masks), never stored in the repo: `MONSTEREYE_VIDEO=/path/me2.mp4
+    tools/monster-eye/build.sh <game> <partials>` (ffmpeg and ffprobe; the video's duration
+    must match the `video duration` row). Each frame's affine camera is fitted on its landmarks
+    (plus a spline residual), each face texel takes the frames' colours by how squarely they
+    saw it, and the mirror side for what they did not. The painted cells (512x512, the `uv
+    cell range=` of the head they cover) are kept in the game folder as `faces/<hero>-512.png`, which later builds read without the video; without either,
+    their face cells are plain skin. `mono MonsterEyeRebuild.exe --faces <game> <tools folder>
+    <out>` writes the head meshes as OBJ and the painted cells as PPM, `--face <game> <tools
+    folder> <hero>` lists the face markers and their UVs, `--bones <game> <scene> <object>
+    <mesh>` a renderer's bones; `MONSTEREYE_PREVIEW=<folder>` writes every hero mesh as OBJ and
+    texture as PPM. Their cutscene guns (JackGun, BettyGun: children of the hero roots, placed
+    by the clips) lost their meshes (sharedassets2 161, 162: no row, so no gun in any hand) and
+    material (45, invisible): the meshes are the readable QTE copies of sharedassets61 (17, 18,
+    same names), the material `lit:123@0.55` (GUN_03), its texture painted part by part on the readable mesh's
+    UVs (`parts:<file>:<mesh>:<base>;<|x|>,<y>,<z>=<colour>[,glow]`, `PartsTexture()`: the brown
+    barrel, the light fin, the six blue glass balls). Not rebuilt: the real body meshes.
+    `mono MonsterEyeRebuild.exe --heroes <game> <tools folder> <out>` writes only the heroes' meshes
+    and textures, without a build.
+  - *The heroes' look after the video* (second version): Jack's fold-down collar (`collar points=
+    open= deep= stand= width=`), sling bag (`bag`), shaggy near black fringe (`fringeend=`, `shag=`,
+    `taper=`), his face from the frame at 1701 s; Betty's eyes and nose from 1716 s (Stage 4-1's
+    opening, the closest shot of her; its crying brows and mouth left out by `area=`), the rest from
+    276 s, her lips tinted (`lipcolour=`); Bruce's cowboy hat (`hatshape=cowboy`), loose rolled
+    sleeves, chest hair, palm trees. The photos' own light is evened out (`flat=`, `contrast=`), the
+    masks' edges soft (`soft=`). Still unlike the original: the faces' and heads' shapes (Betty's
+    softer, Bruce's beard low), a seam at Betty's shoulders, her thigh strap on both legs.
+    Stage 4-1's opening is the scene to compare: the video's shots one for one.
+  - *Recovered objects* (rebuild, `recovered-objects.tsv`, `build.sh`'s partials folder): a
+    separate analysis of the disk image (no key: a dictionary of observed 16-byte blocks)
+    made partial decodes of 25 encrypted asset files, each with a mask of its known blocks.
+    `RecoveredObjects()` writes each listed file back with its known header and object table
+    and the objects whose every block is known, beside the stand-ins `LostFiles()` made for the
+    rest (every material and shader of `lost-objects.tsv` in those files came back whole).
+    sharedassets74 and 111 are complete. A prefab (a game object hierarchy) is kept only whole
+    (`WholePrefabs()`): sharedassets37's prefabs whose particle renderers and scripts were
+    unknown crashed Unity in its main loop as Stage 1-2 played (`MonsterEye.exe+0x17c8b8`).
+    The table's second column leaves classes out of a file. Not used: sharedassets0 (3.9%
+    known, no object table), sharedassets26 (no object table), sharedassets124's `.resS`
+    (complete, but its `.assets` file is not), level0/10/111/113 (the rebuild's empty scenes
+    are what the readable code needs), the carved Ogg clips (no names: no owner).
+  - *Shots hit* (rebuild, `execution-order.tsv`): the MonoScripts' execution orders were lost
+    with sharedassets0 (every script at 0). `WeaponController.Update` raises `FireOneShot`;
+    `WeaponManager.Update` hit-tests only the shots of the same frame
+    (`m_lastHitFrameCount == Time.renderedFrameCount`), so running first it never hit anything
+    (the shot marked one frame late). `WeaponManager` runs at 100, after the weapons. The
+    damage receivers' slots (1241, 438, 926, 962: `pins.tsv`) were swapped with HUD tracker,
+    `Boid`, `T4MPartSC` and `HunterUISound` guesses. `WAL_MONSTEREYE_DEBUG=1` logs every 10 s
+    the weapons, `WeaponManager`'s last shot frame, the hitframes hit and the receivers damaged
+    by class, the players' states, and the game's own hit search over a 16x9 grid
+    (`WAL_MONSTEREYE_PROBE_SECS`: another period; `WAL_MONSTEREYE_PROBE_NAMES=a,b`: the world
+    positions of the objects of these names, with the cameras' field of view; the weakness
+    groups showing, with their combat object and the seconds left).
+  - *HUD and stage select* (`monstereye_hud.rs`, `WAL_MONSTEREYE_HUD=0`: off): their NGUI
+    pictures are lost, so the payload draws them over the picture before each `Present`
+    (Direct3D 9, the common crosshair chained after), after photos of a cabinet: each joined
+    player's score plate at the top, life bar (HP of 1000, blue P1, pink P2) over the EP gauge
+    (a segment per 100 EP) at the bottom, hidden in cut scenes; the select screen's title,
+    countdown and cards (Ocean Park 1-2, Forest Train 3, Chinatown 1-1, Central Station 4-1,
+    the sealed letter that becomes Adam City 5), a cleared stage stamped with its boss, the
+    others dimmed. A trigger pulled on a choosable card calls `UISelectStageLogic.Enter`
+    (`WAL_MONSTEREYE_STAGE` is only the stage the countdown's end enters). Values are read on
+    Unity's main thread (`AcquireCoinStates`): `StageManager`/`ScoreManager` through
+    `SingletonClass`1`'s static, `PlayerManager.GetPlayer`, `SelectStage.HasPlayedStage`.
+    Fonts: the prefix's Arial Bold and Times.
+  - *Weak points* (`monstereye_hud.rs`, slot 449): the big monsters' attacks are broken by
+    shooting their weak points (`WeaknessHitframe`), which the game marks with
+    `WeaknessHitframeHUDTracker`s (NGUI `HunterUIHitFrame` rings, lost: the player saw no target,
+    the shots tested against an invisible circle). Each frame of a battle the payload takes the
+    `WeaknessHitframeEnabler`s showing (`IsShowing`) whose hit frame has HP left and draws an
+    empty ring at the hit frame's `GetProjectCircle(Camera.main)` (the circle the shots are
+    tested against, Unity's screen from the bottom): green, yellow under 3 s left and red under
+    1 s (`RemainSeconds`, the game's thresholds). The log says when their number changes. The
+    groups open from scene triggers: the boss clips' `_TriggerConditionMeet` animation events
+    (`/cut03/Trigger11_ShowWP1st`) reach `TriggerEvent` (slot 449: 35 field-less components on
+    the bosses' paths and every MainCamera), which had no class: only the groups shown by the
+    monster's own `_ShowWeaknessHitframeGroup` events opened (one ring on the rat's hand, none
+    on the crab's crystals). The payload's ring is now drawn only with
+    `WAL_MONSTEREYE_WEAK_RINGS=1` (a copy rebuilt without the atlas below); the log and the
+    auto-aim still read the weak points.
+  - *Weak point rings* (rebuild: `lost-objects.tsv` kind `atlas`, `Atlases()`,
+    `WeakRingAtlas()`, `patches.tsv`): the game's own ring (level129's `Weakness`, a
+    `HunterUIHitFrame` under `UIWeakness`) is whole in the readable scene. Only its pictures were
+    lost: NGUI atlases sharedassets129:58 (bars, triangles) and 59 (glow), whose material and
+    texture are encrypted too, so every widget drew nothing. The atlases are written into
+    sharedassets129's stand-in again: one prefab each (GameObject, Transform, `UIAtlas` at the
+    referenced path ID), sharing a material (NGUI's `Unlit/Transparent Colored` stand-in,
+    sharedassets0:100002) and a generated 1024x1024 texture. The pictures are white and grey, and
+    the widgets' tint colours them. Each is drawn at its widget's size (the prefab is 300 pixels
+    across for the hit frame's circle, `m_pixelSize`), after both cabinet videos and the ring in
+    resources.assets' `Loading` tips picture (the crab's crystals). Bar1..3 are concentric, one
+    band from 0.68 to 1.0 of the radius, each with a dark inner line. `TargetDeco` is the triangle
+    (64x79, bottom pivot, tip toward the centre). `Bottom` is the glow behind, and `TargetDeco2`
+    (not seen on the cabinet) is transparent. Each atlas's first sprite, which widgets with no
+    sprite name take, is transparent. The other HUD sprites of those atlases are not drawn
+    (`GetSprite`: null), so the payload's HUD stays.
+    The game then runs the ring itself, as on the cabinet: the tint of its `TweenColorAllTo`
+    groups (green (0.33, 1, 0.72) above 3 s left, yellow (1, 0.82, 0) under 3 s, red (1, 0.13,
+    0.13) under 1 s, blended over 0.2 s), the zoom-in on approach, a bar broken per third of HP
+    lost, the shake on a hit and the fade on exit. Only the groups with a HUD tracker get a ring
+    (the payload ringed every weak point open).
+    On the cabinet the three triangles stand on the ring at 12, 4 and 8 o'clock, their tips in the
+    hole. The prefab's tweens end them beyond the ring at 6, 2 and 10 o'clock (1.5x the radius),
+    so `patches.tsv` mirrors Triangle1..3 (position y negated, rotation 180 - a) and swaps their
+    `TweenPosition`s: they slide in to the inner end. The break and shatter sprite animations
+    (sharedassets130:128) stay lost.
+  - *HUD drawn by the game* (rebuild: `lost-objects.tsv` kinds `atlas` (stand-in `hud`) and
+    `font`, `MonsterEyeHud.cs`): the HUD's widgets (level129's `UIBattleScore`, `UIHpEnergyLv`,
+    `UIContinue`, `UIInGameResult`; level130's `UICoinPage`, `UITotalResult`, `UIRank`;
+    resources.assets' credits line) are whole in the readable scenes; their NGUI atlases and
+    fonts are in encrypted files. The rebuild writes them into the sharedassets129/130/131
+    stand-ins again: atlases 129:58, 59, 62, 130:123..126, 138, 131:146, 147 (one prefab each,
+    one material and texture per file, shelf-packed, 2048 wide) and the `UIFont`s 129:54, 130:121,
+    122, 131:141, 142 (BMFont glyph tables: printable ASCII plus every character of the labels
+    using that font). Sprites are painted with System.Drawing (mono's libgdiplus), at the sizes
+    the widgets take (`MakePixelPerfect` through `NGUISpriteChange` and the sprite animations),
+    after both cabinet videos: score plate and its digits, P1 blue / P2 pink life gauges with
+    their damage trail and danger glow, the EP gauge and the S button, the boss's lavender gauge,
+    `CONTINUE?` and its 0..9 digits, the START!..NEXT road, `INSERT COIN(S)` / `PRESS (S) TO
+    START` / `CREDIT` / `FREE PLAY`, the stage results' titles (CHINATOWN, OCEAN PARK, FOREST
+    TRAIN, CENTRAL STATION, ADAM CITY), SCORE / EVENT RANK / TOTAL / RANK plates and S/A/B/C
+    ranks. Fonts: DejaVu Sans Bold (Latin, digits) and Noto Sans CJK TC (the Traditional Chinese
+    labels; subtitles keep their readable font), read from the game folder's `fonts/`
+    (`DejaVuSans-Bold.ttf`, `NotoSansCJK-Bold.ttc` and `-Regular.ttc`; not in the repo), which
+    build.sh adds to fontconfig (`MONSTEREYE_FONTS`: another folder; libgdiplus has no metrics
+    for a private font collection; a font row's fifth field narrows its Latin glyphs). The
+    credits line's texts (`PRESS (S) / TO START`, `FREE PLAY`, `PLEASE WAIT`) sit in their
+    sprites' top, above the line that crosses their widgets 16 px over the bottom, as on the
+    cabinet. A sprite not in the catalogue stays transparent (each atlas's first sprite,
+    `Lost`).
+    Slot 481 was `WeaknessHitframeWaitForHUDTracker` (a guess by GameObject names): its 42
+    field-less components are `TimeLineSetVisibleAllBehavior`, the targets of the UI timelines'
+    `SetAllVisible` / `SetAllUnVisible` messages (250 takes the other class). With the wrong
+    class the results' plates and the ranking's labels, once drawable, stayed on screen over
+    the attract and the battles; they now hide and show with their timelines.
+    Slots 1103 and 1324 were swapped (`TweenScaleTo` and `TweenPositionTo`, the same layout):
+    205 of 1103's 217 targets are their object's own position, 160 of 1324's 176 its scale.
+    Read as scales, the results' `SCORE` / `EVENT RANK` titles ended flipped and squashed
+    (scale (-192, -27)); every UI slide and zoom tween now does what it was made for.
+    The payload's stand-ins are then off: score plates (`WAL_MONSTEREYE_SCORES=1`), life and EP
+    gauges (`WAL_MONSTEREYE_BARS=1`), boss gauge (`WAL_MONSTEREYE_BOSS_BAR=1`), continue
+    banners (`WAL_MONSTEREYE_CONTINUE=1`) and stage results (`WAL_MONSTEREYE_RESULT=1`) draw
+    them again for a copy rebuilt before these atlases. The payload still draws the stage
+    select, the QTE panels, `GAME OVER` (`UIGameOver`'s atlas is still lost), the hurt flash and
+    the crosshairs.
+  - *Script slots rechecked* (`monoscripts.tsv`): every used slot's components checked against
+    its class's serialized layout (Unity 4.6, 32-bit: 4-byte aligned bools, `[Serializable]`
+    nested classes inline, arrays of other classes not serialized, generic bases substituted,
+    nested types scoped by their outer class), and the slots that did not fit given the class
+    that fits their components and the objects they sit on, the class they had parked on the
+    other's slot. Among them: 980 `WeaknessHitframeDealyEnableCondition` (the enablers'
+    condition, was `WindowDragTilt`), 1127 `CertainWeaknessHitframeGroupIntervalBreakTriggerCondition`
+    (a group broken in time cancels the attack), 623
+    `CombatObjectInvincibleTriggerAction` and 1038 `BaseLifeObjectSetHPTriggerAction` (the low
+    HP events: read as the other, they set HP to NaN), 327 `CombatObjectLeaveController` (every
+    monster's status object, was `UITooltip`), 259 `CombatObjectModelReplaceTriggerAction`
+    (deaths, was `T4MLodObjSC`), 396 `OnHurtPlayerCameraShakeEffect` (every attack, was
+    `UIButtonTimeLintJump`: no shake on a hit), 1326 `PlayerAddEPTriggerAction` (kills charge
+    the EP gauge), 1289 `WeaknessHitframe` (the flytrap's petals), 357 `AnimationSequenceEx`
+    (flying monsters), 1120 `OnHurtPlayerMotionPlatformShakeEffect`, 1138
+    `CameraPropertiesTriggerAction` (far plane per cut), 482
+    `PlayerSpecialAttackSwitchTriggerAction`, 161 `SceneExplosionTriggerAction`, 894
+    `AntialiasingAsPostEffect`. `AnimationSequenceTriggerAction` is parked (no component fits
+    it). Left: the debug overlays (`GUIStyle` fields), the ranking screen's colliders (861,
+    1079) and `*Consume`'s condition (1205).
+  - *Continue and game over* (`monstereye_hud.rs`): when every player is dead the game pauses
+    on its continue screen (`GamePlayStage.m_continueTime`, through `StageManager
+    .m_stage_Internal`), then shows game over 3 s (`GameStage.GAME_OVER`): both pictures lost,
+    the paused picture looked frozen. Drawn: a band across the picture, `CONTINUE?`, the
+    seconds left (red from 3) and `PRESS START` (free play) or `INSERT COIN`; over the dead
+    player's half while the other plays; `GAME OVER`. The start button continues
+    (`StageManager.UpdateAfterStage`: a credit, `Revive`).
+  - *Hits*: the hurt pictures (`GetHurtUI.ShowPlayerHurtEffect`: claws, bites) are lost;
+    a player's HP going down flashes the picture's edges red for 0.6 s.
+  - *Free play* (`monstereye.rs`, `WAL_MONSTEREYE_FREEPLAY`, else `WAL_FREEPLAY`):
+    `CoinManager.CoinModeType` held at `FREE_PLAY` (every 500 ms: each `Initialize` takes the
+    operator setting again, 8 coins a game and 6 a continue on the dump); unset leaves the
+    operator's setting.
+  - *Effect textures* (`lost-objects.tsv`, kind `texture`, stand-in `dot`): 29 textures of the
+    hit, splash, smoke and spark effects are in encrypted files (sharedassets2, 16, 26 lost,
+    24 and 27 partly): Unity read them as null and each particle drew a white square. Each
+    gets a 64x64 RGBA32 soft white dot (`DotTexture`, premultiplied: right for the additive and
+    the alpha-blended effect shaders), the effect's own colours and motion kept. Character and
+    building textures are left out (a dot on a body).
+  - *Stage 3 factory steam* (user: white balls over the tanks): the factory's steam is dozens of
+    additive low-resolution emitters (`EF_Smoke_09_add+20_LowRes`, `EF_Smoke_09_LowRes`, layer
+    30, drawn at half size and merged by `DeluxeEffect`'s `LowResParticleMerge`), the fire
+    bursts `EF_fire_02_LowRes`. Their dot textures summed to white. The four smoke textures
+    (`EF_Smoke_04/05/09`, `Smoke04`) get `smoke` (`SmokeTexture`: a grey cloudy puff, alpha
+    at most 8 %), `EF_fire_02` a copy of the readable `Ef_fire_03` (orange fire). The lost
+    `Hunter Particles/Additive +20 Low Res` and `+30` shaders are copies of the readable
+    `Additive Low Res` / `Additive +20` (their soft-particle depth fade; queue +0 / +20), the
+    lost shader sharedassets2:169 (57 particle materials: factory steam `Smoke05`, stones,
+    paper, water splashes) `particles-alpha-blended` instead of `transparent` (which drew them
+    without tint or fade, opaque). Bloom is off in the factory (it was not the cause).
+    Debug: `WAL_MONSTEREYE_FX_OFF=bloom,glare,fog,...` turns `DeluxeEffect` parameter sets off
+    and logs bloom/glare/fog/god ray/tone mapping every 5 s; `WAL_MONSTEREYE_HIDE_SHADER=<text>,...`
+    disables the renderers whose shader name holds a text (bisecting what draws a glow);
+    `WAL_MONSTEREYE_NO_POSTFX=1` disables `DeluxeEffect` and the image effect classes in
+    `WAL_MONSTEREYE_FX_CLASSES_OFF=a,b`, `WAL_MONSTEREYE_MAGENTA=1` clears the cameras to magenta,
+    `WAL_MONSTEREYE_NO_FOG=1` turns the scene's fog off (with the debug probe, which logs the
+    skybox material and the fog).
+  - *Unbound textures* (`lost-objects.tsv`, `retarget.tsv`, `LightmapIndexes()`): a texture a
+    shader samples with nothing bound reads black under Wine, stale video memory on native
+    Windows. Lost reflection cube maps (9, 247 materials) get a copy of the readable Blurry Cube
+    (kind `cubemap`); the materials whose `_CubeMap`/`_Cube` is empty (the T4M terrains: Stage
+    3's mountains, the aquarium's sea bed) are given it too (`(empty)` rows); the two lost
+    skyboxes (sharedassets67:2, Stage 3's first scenes; sharedassets26:48, the loading scene)
+    become sky materials on the generated faces (kind `material`, stand-in `sky`); renderers
+    still marked lightmapped in a scene whose lightmaps are lost (or that has none, no scene of
+    its stage having one: Unity 4 keeps one table, a cut scene may index its stage scene's) are
+    unmarked (Stage 3's hillside plants drew the lightmap pass with unity_Lightmap unbound).
+  - *Hall props and plants* (`lost-objects.tsv`, `UvTexture()`, `LeavesTexture()`): the cafe
+    props (ChairA001/B001, L4_TableB001 with its parasol, the planters L4_FlowerpotA001/B001,
+    the kiosk L4_DepartmentA001: Stage 4-1's glass-roofed hall, Stage 1-2's deck) share the
+    readable material s_4in1_004_diffuse (sharedassets27:21, TMDShader NM SC S RF) whose three
+    textures are lost. A plain red-brown base drew them pink, and a null `_SpecMap` read as white
+    (full cube map reflection: the dark chairs near white). The base is now drawn by the meshes'
+    UV regions (`uv:` texture rows: plain, `noise`, `grass`, `checker`, `stripes`, a disc
+    for the parasol's quarter canopy around its apex), with colours from the cabinet video: the
+    parasol's red and white squares (11 per canopy radius), green grass on the planters' tops
+    and tan stone on their rims and sides, dark red wood on the kiosk, dark metal chairs and
+    tables. The specular map is low (a little more on the metal), the normal map flat
+    (`color:8080FF80`). The planters' bushes and the hanging vines were invisible: their
+    materials (sharedassets26:44, 45), meshes (L4_TreeA001, L4_TreeC001, vineplane_01/03) and
+    foliage atlas (sharedassets26:64) are lost. The materials are `shaded:` rows: the Tree Bumped
+    Shader stand-in (alpha-tested) on a generated atlas, the vines with their readable sibling
+    vineplane_Diffuse_2's tint and cutoff. The atlas's plant squares come from the readable
+    plant cards (L4_TreeB001, Stage 1-2's Plane143/144/145: crossed cards, each drawing one square
+    of the atlas, foot at the bottom), each filled with a shrub of small overlapping leaves.
+    The rest of the atlas is ivy patches for the vine strips: a fully leafy texture drew them
+    as solid green walls. The lost bush meshes are copies of Plane143 (y up, as the bushes'
+    transforms: L4_TreeB001's z-up cards lay on their side), the vine strips copies of the
+    readable vineplane_02/04.
+  - *Stage 5 Cut04's bats* (`lost-clips.tsv`): the garage lap (cam5_04-3_battle, 20 s around
+    the 150X) had nothing to shoot and nothing attacking, as the user saw: its two bat flocks
+    (the cabinet video's black cloud, 8 and 7 bats) lost their leaders' paths
+    (sharedassets104:28, 29), and every flock boid's own clip (sharedassets15:7, shared with
+    Stage 1-1's wasps) is lost too, so no boid went live ("Cant active path"). The leaders now
+    fly in ahead of the lap camera and swarm 5-8 m in front of it from 3.5 to 8.5 s and from 10
+    to 15 s, biting (`_FlockAttackPlayer`, the boids' S_Bite / S_Gnaw attacks), started by the
+    lap camera's `_ActiveCombatPath` events. The boids' clip is a `still:600` row: a clip whose
+    curves are on a child no object has, so it lasts without moving the boid (the Flock steers
+    its rigidbody). The 04-4 claw loop's camera keeps its upward look: aimed 4.5 m lower (level,
+    as on the cabinet) it showed mostly floor and the claws' rings at the screen's top edge or
+    above it, so claw 3 could not be broken and the loop never ended. The loop itself was right: it
+    repeats (`07_GoTo04-4_battle_LoopAtk`) until claw 3's groups (Wp1's group_3, then Wp2's
+    group_4 by `loopcounter`) are broken (`14_WP_broken_Claw3` sets `outloopcondition`), and
+    each pass swipes at the players. The lap also starts twelve single bats (Path5_04_Bat01-12,
+    lost sharedassets104:15-26, referenced by nothing readable): each flies in from 25 m ahead,
+    bites at the camera (S_Bite / S_Gnaw) and flees. Cut07's rooftop flocks (30 and 15 bats,
+    started by cam5_07_battle's Trigger_Bat_Flock01/02 at 39 and 40 s) lost their leaders' paths
+    too (sharedassets107:3, 4): they fly in from the sky ahead and swarm 7-12 m before the camera
+    biting until the helicopter comes.
+  - *Stage 5 Cut13's throws* (`lost-clips.tsv`): in the helicopter fight the 300X's left and
+    right battles threw nothing: the paths of what it throws (wall debris path5_13_Flyobj_01-09,
+    fighters path5_13_fighter*, sharedassets113:38-46, 50-54) and the events that started them
+    were lost with the camera and boss clips. The rebuilt cam5_13-3L_battle and
+    cam5_13-4R_battle start them (`_ActiveCombatPath`): six and seven throws, each from beside the
+    boss's chest to 4 m before the camera in 2.4-2.8 s, its ring (whGroup_01, group_1) open in
+    flight, the hit (attack_1, V_attack: instant hurts) at arrival; a second helicopter
+    (Path5_13_Helicopter_04, 49) crosses the right battle. The opening cutscene cam5_13-1
+    (readable) starts 16 rats, a helicopter and fighter03 whose paths were lost too
+    (sharedassets113:58-73, 48, 53): the rats now run down the street ahead of its low camera
+    toward the boss (the cabinet video's dark swarm), the helicopter passes over the camera and
+    climbs beside the boss, the fighter streaks across. The upper cameras' throws were lost too
+    (sharedassets113:55-57, 37): `cam5_13-7_upidle` (1.5 s) and `cam5_13-8_spit` (0.5 s) now
+    start a tour bus each (`5_13_tourbus`, the readable e402 mesh), `cam5_13-9_hand` a chunk of
+    building b430 (`5_13_Ad`'s b_430_5, its mesh sharedassets113:24 lost: b430's readable part0,
+    sharedassets120:46, on the same facade atlas, 0.4 times) at 2 s and the little helicopter
+    called `5_13_tank` at 5 s, each from where the camera looks to 5 m before it in 2.4-2.6 s,
+    its ring (group_1) open in flight, `V_attack` at arrival; T14 (the right hand broken) takes
+    the first bus, the chunk and the helicopter away.
+  - *Stage 5 Cut09's allies* (`lost-clips.tsv`): the readable cam5_09_battle starts a wingman
+    helicopter and six fighters whose paths were lost (sharedassets109:15-21). The fighters now
+    come from behind the camera, pass it high and fly at the boss, pulling up over it. The
+    wingman's `PathMoveController` (`m_moveRelativelyToCamera`, also on Cut13's second
+    helicopter) moves it relatively to the camera: its keys are in camera space (x right, y up,
+    z ahead). It flew 30 m ahead and 14 m right of the camera, invisible until the helicopter
+    got its generated model (*Stage 5's helicopter*); then it hung at the screen's right edge
+    through the chase, where the cabinet video shows no second helicopter (40:44-41:44): its
+    keys now keep it 600 m under the camera.
+  - *Stage 5's car and city textures* (`lost-objects.tsv`, `patches.tsv`, `MonsterEyeStage5.cs`):
+    the heroes' car (a yellow Camaro convertible on the cabinet) lost its body, interior and
+    tyre meshes (sharedassets101:32, 37, 42, 58-71% known but not their vertex positions; the
+    Cut03 and Cut04 copies in sharedassets103 and 104 are wholly lost): only its windscreen and
+    brake callipers drew, white (their textures lost) and floating. The body is now Chinatown's
+    readable DB9 (sharedassets5:30, `car:` mesh rows, `CarMesh()`) with its roof cut away above
+    the belt line between the windscreen and the rear deck, scaled to the lost mesh's length,
+    its floor on the lost mesh's, on the bone `bady` with the lost mesh's bind pose (the
+    partial decode's header); its wheels stand in for the lost tyres. Cut04's `CamaroCar_Mod`
+    gets the same body on `Car_Bone_Bady` (6 bones, its interior and tyre sub-meshes one
+    degenerate triangle), Cut03's second car the partial decode's whole windscreen and callipers
+    (`partialmesh:` rows). `patches.tsv` points the body material (101:6) at the DB9's normal
+    map and at the DB9's texture with its blue-violet paint turned to the Camaro's yellow
+    (`recolor:` texture, cam_Exterior_d's median paint and its grime); glass dark and 70%
+    opaque, callipers dark grey. The city's buildings, plazas, wrecked cars, rocks, cans and
+    debris drew white: the shaders' default for a lost `_MainTex` (and `_SpecMap`: full
+    reflections). Each lost texture of a Stage 5 material now has a stand-in. `partial` rows
+    (`PartialTexture()`) take the known DXT blocks of the texture's first image in build.sh's
+    partials folder (b_4in1_008_01_diffuse is whole there, car01_low_ch 79%; the others only
+    rows of blocks) and fill the rest by inpainting (pull-push) or from the readable sibling
+    atlas of the same building set (b_4in1_005_01, 006_01, 008_01), a readable texture of the
+    same purpose (the street g_424 for the plazas' g_427, rock_d and C1-2rockAD for the rocks,
+    Wreckage for the falling blocks, b_403_1 for b_417) or a colour (the windows' b_436 pale
+    cyan, as the cabinet video's reflecting panes); lost specular maps are low (`303030`),
+    but the reflecting windows' b_4in1_008_02 (`A0A0A0`: low drew them black), normal maps flat.
+    Still lost: the Stage 5 buildings whose material is lost too (b443, b405, g_debris:
+    invisible), the car's interior (no mesh draws it).
+  - *Stage 5's car park and smoke* (`lost-objects.tsv`, kind `particle:`): Cut04-06's
+    multi-storey car park (level119 `Parking tower`) drew only its floors and ceilings: its
+    walls, pillars, deck edges and railings are one mesh (`Outer/part3`, 49386 vertices,
+    readable) whose material sharedassets104:2 (b438, also Cut04's breaking wall pieces
+    b438_2_*) is lost with its texture. It is now lit on a copy of the car park's readable
+    concrete b_441_Diffuse at grey 0.5 (the cabinet video's dark railings). The wall rubble round
+    its broken end (`Docorators`: BrokenwallB/D/E/F/H, BrickwallA, ReinforcedA/C, 50
+    renderers) lost its meshes (sharedassets113:15-23): their readable siblings of the same kit
+    (BrokenwallA/C, ReinforcedB/D) stand in. The 4-in-1 facade material sharedassets113:6 (the
+    walls of b418, b419: Cut01's street, only their window panels drew and the street showed
+    through them; b429, b429a/b, b430: the red-brick buildings round the car park) is lit on
+    b_4in1_008_01_diffuse as the partial decode rebuilds it (red brick in b429's quadrant).
+    The smoke and fire materials of sharedassets26 were lost: EF_Smoke_04 (26:3, Cut04's
+    garage clouds, `Ef_fire_smoke_add`), Ef_fire_smoke_alpha (26:5), the flames
+    Ef_fire_01_add, Ef_cut27_1_fire_small_add, Flamses05_01 (26:10, 12, 13), the fires' glow
+    (26:14) and sparks (26:24) drew nothing in Stages 1-2, 3 and 5. A `particle:` material is
+    written with `_MainTex` and `_TintColor` on a copy of Hunter's readable particle shaders
+    (sharedassets3:69, 71, 72, rows 26:1101-1103): EF_Smoke_04 as its readable namesake
+    (sharedassets27:3, Particle Add +10, tint 0.77, on its smoke stand-in), the alpha smoke on
+    smoke2 (sharedassets57:26), the flames on Ef_fire_03's flame, glow and sparks on a dot.
+    Still lost: the debris chunks Cut04's walls throw (mesh sharedassets2:141); b419 and b419a's
+    upper walls have stand-ins (see *Stage 5's street fixes*).
+  - *Stage 5's helicopter* (`lost-objects.tsv` `heli:` rows, `MonsterEyeHelicopter.cs`): the
+    heroes' red rescue helicopter (Cut03, 07-10, 13, 15, 17, 18: the rooftop pick-up, the QTE
+    below it, Cut09's wingman, Cut13's two) lost all its meshes (sharedassets103:27, 32, 36, 40,
+    no partial decode, no readable helicopter in any file) and materials (103:6, 7, 113:5): it
+    was invisible. Each copy has five SkinnedMeshRenderers of one bone each under a `Helicopter`
+    node: `helic01 1` (Bone001, the body), `helic02` (Bone001, its own material: the windows),
+    `helic01 2` (Bone002, 1.5 above Bone001: the main rotor, spun round its local x by the
+    readable cutscene clips, sharedassets110:5), `helic01` (Bone003, 9.07 behind and 0.3 aside:
+    the tail rotor, spun round its local x, sideways) and `helic03` (no mesh). `HelicopterMesh()`
+    generates a rough Black Hawk, the cabinet video's kind (40:20-40:45), in Bone001's frame (+x
+    the tail, skids 1.5 below): a superellipse-lofted cabin and tail boom, an engine hump, a
+    swept fin and stabiliser, skids, the windscreen and cabin windows (`glass`, the cabin's loft
+    pushed out), the cabin's sliding doors open on both sides with its inside behind them (walls
+    facing in, a bulkhead at each end, a bench: Cut15's rescue QTE films Bruce at the door and
+    the two heroes inside, 41:43-41:58, where the closed hull drew flat red planes), a white band
+    under the doors, four-blade main (7.4 m) and tail (1.55 m) rotors round their bones' hubs; placed
+    by Cut10's rest pose (level109), bind poses from it, so every scene's copy draws it on its
+    bones. Its materials are lit: an `uv:` atlas (the paint red below u 0.5, the cabin's inside grey below 0.1, the band white 0.4-0.5, the blades grey, the
+    skids and mast near black) and dark blue-grey windows. The lost rotor clips of Cut07, 09 and
+    13's helicopters (sharedassets107:55, 57) and Cut03's (sharedassets103:71, 82) are each Cut10's
+    readable rotor loop (sharedassets110:5, 1.33 s) without its `Bone001` curves
+    (`copy:...*1-Bone001` in lost-clips.tsv): those hold the body where Cut10's copy stands, the
+    rotors' bones (Bone002, Bone003) spin as on Cut08, 10, 17 and 18's readable clips.
+  - *Stage 5's street fixes* (`lost-objects.tsv` `bus:` and `hull:` rows, `MonsterEyeBus.cs`,
+    `MonsterEyeHull.cs`, `lost-clips.tsv`), after a user play-through against cabinet video2:
+    - *The tour bus*: Cut02's red bus, on its side across the street with a rat walking on it
+      (37:36-37:43), lost its meshes (sharedassets16:59, 62-68) and texture (sharedassets15:4):
+      the rat walked on nothing. `BusMesh()` generates a 10 x 2.5 m bus in the mesh frame of
+      the readable renderers (x across, y up, z the front): red lower body and roof, a dark
+      window band with red pillars, a white stripe, bumpers and lights, the three wheel
+      renderers' tyres and hubs at their bones; the steering wheel and interior renderers get
+      a degenerate triangle. `StaticMeshBytes()` writes an unskinned Mesh (no bind poses or
+      bones). The texture becomes an `uv:` atlas of those colours.
+    - *Lost building walls*: in Cut01-02's street, several Scene01 buildings (sharedassets119)
+      kept their readable window panels and roofs but lost their walls, so the boss and the
+      sky showed through the towers. `hull:<y0>,<y1>:<uv rect>:<tile>:<footprint>` rows
+      extrude a footprint polygon (its first point the centre) into outward-facing walls with
+      a flat roof, tiled with a plain wall patch of the building's own facade atlas. The
+      footprints come from the readable panels and the partial decode's bounding boxes and
+      known vertices: b419_2 and b419a_2 (the round corner, 7.6 m round the centre the panels
+      curve round), b428_1 (a 30 x 30 x 92 m tower, 10 copies), b416_1 (a facade slab),
+      b420_1, b426_1. b407c_1 and b414_1 are `scaled:` copies of readable parts of the same
+      kit (b407_1, sharedassets55's b414_1). b410a stays lost: the intact b410 in its place
+      stood across Cut01-02's street (the cameras, the boss's QTE foot and the rats went
+      through it), b410a is another shape.
+    - *The car grab*: Cut04's last part (cam5_04-6_battle, S5_C04_Car 04-6, sharedassets104:
+      12, 38) did a lap of the garage ring. Now, as in the video (38:56-39:10): after the bite
+      the car lands on the deck's east edge, the heroes jump out and run west, the boss's
+      head (EndAtk02) bites the car at 13.75 s, holds it, and flings it onto its side by
+      15.1 s; the camera ends at cam5_05's start (the eye close-ups).
+    - *Cut13's helicopters*: Path5_13_Helicopter_03 (the players' helicopter seen from
+      outside in cam5_13-1) climbed to beside the boss and hovered there through the whole
+      battle, where the players sit in the helicopter. It now climbs away and is hidden under
+      the city after 12.5 s. Path5_13_Helicopter_04 (crossing the right battle) is kept out of
+      sight: the video shows no helicopter there; the second helicopter only appears in Cut14.
+    - *Cut13's one boss*: the battle's left and right parts (cam5_13-3L, 4R and the boss's
+      paths 34, 36) had the helicopter 130 m apart and the boss's body swung round its head to
+      face each, and cut 04's attack clips (sharedassets102:153, 155, copied at twice the size
+      for the 300X) hold @Root 149 degrees round and 33 m off the wait clip's: on each cannon
+      attack the boss jumped 115-133 m across the block and back, like two bosses left and
+      right. As in the video (42:10-43:04) the boss now stands in one place on the block's edge,
+      facing the helicopter, which drifts 22 degrees to its left and right; Cut13 plays placed
+      copies of the attack clips (sharedassets109:9009, 9010, `copy:...*2@x,y,z,yaw`, their root
+      on the wait clip's), and the cameras follow 60 % of the head's swing. The throws were
+      regenerated on the new cameras.
+    - *Cut13's end*: the beaten boss (path 47) reared up and stayed in place while
+      cam5_13-10_down followed its head into an empty sky for 5 s. Path 47 only starts from
+      T15_righthandWPbroken-CombatPath (the right hand broken); neither T15 nor T14 can be
+      met from a clip, and `_ActiveCombatPath` refuses a boss already on a path. So, as in
+      the video (43:05-43:08, "did we do it?"), the camera starts on the boss and turns right
+      to the skyline, the boss out of sight whether it fell or not, and Cut14 brings it back
+      from the right onto the second helicopter. Path 47 falls backward off the block; the
+      front path (35) falls the same way from 27 s, the longest way to the last camera.
+    - *Cut08's roof*: Cut08 changes Scene02 (level119) for Scene03 (level120), whose parking
+      tower (`Park/Parking tower_2`) is skinned parts on one bone, the tower's east end broken
+      off into rubble (`_13`). Nine of their meshes are lost in sharedassets121, the walls and
+      the roof deck among them, so the helicopter landed and the heroes stood on nothing.
+      `rigid:` rows (`RigidMesh()` in `MonsterEyeStage5.cs`) rebuild `_01`, `_02`, `_04`, `_05`
+      and `_07` from Scene02's intact tower (Outer_3, Outer_1, Inner_1, Inner_0, Inner_3, the
+      same frame: their bounds match the lost renderers', save the broken end). Each keeps the
+      triangles whose centre lies in the lost renderer's bounds, on bone 0 with an identity
+      bind pose, written by the writer the `car:` rows use (`RigidMeshBytes()`). Still lost:
+      `_06` (a roof slab with its own texture, 1% of its vertices known; Outer_1's deck shows in
+      its place); `_03` is inactive.
+    - *Scene03's partial meshes* (`holes:` rows, `HoleMesh()` in `MonsterEyeStage5.cs`): most
+      of Scene03's other lost meshes are 56-91% known in the partial decode. A mesh draws
+      without every byte: with its header, tables and tail known, the triangles whose indices
+      and vertices (every stream) are known are kept, the others made degenerate on a known
+      vertex, and a one-bone skinned mesh's vertices all go on bone 0. Known blocks are whole
+      runs of vertices, so what is missing is whole pieces, not noise. Kept: b406s_0 (window
+      frames, 78% of the triangles), b409a_0 and _1 (79%, 59%), b409d_0 (Cut13's falling
+      building, 56%), the road bend g_437 (80%), the tower's west wall `_10` (76%) and cracks
+      `_12` (3%), the debris chunk s491_03 (32%); in Scene01-02 b407_0 and b407c_0 (window
+      frames, 71%, 60%), b425a_0 (82%), b417_2 (47%), the road cracks g424_cr04 and _cr05
+      (19%, 15%). Left lost: b436 (the flowerpots, 22%: fragments), b410a (its header
+      unknown, and it stands across Cut01-02's street: see above), b417_0 (header unknown).
+      `set=<offset>:<ints>` gives unknown header
+      fields: b409a_1's vertex count and its first two channels, and `_12`'s skin count, vertex
+      count and streams. Every uncompressed 4.6 mesh ends with a 200-byte tail, so the data
+      size is the object less its header and tail; the channel layout comes from the kit's
+      readable meshes (60 bytes a vertex, or 40 + 20 in two streams for the tower).
+    - *b414's walls* (`moved:` row, `MovedMesh()` in `MonsterEyeHull.cs`): the stand-in for
+      the lost b414_1 (sharedassets119:73, right of Cut02's rat crossing) was its namesake in
+      sharedassets55, but there b414_1 is the window panels and b414_2 the walls, and Scene01's
+      readable panels b414_0 stand 503.6 m along x in their own frame: the copied panels stood
+      500 m away and b414's panels floated over the sky. Now sharedassets55's b414_2 is moved
+      503.6 m along x.
+    - *Cut04's bite rings*: cam5_04-6's event met `14.311_Atk&ShowWp_Bite` (the car grab's
+      generator wrote its 14.3 s into the condition's path), which the game cannot find: the
+      rings on the teeth while the boss holds the car were gone. It meets
+      `/cut04/Trigger/11_Atk&ShowWp_Bite` again.
+    - *Cut01's right foot* (`mirror:` row, `MirrorMesh()`): the QTE boss's LizardBoss_Foot_04
+      (sharedassets101:27) is lost save its vertices and skin, which the partial decode knows
+      whole; its header and 99% of its index buffer are not. The left foot Foot_03 (101:30)
+      has the same layout and its vertices mirrored in x. It gives the unknown header bytes;
+      the bind poses are its own mirrored, bone i's = diag(1, 1, -1) * Foot_03's bone map[i]
+      * diag(-1, 1, 1), the bones paired by name (R/LLeg...). Of the eight local-axis flips,
+      that one makes the bones sharing a vertex agree on where it is (6 cm median, Foot_03's
+      own 29 cm). Its triangles are Foot_03's, reversed, on the matching vertices (position,
+      normal and uv mirrored, one to one, closest pairs first; 8 of the 10 known triangles
+      found so). The sub-mesh bounds are its own (the tail's).
+    - *The vine planes' texture* (sharedassets26:66, 60 renderers in level99, no partial):
+      the readable vineplane_Diffuse (26:64).
+    - *Scene03's emission maps*: b_4in1_008_01's (sharedassets27:57, 17 renderers, 1% known)
+      is black, as null drew white; b_4in1_005_02's (sharedassets119:37, b428) keeps its 20%
+      known blocks, black elsewhere (a 512 DXT5 with mipmaps: the 76-byte header the size
+      leaves).
+  - *Native Windows: DXVK*: on Windows' own Direct3D 9 (NVIDIA) the game's TMD terrain shaders
+    drew blinking green, magenta and white specks over Stage 3's hills and the aquarium's sea
+    bed (Unity's Diffuse on the same meshes, or forward rendering, were clean: the TMD programs'
+    math through the deferred light buffer); DXVK, as under Wine, draws them right. The launcher
+    uses DXVK on Windows when the runner folder holds it: the standalone Monster Eye folder ships
+    `wine-runners/<runner>/lib/wine/dxvk/i386-windows` (the runner's), no other install does.
+    A profile with `windows_dxvk: true` gets DXVK on any install: DXVK's release (3.2.1, zlib
+    license) downloaded into `runtimes/<arch>/dxvk` (the full package has it), its DLLs copied
+    next to the executable as the runner's are (Monster Retsuden Oreca Battle, issue #31).
+  - *Wanted decodes* (fully encrypted, no partial decode: what a decode of each would bring back,
+    the rebuild restoring the whole objects on its own, `recovered-objects.tsv`):
+    - sharedassets35: Stage 1-2 cut 06-08's second camera clip, the king crab and small crabs
+      on the cafe deck (their paths, 41 death effects): the cut ends after its first clip.
+    - sharedassets39: Stage 1-2 cut 12-1's only camera clip (before the QTE cuts 12-2/12-3):
+      skipped.
+    - sharedassets82, 83, 87: Stage 4-1 cuts 5, 6 and 10's monster path clips (86 of 355): those
+      monsters never come; cut 5's camera clip too.
+    - sharedassets126: Stage 3 cuts 02, 03-2, 05 and 07's camera clips (skipped), cuts 08 and
+      09's first clips.
+    - sharedassets2: Jack, Betty and Bruce's models, faces and hair (textured mannequins stand
+      in, see *The heroes*), their materials and textures, 7 effect textures (dots stand in).
+    - sharedassets103: the Doctor's model, materials and textures (Stage 5's ending: a stand-in, see
+      *The Doctor*).
+    - sharedassets101 (partial), 103, 104: the Camaro's body, interior and tyre meshes (Chinatown's
+      DB9 stands in, see *Stage 5's car and city textures*).
+    - sharedassets37 (partial): the flying fish's death burst and broken model (prefabs 68, 58:
+      partly known, left out; Ef_Die_Puffer stands in, `retarget.tsv`).
+    - sharedassets27 (partial): Sunny1 Skybox's six faces (a generated sky stands in), the cafe
+      props' atlas s_4in1_004 and its specular and normal maps (generated by UV regions, see
+      *Hall props and plants*).
+  - *Stage 4-1 losses*: 86 of its 355 monster path clips are in sharedassets82 (cut 5, with its camera clip), 83
+    (cut 6) and 87 (cut 10), encrypted with no partial decode and not duplicated elsewhere:
+    those monsters never came (`CombatPath: Cant active path`). Hurt camera shakes whose
+    pattern is in sharedassets2, 11 or 37 are lost too.
+  - *Reconstructed path clips* (`tools/monster-eye/lost-clips.tsv`, `LostClips()`): cut 6's 17
+    rats (the escalators: over the mezzanine railing above the first escalator, across the
+    mezzanine, then up the second escalator behind the camera) follow a cabinet's play, timed
+    on its subtitles against `cam4-1_06_battle` (game speed 1.2), over level97/98's floors
+    (ground -1.1, mezzanine 3.8, upper 8.6) and escalator lanes. Each row is a legacy
+    AnimationClip on the path object's root (position keys, monotone slopes; the rotation
+    along the path, the model's forward +z, or toward a point: the camera where a rat stops to
+    bite) and the readable cut 9 paths' events: `_PlayAnimation` of the rat's own MoveRun /
+    Wait02 (sharedassets80) and `_AttackPlayer` `F_JumpBite L_1P,1,0` / `R_2P,0,1` 4.5 m before
+    the camera (a 0.6 s delay). Cut 10 (scene Cut11, sharedassets87: the flight through the
+    vines, a fly carrying the players) shares 6 fly clips among its 27 flies, started on each of
+    the camera's three laps: their `PathMoveController` moves them relative to the camera
+    (`m_moveRelativelyToCamera`: keys camera-local, x right, y up, z ahead) and turns them
+    toward it, so each clip brings a fly in from one side to hover 7-9 m away, bobbing, and
+    starts its `F_AtkBump` (`FlyAttack` then dashes it at the camera) after 3.6-4.4 s, as the
+    cabinet's flies came ("The flies are coming!"); the cut's three rats fall off below the
+    camera at its start (world keys, `Sound/drop` at 0.97). Cut 5 (the hall after the
+    entrance: the rat swarm and the first leader fight) lost its camera clip too (`Do Not Find
+    Any Camera Clip in Cut05`: the cut was skipped), so all 31 clips are rebuilt: the camera
+    (`cam4-1_05_battle`, keys `x,y,z>>look point`) walks in through the entrance, past the left
+    planters, round the central block to 33,81 facing the leader's way in, loops 26.5-30.9
+    (`Trigger04_Cameraloop`, as the scene's `CameraChangePathTriggerAction`s want) until the
+    leader dies (`Trigger05`: 31), then rises to the escalator foot where cut 6's camera starts.
+    Its events start the paths (each handed its clip: an event object without a file is the
+    clip's own file), set game speed 1.2 and play the cut's lines where the cabinet says them.
+    The 29 rats start from their saved spots (the scene keeps a path at its clip's first key)
+    and run straight at the camera to bite 3.4 m short; the leader's clip follows cut 3's
+    readable fight (sharedassets80 path4-1_03_mouse_L_01: hold 8 m before the camera, lunge,
+    attack, jump back) laid out on the times the scene's `CombatPathSwitchPathTriggerAction`s
+    jump to: intro 0-15 into phase 1's loop 17-23.9 (claw, weak points 1-2 through
+    `Trigger22_showWP1st`'s counter), bridges at 15 (weak points 1-2 broken) and 24 (6-7
+    broken) into the loop at 25 shared by phases 2 and 3 (bite, V attack, weak points 6-7 then
+    4-5). A clip's events are written in time order: Unity fires a legacy clip's events from a
+    sorted list, one listed after a later one never fires (only a crossfade's replay did).
+    Debug: `WAL_MONSTEREYE_CUT=Cut06` jumps to a cut once the stage plays
+    (`StageManager.JumpCut`); `WAL_MONSTEREYE_PROBE=<name>,...` logs those game objects every
+    second (position, Animation clip and playing, disabled behaviours);
+    `WAL_MONSTEREYE_AUTOAIM=1` plays player 1 for headless runs through a stage: the gun on an
+    enabled hit frame on the picture (a weak point first, the nearest to the last), a shot every
+    4th key read, the trigger held off target, health held full while playing. It aims with the
+    player that plays (`PlayerManager.GetPlayer`: after a cut jump it can be player 2), skips a
+    broken weak point (enabled still, `IsHittable` only while `HP > 0`) and reloads 24 key
+    reads in every 240.
+  - *Stage 1-1's opening* (Cut01, level1; cabinet video 13:31-14:12): its 14 shots (the 15th,
+    number 8, is never played) lost everything that moves: cameras, visitors, scorpions, heroes,
+    the case, the big tail. All are rows of `lost-clips.tsv` (sharedassets2:182-274, 322-398),
+    each shot as long as the video's, laid out over the street of level25 against its frames.
+    - *Cameras*: `fov:<a>[,<b>]|<keys>` gives the lens (19 to 55 degrees; without it a camera path
+      keeps 40). Their events carry the lines (`_PlayDialogue`, `_ShowSubtitle` with the same id,
+      the voices readable, timed on the video's sound), the roar and the triggers of the
+      hologram, the tail's dust and the bursting scorpion's threat. The voices `BRU_08` and
+      `JAC_05-1` have no subtitle.
+    - *Heroes*: windows of their readable clips placed on the street (`copy:`); a hero with two
+      gestures in one shot is `copy:... || <start> copy:...` (`SequenceClip()`: each clip held
+      until the next starts). The copied clips move the heroes' guns too (`BettyGun`, `JackGun`
+      at the top): dropped and held under the street until Betty takes hers in the last shot.
+    - *Barbecue stall and tail*: `stall:` meshes (`StallMesh()`) from the readable medium
+      scorpion: the skewered ones, their sticks, and the tail that strikes Bruce's case. The
+      cart itself (sharedassets2:136) stays lost. The big scorpion of shot 11 roars with
+      `retarget-clips.tsv`'s 311.
+    - Not rebuilt: visitor `Npc_m05` (no mesh reference left), the scene's own sounds (400-408).
+  - *Stage 1-2's opening* (Cut01, level30 in the hall level53; cabinet video 5:16-5:51;
+    `MonsterEyePark.cs`): cameras, clips and the crab are readable, the rest was in the lost
+    sharedassets2.
+    - *Visitors*: the skeletons, paths and places of all are readable, 16 meshes and materials
+      lost, two visitors readable (sharedassets31:32 `Npc_m08`, 27 `Npc_f06`). `crowd:` rows put
+      those two on the lost ones' bones, each bone's skin stretched to the lost limb's length;
+      `outfit:` rows dye their atlases after the clothes in the video (which visitor is which:
+      a build with one flat colour each). Their shapes stay the two readable ones': no stout
+      man, trousers are tinted legs under shorts. The Chinatown levels 1, 17 and 122 use the
+      same meshes.
+    - *Their walks, runs and stands* (sharedassets2:314-335, each visitor's
+      `m_idleAnimationClip`, shared with the prologue's level122 and Stage 1-1's level1) were
+      lost: they stood stiff or slid along their paths. What each one was is told by its users'
+      paths (still, about 1 m/s, 3 m/s) and play mode. `gait:` rows (`GaitClip()`) take a stride or
+      a there-and-back window of a readable clip on the same biped: the visitors fleeing in
+      Stage 1-1's Cut28, the heroes and the Doctor walking and standing. Sources must be files
+      the dump can read, not ones rebuilt later in the same build (sharedassets118).
+    - *The hall was black*: one material, `Aqu_4in1_001` (sharedassets54:36: basin, pillars,
+      benches, arches, tunnel floor), is nearly all reflection and its cube (sharedassets15:32)
+      is lost, its stand-in dark. `patches.tsv` gives it, the panels, the dolphin sign and the
+      fountain's top ring the floor's readable bright cube (sharedassets3:158); the shared
+      stand-ins stay as they are (other stages use them).
+    - *Gun case* (`guncase`): two half shells on its hinge's bones. *The Doctor's hologram*
+      (`holo:`, `movie:`, `holoframe`, `holobeams`): its MovieTexture is lost, a still of the
+      Doctor from the game's own `data/movies/how_to_play.avi` at 28 s stands in (no moving
+      noise as it opens; needs ffmpeg, else plain blue).
+  - *Stage 1-2 cafe deck* (Cut06-08, cabinet video 23:19-23:57): after `cam1-2_06_battle` its
+    second camera clip, the king crab's four paths and the 20 small crabs' were lost
+    (sharedassets35, a stand-in): the cut ended after 2.5 s, straight on to Cut09. They are
+    rebuilt (sharedassets35 rows): the small crabs climb over the railings in waves and attack;
+    the king crab leaps in at 13.6 s, then the scene's own triggers drive it: loop 1
+    (`T04_toLoop1` at its end), weak points 1 broken -> loop 2 (`T06_Loop2loop` back to 3.5 s),
+    2 and 3 broken -> loop 3 (`T11_Loop3loop` back to 0.5 s, camera to 31.5 s), dead ->
+    `NextCut`. The camera holds 27-31 s (`/cut08/Trigger02_CameraLoop` at 30.95 s, back to 27
+    by `CameraChangePathTriggerAction`). The cut is `CUTSCENE_3RD` (type 2), where guns do not
+    shoot (`GamePlayStage.ResetPlayerGameTypeStatus`): its camera's `_ChangeCutType
+    MonsterBattle` at 0 s, as `cam1-2_04_battle` does for the tunnel crab. Cut12-1 (the mash
+    QTE, a QTE cut: at its camera's end `Cut12-2` on success, else its `m_qteFailCut`) lost
+    its only camera clip (sharedassets39:3), the stage went straight to the failure: 6 s facing
+    the fish's open mouth while `S1-2_C11-3_QTE01` (started by `cam1-2_11-3_qte`) runs out.
+  - *Stage 3* (cabinet video 8:45-15:30; camera clips in the stand-in sharedassets126, cut 07's
+    scene clips in sharedassets67): Cut01's shot 6-2 (the train carried on for 2.3 s); Cut02's
+    camera (the rhino beetle on the train: it started the boss and the boulders, without it the
+    cut ended at once; it rides the last wagon, where the boulders' paths end at their attack,
+    the beetle held where the video has it, the boulders at 10-12 s, forward into the tunnel
+    from 27 s; like every rebuilt camera clip it holds the battle cameras' 40° field of
+    view: without it the camera kept Cut01's second shot's 7.6° zoom when the opening was skipped,
+    the beetle filling the screen); Cut03-2's punch QTE (`S3_C03-2_QTE01`, success and failure branches
+    with their `_QTEHurt`); Cut05's first clip (sharedassets126:8, 3 s: the stag beetle's
+    entrance on its readable path3_05_Boss_StageBeetles_Cutscene; its `_ActiveCombatPath`
+    enables the boss's path, disabled in the scene, and `/Cut05/Trigger_Chang_Next_Camera`
+    hands over to `cam3_05_battle` and the boss's battle path. An earlier patch pointed the
+    CutInfo straight at `cam3_05_battle`: the switch to the battle path found the boss's path
+    disabled and the boss stayed away for the whole tunnel); Cut07 whole
+    (the double boss flight, 31 s, after the second cabinet video 24:27-24:58: the train on from
+    s3_c06 along the readable track, level71's `stage3_tast_rail_01` traced to its centre line;
+    each beetle's path is computed from its place and size on the video's picture. A beetle's
+    body is not at its path's point but over it, 2.6 m for the stag beetle and 6-7.5 m for the
+    rhino beetle: aimed at the point, the camera had the boss off the top of the picture), the
+    stag beetle's weak points `cut07_Atk01/02/04/06` and the rhino beetle's 03/05/07 with their
+    attacks; Cut08's first shot (the rhino beetle against the rock face, which breaks:
+    `/Stage3_Cut8_04`); Cut09's first clip (5.47 s, where `Trigger_Camera3_09_battle` sets the
+    lift and the beetles' paths when `cam3_09_battle_1` starts: it starts the lift,
+    `/Cut09/Trigger_Enable_Elevator`, which was missing, and the camera rides it: the platform,
+    up the shaft, then round to the next clip's first view, where the beetle comes). The tree
+    b_435 (47 renderers, grey sheets) has leaves and bark again: a `tex:<file>/<path
+    id>/<u0>,<v0>,<u1>,<v1>[/t]` region of a `uv:` row copies a part of a readable texture with
+    its alpha (`/t`: turned). The game stands still at a cut's start once the player's energy
+    is out, until START (`GamePlayStage.LockPause`): not a camera fault. Cut07's paths
+    are also kept clear of the cliffs (checked against level71's triangles: line of sight from
+    the camera and 4-5 m around the bodies; the video's places alone had them in the rock five
+    times). Cut03-2's punches: one a press of the action button (the payload's `DetectAction`
+    for `DUALCAMERA_HAND_SLAP`; counted on every frame held, one tap filled the meter), each
+    shown by the bat's hurt move, burst, shake and sound through `PunchController.m_addCount`:
+    the game plays them only for its older motion sensor's count. The tunnel (Scene03: white
+    ambient light, 78 lamps, no lightmap) is dimmed by the payload (`tunnel_light`, known by the
+    scene's fog values and the camera's clip): a little for the punches; for the flock (Cut04)
+    much more, with the lamps and the train's headlight (it lights nearly all there), each burst
+    of shots flashing them back up; Cut05, outside with the same settings, has its own light. Headless auto-aim: the stage plays to the end.
+  - *Stage 5's 300X boss* (cuts 09, 13, 15, 16): its mesh (sharedassets101:34) was lost, the
+    boss invisible (its weak points alone on the picture). The boss has three copies of one rig
+    and mesh, 100X, 150X and 300X: the same vertices, the bind poses 1.5 and 3 times the
+    100X's (every entry but the bottom row). The stand-in (lost-objects.tsv kind `mesh`,
+    `scaled:sharedassets102.assets:30*2`, `ScaledMesh()`) is the 150X mesh with its bind poses
+    doubled. Its own body clips (sharedassets101) were lost too: `copy:<file>:<path id>*2`
+    rows of lost-clips.tsv (`ScaledClip()`) write cut 04's 150X clips at twice their size
+    (positions and their slopes; the 300X rig is the 150X's doubled) into sharedassets109.
+    Cut09 (the helicopter fight's first part, video 38:46-39:50): its boss path was lost; the
+    rebuilt one keeps the boss on the camera's look (the bitten, clawed or tail bone 30-38 m
+    ahead in an attack, 55-70 m between them, the head toward the camera, the feet not below
+    the street), its six attacks (`cut09_atk01_bite`, `02_tail`, `03_claw`, `04_claw`,
+    `05_bite`, `06_bite` with their `V_cut09_*` attacks) open in the camera's slow-downs
+    (`_SetGamePlaySpeed` at 6.48, 19.5, 31.5, 35, 44.33 s, the bullet time of
+    `cut09_atk03_claw_slowmotion` at 28.67 s), in clip time (a slow-down slows the clips).
+    The fighters' and helicopter's paths (sharedassets109:15-21) are not rebuilt.
+    Cut13 (its second part, on the parking tower's block, video 39:52-41:30; its fight redone, see
+    *Cut13's fight, second version*): its nine camera
+    clips (sharedassets113:25-33) and boss paths (34-36, 47) were lost, so the cut ended after
+    `cam5_13-1`. The rebuilt clips follow the cut's own trigger state machine
+    (`CameraChangePathTriggerAction`, `CombatPathSwitchPathTriggerAction`): `cam5_13-2`
+    climbs to the boss (the cut a MonsterBattle from here), the left camera loops with the
+    boss's left path (mouth cannon `cut13_cannon_left`, T28) until it breaks, the right one
+    (`cannon_right`, `_2`, T29), then front, up, the upper cannon (T08, T09), the spit, the
+    right hand (WP1, WP2 by T13) and the fall (clip 29, T26), whose end ends the cut. The
+    cameras look at the boss's head (or thumb), the boss turned to face the camera; the
+    16 mice, fighters, tanks and flying objects of the cut are not rebuilt.
+    Cut04 (the car through the parking garage, the 150X boss outside it, video 36:03-36:50): its
+    five battle cameras after `cam5_04-1` (sharedassets104:8-12) and the boss path (27) were
+    lost, so the cut ended after 2 s. The boss's body clips (S5_C04_Boss150X_*) move it around
+    the garage by themselves and chain end to start, so the path stays at the cut's origin.
+    The cameras ride a ring around the garage's core (x -13..16, z -4..6) from `cam5_04-1`'s end
+    (-14, 11.4, 11.5) to `cam5_05_battle`'s start (23.8, 13.8, 0.5), level with the boss's
+    head (both circle the same way), looking between its head and spine (pitch -15..20 deg);
+    their events drive the cut's triggers: claw 2 (`09`), the loop camera's claw 3 each pass
+    (`10`, its counter shows group_3 then group_4) and `05`'s counter to `execute` once both
+    broke, then 04-6. The car's own clips (S5_C04_Car, sharedassets104:30, 34, 33, 13, 36, 14,
+    38) were lost too, so it stayed parked at its bind pose and the camera drove without it: each
+    is rebuilt on its body bone (`on:Car_Bone_Bady|` rows, keys with their rotation after `@`),
+    the camera in its front passenger seat (0.75 m above the body bone, the hood and windscreen
+    frame at the screen's bottom; the driving cameras look up 7 deg at most). When both claws
+    The lap eases to a stop on the ring's south side at x 12, 1.5 m south of it (z -13), and the
+    claw loop's car faces east (yaw 98), the boss ahead across the deck: claw 3 sweeps along
+    z -15 from x 17 out to x 40, its rings straight ahead, 7-26 m from the camera (fixed, 2 deg down), as on the cabinet (stopped at x 21 and looking
+    at the boss's head, the rings were at the screen's edge; facing the claw's close swing they
+    filled the screen). One broken set ends the loop (`14_WP_broken_Claw3` adds to
+    `outloopcondition`, `05`'s counter runs `execute` at 1), but all its rings must break while
+    shown: patches.tsv shows them 4.2 s instead of 2.5. Once a set broke (`execute`), the car drives to the ring's east side and stops heading north, the boss
+    on its right, where the boss's front hands (OutLoopInEndAtk's LizardKing(F)(R)LegDigit22)
+    reach in front of the camera and close on it at 5-6 s. `execute` also resets the boss's
+    idle clip to LoopAtk_Wait, and the setter plays a new idle clip at once on an idle boss, which
+    replaced OutLoopInEndAtk (its hands never came): the rebuilt boss path (lost too) sets that
+    idle clip at 2.1 s (`_SetIdleAnimation`, before Atk-02), so the reset changes nothing. The car rides in the hands (under the deck's ceiling,
+    looking across at the boss) out of the garage to the boss's mouth, where 04-6 shows the bite
+    rings on its teeth (`11`, 1.5 s in), drops it back on the deck at 10.5 s (EndAtk02 lets go)
+    and laps on to `cam5_05_battle`'s start, as on the cabinet. Cameras with a compressed rotation curve (like
+    `cam5_04-1`) are read with Unity's packed quaternions (3 flag bits, 9/10-bit components).
+    The bats' paths are not rebuilt.
+    Cut07 (the garage's stairwell, video 38:00-38:20): its 50 small mice's paths
+    (sharedassets107:5-54) were lost, the stairwell empty. `cam5_07_battle` (readable) starts
+    each by `_ActiveCombatPath`; each rebuilt mouse runs in
+    (MoveRun) along the camera's look at its attack time and bites or claws (`A_AtkBite L/R`,
+    `A_AtkClaw L/R`) 2.6 m away, 2-2.5 s after its start. Its keys stand on the floor and
+    steps under them (level119's meshes, the parking tower and its stairwell), its start
+    pulled in from 9 m (or moved sideways) until its run to the bite follows the floor in view
+    with no wall in between (at a fixed 1.7 m under the camera, the mice on the stairs came out
+    of the walls and ran in the air).
+    The helicopter's path (sharedassets107:2, started at 49 s on the roof) flies it in from 90 m to hover ahead of the camera for Cut08's boarding.
+    *Stage 5's opening cutscenes* (Cut01, Cut03): eight of Cut01's nine camera shots (sharedassets101:49-57, the drive into the city: the street from above, the three heroes in the car, debris, the street after the QTE) and six of Cut03's seven (sharedassets103:53-58) were lost, so the stage opened on the QTE alone and Cut03 cut straight to the garage. Cut01's are described below (*Stage 5's drive into the city*). Cut03 (video2 37:46-38:01) lost every clip of what moves in it too, and its triggers (`Cut03-0-1` .. `Cut03-4`, each on a camera shot's start) say which clip each plays: the car (`Camarocut3`: 72, 63, 79, 85, 90), the 300X boss (84, 78, 61, 89), the helicopter (71, 82), the doctor and the heroes. The car drives down the street at the readable `cam5_03-0-1`'s 25 m/s (that camera rides ahead of it looking back), slows to 8 and passes the parking tower on its left (x -62, the clearest line of the street's rubble; its body bone `bady` moved). The six shots follow the video: beside the helicopter (the doctor's close-up inside it has no readable pose), from a rooftop as it crosses toward the tower, low behind the car, the boss's head over the street, the car with the boss looming behind, high behind the car. The boss is Cut04's 150X idle twice the size placed beside the street (`copy:...*2@x,y,z,yaw` turns and moves a copied clip's `@Root`), 16 m lower in the shot that frames it with the car. The helicopter's clips are Cut10's rotor loop without its body bone plus a flight on Bone001 (`copy:...+<path keys>` adds a path clip's curves to a copy, looping the copy's own over its length). The heroes have no readable seated pose: their clips move them out of sight rather than leave them standing in their bind pose.
+  - *Stage 5's drive into the city* (Cut01, `lost-clips.tsv` sharedassets101 rows, cabinet video 2
+    36:15-36:53): the partial decode of sharedassets101 keeps parts of the lost camera clips. Shot
+    1-1 (49) is the original's: its rotation, its positions to 2.1 s (the steady 14.6 m/s carried on)
+    and its events; 1-2 (50) its rotation, start, speed and events; 1-3 (51) its rotation (its place
+    from the video); 1-4, 1-6, 1-7, 1-8 (53, 55, 56, 57) their lengths and events, framed on the
+    video. The clip names are one off the path ids (55 is `1-6`). The cut's smoke effects
+    (`Ef_Smoke_03_C1-6_*`, `C1-7_*`) give where the car is after the QTE: x 200 to 100 of the z 800
+    street, driving to Cut02's start. The heroes' and the car's clips are lost, but the scene's own
+    pose seats the three in the car: each shot moves the four roots together (`@0,0,0,1`: a path
+    with its rotation given). The falling blocks are the scene's (`on:<child>|` rows; several
+    children in one clip are joined by ` && `, `PathClips()`); the boss behind is Cut04's attack
+    at twice the size.
+  - *Clips mended from a partial decode* (`mended:<path id>` rows, `MendedClip()`): a clip with some
+    unknown 16-byte blocks is walked along a whole sibling of the same rig; a lost key holds the
+    nearest known one (or the sibling's first), so only a few still bones lose detail. Stage 5's
+    Bruce in Cut06 (106:6) and the ending's Doctor and Bruce (118:34, 39, 60, 71, 75, 76).
+  - *Cut13's fight, second version*: the boss holds the block from behind, hands on its two side
+    roofs (`copy:` clips with the front legs, neck and jaw held by `^<bone>=`), the head turned to the
+    helicopter. Its paths 34 and 36 repeat their attacks for ten minutes: a path that switched to
+    itself at its end stopped there (no more rings, the camera looped for ever and the stage never
+    ended). A headless run now reaches the finale and the score.
+  - *The Doctor* (sharedassets103: 26 face, 35 `doctor_up`, 39 `doctor_down`, 42 hair, materials 3
+    and 4): Stage 5's ending played round an invisible person. She is made as the heroes are
+    (`shape=Doctor`): the body and the legs are two meshes (`part=up`, `part=down`), the open lab
+    coat's skirt hangs on its own bones (hero-bodies.tsv `coat` row, `Xtra01`-`03`), the hair falls
+    from a middle part round the face (`style=parted`, on `Xtra04`, `05`), the face is painted from
+    the video's frame at 2654 s (MONSTEREYE_VIDEO; her glasses are in the picture). Her face
+    renderer has two materials: the mesh needs its second sub-mesh (`submeshes=2`), Unity draws the
+    last sub-mesh again with a material past them (the hair's strands over her face).
+  - *The characters' unlit side* (`surface-fill`, `surface-cutout-fill`): with the sun behind them the
+    heroes were black (Cut15-18: ambient 0.2, one directional light), softly lit on the cabinet:
+    their materials' stand-in shader adds a small emission.
+  - *The generated meshes' index count*: `StaticMeshBytes()` and `SkinnedMeshBytes()` wrote the index
+    buffer's size in bytes as the sub-mesh's `indexCount` (twice the indices: the GPU read past the
+    buffer) in every mesh made here: heroes, buses, helicopter, walls, slabs.
+  - *Cut04's slabs*: the car park's lost BrokenwallF and BrickwallA stood in by BrokenwallC, whose
+    chunk is off its pivot: 5-9 m blocks across the view; now BrokenwallA, as D, E, H (`:x90`).
+  - *Cut07's helicopter* hovers side on, its nose to the left, as in the video (it faced the camera).
+  - *Stage 1-1's scorpion boss* (cuts 21, 24-25, 26, 30, 31, 32, 33, 34): its 85 body clips
+    (the Animation of `model/ScorpionBoss`, level123 and every cut's copy: sharedassets11:74-102,
+    sharedassets16:101-161) were lost, the boss frozen in its bind pose. The medium scorpion's
+    23 readable clips (sharedassets3:124-147) are the same skeleton a seventh of the size (the
+    spine, head, tail and collarbones 6.93 times as far from their parents, local rotations
+    within a few degrees: same bone axes) with the boss's hips bone `ScorpionBossHub001` for
+    the medium's `@Root` and no leg platforms. `tools/monster-eye/retarget-clips.tsv`
+    (`RetargetClips()`, after `LostClips()`) writes each lost clip from one of them: rotation
+    curves renamed (`rename`, `prefix` rows), the platforms dropped, position curves kept on the
+    root and hips only (`move` rows) and scaled by 6.93, the other bones on their own bind
+    positions, scale curves (1 +- 2 %) dropped; a speed (key times divided) and a wrap mode
+    (idles loop, charges clamp) per row. The game plays a boss clip from a PPtr
+    (`CombatAttack`, `CombatObjectAnimationInterruptTriggerAction`, `_PlayAnimation`) but finds
+    its state by name (`Animation[clip.name]`, `CombatObject.GetInitAnimationState`), so every
+    clip has its own name (`<source>_<file>_<path id>`). The roles come from the clips'
+    readers: the idle (`CombatObject.m_idleAnimationClip`, 11:82), each `CombatAttack`'s attack
+    (claws, stinger, bite: `cut24_TopRHand01` -> AttackRightClaw...) and failed clip and the
+    weak points' interrupts (left -> Flinch1, right -> Flinch2, middle -> Flinch1 slowed), onDie
+    (11:92 Die, clamped), Cut21's run-off (16:153) and loop start, Cut26's idles and attack
+    loops (`_SetIdleAnimation` 16:150 the stinger charge); 51 clips have no readable reader
+    (the lost cut paths' `_PlayAnimation` events): they get a spread of walk, run, idle,
+    threaten, charge, attack, jump and flinch clips for those paths to choose from.
+    The forward kinematics of the clips on the boss's bind pose stand, walk, strike, jump and
+    collapse like the medium scorpion.
+  - *AND and OR* (`monoscripts.tsv` 315 / 498): `TriggerAndLogic` and `TriggerOrLogic` have the
+    same layout and were taken for each other. 315 is AND (a once-only "How to Play" page: its
+    animation event AND its counter at 0; `Invoke BossHP Test` AND `Boss HP <= 80%`), 498 is OR
+    (`Condition_1Por2P_Live`). Swapped, the pages came as soon as their cut was loaded (Stage 1-1's
+    dodge page at the bus instead of before the ride), cut 07's camera started three times and the
+    Stage 4-1 boss' try-again trigger fired once and never again (its row in `patches.tsv` went
+    with the mix-up). `Patches()` with `patches.tsv` stays the last rebuild step: bytes of readable
+    objects, each row checked against the old bytes.
+  - *"How to Play" pages* (level129 `UIInGameTutorial`: dodge, button, swimming, energy blast,
+    fight, weapon boxes, weak point; `TutorialSprites()`): eight NGUI atlases were lost
+    (sharedassets129:60-61, 130:127, 141-145), the pages were empty; 130:136 too, the warning
+    before a quick-time event (`_QTEAttentionMsg`: 0 button, 1 motion, 2 dodge). The widgets lie
+    exactly where `data/movies/how_to_play.avi` shows them: `Cut()` takes the poses, gauges, gun
+    and hands from its frames; the fight poses and the button page's hands are outlines traced
+    from the cabinet's video, the rest is painted, the words in English as on the cabinet. The
+    weak point page shows each stage's boss (Stage 1-2 from that movie, 1-1, 3 and 4-1 from
+    `op.avi`, decoded from its start: its index is wrong past 18 s). No video shows the weapon box
+    page: a guess.
+    Order: each atlas has its own material and render queue (`TutorialQueues`), as the overlay
+    camera stands amid the widgets and their distance orders nothing: the meters, the black and
+    blue screen (an atlas of their own, 130:146), the words and frame, the contents
+    (`patches.tsv` moves widgets between atlases). The contents' soft clip, which left them half
+    dimmed, is off. Slot 592, on 1463 UI widgets, is `TimeLineInitInfoBehavior` (each widget back
+    to its first place and colour as a timeline starts), not `ScoreObject`: without it the blue
+    screen was gone from the second page on.
+    Stage 1-1's cut 5 before the ride is the cabinet's close-up of Betty and Jack, with the Motion
+    Event warning (an event's last field `#<n>` in `lost-clips.tsv` is its whole number); the
+    dodge page comes with cut 6. Without the movies or ffmpeg the cut pictures stay empty.
+  - *The bee battle's wall* (Stage 1-1, sharedassets26:1120, `movie:wall:`, `WallTexture()`): one
+    stone atlas for the wall, stairs, paving and cornice. The carved dragons are the median of 23
+    frames of `op.avi` (16.8-17.9 s), each with the panel's four corners; the bricks are painted.
+  - *Chinatown's light* (`MonsterEyeLight.cs`, `Lightmaps()`): the lightmaps of level25 and level26
+    are lost; without them the street took the ambient light meant for the moving objects, flat and
+    about twice too bright. They are baked again from the scenes: shadow rays to the sun, rays over
+    the sky, a little light back from what they hit (`LightScenes`), RGBM with a fixed alpha. The strengths follow the
+    attract movie (`op.avi`; its bee and station clips have the game's own colors, its tunnel clip is
+    graded) and the cabinet's video. A mesh
+    without a second UV set (the road is Unity's own plane; most houses) gets a copy with one: its
+    own UVs, or six views of it. Unity reads the vertex channels in its fixed order (UV, second UV,
+    tangent) whatever their offsets say: put after the tangents, the whole road took one texel.
+    The bake needs the ORIGINAL level25 and level26 (`LightmapIndexes()` erases the indexes of lost
+    maps): rebuild from an untouched copy of the game, not over a folder built before this step.
+  - *The bus's boss loop* (Stage 1-1, cut 21-2): with AND and OR put right, the boss goes on only
+    when its claw is hit, which stayed above the picture. It charges the left claw now
+    (`retarget-clips.tsv` 11:90) and the camera (`cam1-1_21-2_battle`) looks up at it.
+  - *Stage 5's colors* (`patches.tsv`, resources.assets 4159 / 4160): its presets multiply the far
+    picture by orange, which no cabinet recording shows: off; gamma and balance after the ratio
+    between the recording and the other stages.
+  - *Stage 4-1's glass roof*: its material reflects a lost cube map nine times over; the shared
+    stand-in (`Blurry Cube`) drew stretched rock over the sky. It has its own, smooth and pale
+    (`lost-objects.tsv` `cubemap` `plain:<RRGGBB>`, sharedassets26:1199).
+  - *Darker scenes* (slot 322, `pins.tsv`): the stages' `SceneEnter` triggers are
+    `DeluxEffectTriggerAction`s (64 bytes, the guess there was `Bouyancy`); they apply the
+    scene's post-effect preset (`Resources/Common/DeluxeEffectPrefebListData`, by camera and
+    trigger names). Without them every stage ran on the camera's default bloom and tone
+    mapping, about twice as bright as the cabinet. The surface stand-ins are lit now (vertex
+    lights, ambient and lightmaps: fixed-function VertexLit passes) instead of unlit.
+  - *Chinatown whole* (Stage 1-1, cuts 01-34, cabinet video 2 812-1229 s): the camera of nearly
+    every cut was lost, and the game skips a cut whose camera clip is missing. `lost-clips.tsv`
+    holds them again, set shot by shot after the video around the actors whose clips are readable
+    and the scene's own effects (their names give frame numbers), with the events that run the
+    scenes. Row syntax added: `~from,to,speed,times,dx,dy,dz` (a window of a copied clip played
+    `times` times, its top bones moved on by the step: cut 30's run), extra path keys after
+    `copy:`, `lying:` (paths for the exporter's z-up buses).
+    - Events: `_ActiveCombatPath` starts a boss path once; a path that already runs moves to
+      another clip only by `_SwitchPath` on itself. `_SetCameraTarget|<name>|<seconds>` steers the
+      camera and an empty name releases it: the scenes' triggers set targets too, so each cut
+      releases first. Battles need `_ChangeCutType|MonsterBattle`.
+    - Cut 30's button event: `GoToNextCut` takes the CutInfo's fail cut (31_2) only while the cut
+      type is `QTE`, and a missed event still counts as won unless `_QTEDualCameraSetPlayer`
+      marked the player as seen by the motion camera (`IsDualCameraSetFail`). 31_1 leads to
+      cut 32, 31_2 straight to cut 33. A run jumped to a cut has none of the earlier cut's state.
+    - Meshes: the scorpion boss (`boss:`, `MonsterEyeBoss.cs`, from the medium scorpion on the
+      boss's skeleton), broken floor and pavilion (`shards:`, `faces:`, `MonsterEyeShards.cs`),
+      the tour bus (`bus:real`, `bus:lying`, `MonsterEyeBus.cs`) and its painted texture (shared
+      texels: the inside first, the outer skin over it).
+    - `LightmapIndexes()`: a scene without a lightmap table keeps its renderers' indexes only when
+      no scene of its stage lost its own maps (the chase street's asphalt was black).
+    - Results titles: the scene lists the sprites 2, 1, 3, 4, 5, so `Title2` is Chinatown.
+    - Rings: `mono::array_items` stopped at 64 objects, `FindObjectsOfType` returns every loaded
+      level's weak points (up to 90), so from cut 24 on some rings were never drawn.
+    - Cut 26's two attacks loop until their rings are broken. The second attack's first rings come
+      from the boss's own clip (11.8 s), before the loop's start (12.33 s); every later pass shows
+      `cut26_Attack02-2` only when the scene's counter `cut26_atk02` is not 0, and the camera clip
+      raises it (`_TriggerCounterIncrease`, 16.4 s; `cut26_atk01` at 8.9 s). Without it one miss
+      looped for ever with nothing to shoot. Test: `WAL_MONSTEREYE_AUTOAIM_MISS=cut26_Attack02_`.
+    - Cut 15-19 (the bees): guns shoot only in a battle cut (`_ChangeCutType|MonsterBattle`).
+    - Houses (`MonsterEyeMend.cs`): the meshes repeat their parts (windows, cornices, panels), so a
+      lost run of vertices is copied from the same sequence elsewhere (test: `MonsterEyeRebuild.exe
+      --mend`), lost triangles from equal parts. What no copy holds (`MonsterEyeGate.cs`): `gate:`
+      mirror image and new tiled roofs (the heroes stand on one), `tower:` the square's brick
+      buildings, `house:` 4 m wall panels, `corner:` the house the scorpion breaks through, from
+      its twin next door.
+    - `g424cr_01` (49 renderers, scales 0.4-1.5) is broken road, not a car: the readable `g424_cr02`
+      in asphalt; the parked car `stc11` is readable in sharedassets14.
+    - `Cut04/Temp/crash_Cube01-04`: white placeholder cubes, not drawn (`patches.tsv`).
+    - `WAL_MONSTEREYE_PROBE_NEAR=<m>`: names the drawn renderers near the camera, their material.
+  - *Monsters too bright* (`lost-objects.tsv`): the rat, crabs, scorpion and flies use 6 lost
+    `HunterGeneral/TMDShader` variants. The VertexLit stand-in added every scene light at
+    double strength; the game's shader takes ambient (SH) per pixel and weights the direct
+    light low, with normal, specular and reflection maps, so the monsters came out white. Each
+    lost variant now gets the compiled script of a readable sibling for the same features
+    (stand-in column `<file>:<path id>`, under the lost name): NM SC S RF and (No Alpha
+    Cutoff) <- NM SC S RF CS, NM SC S EM RF AC <- NM SC S EM RF CS AC, S EM RF AC <- NM S EM
+    RF AC, NM SC S <- NM SC S EM PL (the extra maps' defaults do nothing), NM SC S EM RF <-
+    SC S EM RF (no normal map: no sibling with S, EM and RF that does not alpha-test).
+    Chinatown's lightmaps (sharedassets26/27) are lost.
+  - *Speaker test* (slot 730, `pins.tsv`): mainData's five 68-byte sound players (BGM, Roar,
+    Environment, Snarl, Whoosh) are `SurroundSoundTestPlayer`s, the slot had no class:
+    `SurroundSoundTestController` (coin page) read null players and threw in `Start` and every
+    frame. MainData's Resources bindings also name the six language data scripts' ids (848,
+    1173, 491, 1331, 1323, 403); they are plain classes the game builds in code.
+  - Open: `Boid` on some ids (wrong guesses: errors each frame), untextured stand-in effect
+    materials (cyan quads).
+- Debugging: `WAL_MONO_INVOKE_TRACE=1` logs each managed method Unity invokes once (`=2`: also
+  every trigger and combat animation event, `_TriggerConditionMeet`, `_ShowWeaknessHitframeGroup`,
+  `_AttackPlayer`, `_FlockAttackPlayer`, `_ActiveCombatPath`, with its string and time); the crash
+  reporter names JIT-compiled managed methods (`[managed] Class:Method`) and the allocation of
+  code outside modules.
+
 ### 6.3j UNIS (`crates/payload-unis`)
 
 UNIS's PC-based arcade games. System `unis`, payload `wal_unis.dll` (64-bit; `wal_unis32.dll`
@@ -7430,7 +9714,11 @@ profile, another `main.vmo`): a Virtools 3.5 player linked into
   + / -, 0x80 a coin, counted once per 100 ms held), X and Y of each gun (bytes 7..14, big
   endian, 0..4095 across the screen from the bottom left), `0D`, the XOR of the 25 bytes before.
   The game maps them through `coin.ini`'s calibration (`Gun1xMin` ... `Gun2yMax`, the operator
-  menu's gun settings). The PC's frames (`40 80 ..` outputs, `50 90 0D`) are ignored.
+  menu's gun settings). Byte 4 is the steering wheel's state (0 left, 1 right) and byte 5 its
+  speed (`UserBB HardWare Wheel`): `main.vmo`'s `方向盘` sets `Steering L` / `Steering R` from
+  them above speed 10 and clears both below, each frame, so its keyboard arrows (`互动按键`) never
+  last with the board on. Left / right of either player turns it (issue #57). Button bit 0x04 is
+  the script's "missile", its result connected to nothing. The PC's frames (`40 80 ..` outputs, `50 90 0D`) are ignored.
 - **HID board (`HID\Vid_0471&Pid_485e`).** The dongle and the guns' vibration, behind an
   encrypted feature-report protocol (the executable's driver: session key, MAC). The payload
   replaces the driver's device object instead: the boards' init (`0x415CA0`, "Init Dongle
@@ -7494,8 +9782,14 @@ profile takes Wine's `winhttp`, the game unmodified.
 - **Input report.** 16 bytes after the report id 0: `AA`; byte 1 the operator's buttons (bit 2
   test, 1 service, 0 reset); byte 2 each gun's buttons (P1 / P2 bits: 7 / 6 coin, 5 / 4 big
   button, 3 / 2 trigger, also the start, 1 / 0 emergency stop); byte 3 bits 7 / 6 the change
-  of weapon (the pump); per gun three bytes (P1 5..7, P2 8..10): x's low byte, y's low byte,
+  of weapon (the pump), bits 5-4 the way the steering wheel turns (1, 2), byte 4 its speed; per gun three bytes (P1 5..7, P2 8..10): x's low byte, y's low byte,
   x's high nibble (bits 4..7) and y's (bits 0..3). The game counts a coin on each press.
+- **Steering wheel.** The prompts to turn left or right (`game_quickly_interact`: one turn in
+  0.33 to 2 s, three the other way fail; `game_delay_interact`: 20 or 40 turns in 4 s, decaying)
+  count speed * `WHEEL_VALUE_BILI` (0.001) turns each 7 ms in the direction asked. Which of the
+  ways 1 and 2 is left comes from the game's `config/config_cehua.txt` (`WHEEL_L_WAY`,
+  `WHEEL_R_WAY`: the dump's are swapped), read by the payload. Natives `left right`, either
+  player's left / right (issue #57).
 - **Guns.** 12 bits, 0..4095 from the picture's bottom left (y up), mapped by the game through
   its calibration `Assets/config/game/excel_data/jiaoqiang.csv` (the dump's: a cabinet's
   guns): the profile's file, every corner at 0 / 4095, the aim unchanged. The game draws its
@@ -7508,7 +9802,7 @@ profile takes Wine's `winhttp`, the game unmodified.
   `Assets/config/game/excel_data/data_info.csv`, beside the bookkeeping): set at start from
   `WAL_UNIS_FREEPLAY` (default on, a profile option), the rest of the file kept.
 - **Play.** The trigger starts a game, the other gun's trigger joins. Natives `trigger big
-  change coin stop` (each gun), `test service reset` (the operator's).
+  change coin stop` (each gun), `left right` (the wheel), `test service reset` (the operator's).
 - **3.0.2** (`night-hunter-after-dark-chapter-ii-3-0-2`). The same executable and board code,
   four missions (scenes 1, 3, 5, 6: Ice Castle, Misty Swamp, Lost Trails, Mission 4; 2.0.6
   has two: its scenes 2 and 4 are unfinished, no level data). The game plays the first
@@ -8203,6 +10497,77 @@ own `winhttp`. The profile's `WAL_NFS_FFB` enables NFS's board (`steering.rs`, C
   default). `OperatorUtil.get_TakePicture` is replaced (IL2CPP's API, at the dongle's first
   call): false, no capture (the boxes have no camera; the menu still shows the setting on).
 
+#### Disney Speedstorm Arcade
+
+Unity 6 (6000.0.27, IL2CPP, Direct3D 11, HDRP, 64-bit, Sarbakan): one seat, a steering wheel, gas
+and brake pedals, dash, drift and takedown buttons, on Heat Takedown's and Victory Lap's
+framework (`SBK.NFS.NFSInputManager`). `disney-speedstorm-arcade.windowsloader` points at
+`Game.exe`; a dump's PC adaptation (`version.dll`, `ArcadePatch`) is hidden. The steering board is
+Victory Lap's (`WAL_NFS_FFB`); the payload (`speedstorm.rs`) switches the other boards off and
+answers the inputs in the game's code.
+
+- **Methods.** Rewired's `GetButton(string)` and `GetButton(int)` share a name and an argument
+  count: the methods are found by their offsets, not IL2CPP's names, for one `GameAssembly.dll`
+  only (PE time stamp 0x69A9B40A, image size 84508672, each method's first 16 bytes checked),
+  from a payload thread waiting for it. They start with `cmp byte [rip + disp32], imm8` (the
+  class initialisation check), some with its `jne` in the bytes written over: `mono.rs`'s
+  trampoline relocates both.
+- **Steering board.** `steeringEnabled` (0x41) set, `SBK.SteeringSystem.SteeringManager` opens
+  COM3 with `RS_232_DLL.dll` (`rs232.rs`) and finds the board: `GET_CAR_INFO` each physics step,
+  NFS's forces; its coin event, its keypad (operator menu). Its frames are neutral while the
+  card binder is open. Without `WAL_NFS_FFB`: off, its error false, initialised, the coins the
+  payload's.
+- **Other boards.** `ControllersManager.Awake`'s other switches (`bool`s from 0x40: motion, steering,
+  LED strips, Fangli, QR reader, card dispenser) are cleared before it runs; `ForceFocus` does
+  nothing; the device and board errors are false;
+  `InitializationFlowState.<WaitSeat>` resumes without a seat. `MatrixManager.WaitThread` and
+  `Update` do nothing (they end the game 30 s after the start without a dongle). The webcam
+  pictures are off, as Victory Lap's.
+- **Inputs.** `Rewired.Player.GetButton` and `GetButtonDown` answer the game's own or the virtual
+  stick's, `GetAxis` the stick's, by action name (`Dash`, `Handbrake`, `Select`, `Start`, `Brake`,
+  `Takedown`; `Steering`, `Gas`, `Brake`), polled once a frame (`Time.frameCount`). Natives
+  `nitro drift takedown start select card coin`; the wheel on `lx`, the pedals on `accel` and
+  `brake`. Start also presses select and dash, `nitro` select and takedown, the brake pedal past
+  20% the brake button. The game reads no drift input (a drift comes from the car's angle): the
+  drift button brakes, which starts one while steering.
+- **Coins.** The steering board's coin event; without the board, the credit bank's
+  `TemplateCreditBank.AddCredit(0, 1)` (`CoinInput.Trigger(0, 1)` before the bank exists).
+  `CoinInput.OnKeyPressed` does nothing (no
+  double count).
+- **Free play** (the common `WAL_FREEPLAY`, off in the profile): `OperatorUtil.get_FreeMode`, and
+  `get_CreditsPerSession` 0 (else the operator's price, 1 at least: its default is 0).
+- **Cards.** The cabinet reads a racer suit's id (`MKS001K003S01`) from a QR code with a webcam on
+  the racer selection screen: a scan is the game's `RacerSelectionFlowState.UnlockRacerCard`,
+  there only (`OnEnter` to `OnExit`). A second card during a scan cancelled the first: 3 s apart.
+- **Card binder** (`speedstorm_binder.rs`): `card` (F4, the pad's touchpad) opens it over the
+  picture, player 1's inputs its own meanwhile: the 18 suits a card unlocks (`RacerData`,
+  `RacerSkin`; `WAL_SPEEDSTORM_CARD`, suit ids, limits them), in tabs (all, one per racer), drawn
+  from their data (the game has no card pictures). The wheel or the arrows move, takedown the
+  next tab, dash or start scans, drift or `card` closes.
+- **All suits** (`WAL_SPEEDSTORM_UNLOCK_ALL`, GUI option, on in the profile):
+  `RacerSelectionFlowState.IsRacerSkinScanned` true, every suit selectable; the cards still scan.
+- **All tracks** (the same option, `speedstorm.rs`): a cup is its first track, then two drawn from
+  `CupsData.mapPool` (nine tracks, each of another universe). `MapData` has six more in the build,
+  never drawn: `Track13`, `Track13b`, `Track13c` (Toy Story) and `lilo_and_stitch_1` to `_3`. They
+  join the pool when the cups are listed (`GetUnlockedCups`, replaced by `GetAllCups`: the
+  unlockable cups, none in this build).
+- **Widescreen** (`WAL_SPEEDSTORM_WIDESCREEN`, GUI option, on in the profile,
+  `speedstorm_wide.rs`): the cabinet's screen is portrait (1080x1920); on a landscape one the game
+  took 1080 wide by the screen's height, its menus' racers stretched. `Screen.SetResolution` from
+  the game's thread: the whole screen (off: 9:16 at its height). The cameras keep their vertical
+  field of view. The two portrait textures shown over the canvas's width (`MenuRenderTexture`: the
+  racers, the flag) are kept 9:16 by their transform's scale; the arrows of a race's title, left
+  just beyond the cabinet's picture, are hidden once still.
+- **Attract mode.** Its video (`Video/SS_Attract_Title_No_Txt.mp4`) is not in the dumps: a still
+  "ATTRACT MODE" card. Without the file, `AttractModeWindow.GetRightVideo` gives the six cup
+  previews (`Video/Cups/*.webm`) in turn; under an `.mp4` name Media Foundation refuses a WebM
+  (0xC00D36C4).
+- **Result scene.** `Result_Track` (`level93`), after the third race, loads seven `VisualEffect`s
+  from `sharedassets93.assets`, not in the dump: null, the player crashes (`UnityPlayer.dll +
+  0xFDE844`). The dump needs `level93` repaired: their seven PPtrs (12 bytes each, from offset
+  25104, 96 apart) to `sharedassets4.assets`' `Confettis` (file id 3, path id 321).
+- **Open.** No seat or LED lights.
+
 #### Spider-Man Homecoming
 
 Unity 5.5 (Mono `mono.dll`, Direct3D 11, 32-bit), a portrait cabinet: two players, one button
@@ -8229,6 +10594,32 @@ each (the Spider-Sense reflex game). `spider-man-homecoming.windowsloader` point
   reads a door's counter on a coin press, adding one: emulated too.
 - **Play.** 4 coins a player, the player's button to join, then the button during the
   Spider-Sense. Natives `button coin` (each player), `operator select`.
+
+#### Crazy Tower
+
+Sarbakan for Adrenaline, a tower stacking game for up to four players around a tabletop screen,
+one button each. The dump is a Unity 2022.3 rebuild (Mono, Direct3D 11, 64-bit) of the
+Unity 5 game: `Adrenaline_CrazyTower.exe` (the stock player, its product name), no other
+loader. Its `CabinetDisplayLayout` composes the four players' views in one picture at the
+desktop's size (`CabinetLayout.Mode` 1 in its player preferences): any screen size, no
+desktop size or bezel. Its top two views are turned for players across a table
+(`CabinetLayout.RotateUpper`, default 1, toggled in an F6 menu the keyboard filter hides): the
+profile's `files/crazy-tower/layout.reg` sets it to 0 at each launch (all four upright).
+
+- **Libraries.** Its `DllImport`s keep the 32-bit names (`KaboomAdrioFxPlusFourFeeders`,
+  `matrix32`); the dump has the 64-bit `...64.dll` files. Unity 2022's Mono loads them with
+  `LoadLibraryExW`: `mono_imports.rs`'s stand-ins hook it besides `LoadLibraryW` / `A`, and
+  both are emulated whole (`adrio.rs`, `matrix.rs`).
+- **Board.** The four-feeder board without callbacks (`InitLib(n, null...)`): the game polls
+  `GetReadInputAdrio5` every frame, as Spider-Man does. Player n's button is its button 1
+  (bit 2n, the `start` native: `native_map` b1 / start), coins on door n, the operator's keypad
+  (test opens the operator menu, up / down / select).
+- **Free play** (`freeplay.rs`, Tomb Raider's: the template's `OperatorMenu`): credits per game
+  0 (else 1 instead of 0), set once a second from the board polls (64-bit payload).
+- **Payload loading.** Unity loads `xinput1_3.dll` at start: no `payload_loader` (loaded at
+  the entry point, Mono aborted at its start: exception 0xe0000001 in `mono-2.0-bdwgc.dll`).
+- **Open.** The operator menu's panel is white, only its selected line drawn (the rebuild's
+  UI); its settings work.
 
 #### Drakon: Realm Keepers
 
@@ -8435,9 +10826,14 @@ whole stack under the real amdaemon; here the payload replaces the library inste
   (`wm_touch.rs`: `SM_DIGITIZER`, its `GetProcAddress` of `RegisterTouchWindow` /
   `GetTouchInputInfo` answered) and posts the touches as `WM_TOUCH` too. A touch hits every one
   of the 9 lanes whose span holds it (lane n: x 200 + 78 n to 456 + 78 n of 1280, the lane-hit
-  bools at `+0x1380`): three places at the line cover them all, the pad's X / Y or A / B
-  (`tap1`-`tap3`, `WAL_APM3_TOUCH_TAPS`, only while `+0xddc` is set:
-  `WAL_APM3_TOUCH_TAPS_WHEN`, each its own touch point, held for the long notes). Found
+  bools at `+0x1380`, the long notes held). Single notes are stricter (`0x1805dca60`, the note's
+  x 128 (n + 1) of its lane n): a touch beginning at x is bucketed by the 10 places at `+0x1360`
+  (250, 367, 445 ... 1029: bucket b), then strikes lanes b - 1 and b below the place
+  `+0x1358`[b + 1], b and b + 1 from it: lane n only from 250 + 78 n to 406 + 78 n, no margin.
+  The pad's X / Y or A / B (`tap1`-`tap3`, `WAL_APM3_TOUCH_TAPS`, only while `+0xddc` is set:
+  `WAL_APM3_TOUCH_TAPS_WHEN`) each touch two places at once (x 332 + 410, 566 + 644,
+  799 + 878: lanes 1-3, 4-6, 7-9; one place each struck single notes in two of their three
+  lanes only, the leftmost lane of normal and extreme never). Found
   without a decompiler (Hopper ran out of memory): the IL2CPP metadata (v24.1) types, fields and
   method pointers (`CodeRegistration`'s `methodPointers`, found by its count) read by a script,
   then objdump; `WAL_APM3_TRACE_PINVOKE=1` logs the P/Invoke functions the game resolves,
@@ -8573,7 +10969,23 @@ whole stack under the real amdaemon; here the payload replaces the library inste
   its end of play compared the slots past it ("invalid vector<T> subscript", "user data
   send/receive failed (-1)", no `EndGame`): the block is now the requested slots x 0x400 bytes.
   `WAL_CRASH_REPORTS` (payload-common, default 8) raises the exception reports a run logs (this
-  game's boot uses the 8).
+  game's boot uses the 8). `WAL_CRASH_ALL=1` logs every exception code (system ones included),
+  `OutputDebugStringA` text as `debug:` lines (Unreal Engine's whole log); stack buffer overrun,
+  stack overflow and heap corruption are always logged. The game's message boxes are logged
+  (`msgbox:` caption, text and the calling frames). A thrown `_com_error`'s HRESULT is logged.
+  `WAL_D3D10_TRACE=1` logs the Direct3D 10 device creations (adapter, driver type, flags, result)
+  and the DXGI adapters, outputs and display modes of the factories the game gets from
+  `GetProcAddress`. `WAL_MF_TRACE=1` logs a game's Media Foundation source readers (creation,
+  `SetCurrentMediaType` subtypes, `ReadSample` results: stream, flags, sample time and size, the
+  first 40 then one in 300) and `WAL_D3D11_TRACE=1` the textures its Direct3D 11 device makes
+  (size, DXGI format, usage, bind / CPU flags, result) and its failed `Map`s: where a movie stays
+  black (Pokkén Tournament on native Windows: its source reader decoded the first half second of
+  the opening movie, NV12 frames into R8 / R8G8 textures, then the player waited: the movie's
+  sound never started on the box's 4-channel output, `WAL_WASAPI_STEREO`). Mario Kart Arcade GP DX on native Windows: its DXUT tries a WARP device after
+  the hardware one and keeps the WARP device's adapter (no output, "Could not find any compatible
+  Direct3D devices") when D3D10WARP.dll loads, so the game's `LoadLibraryW` refuses that DLL there;
+  its `cmd.exe /c ipconfig /release` and `/renew` while loading are not run (`shell.rs` skips the
+  commands changing the PC: ipconfig release/renew, netsh, route, shutdown).
 * **Guilty Gear -Strive-** (`WindowsNoEditor\RED\Binaries\Win64\GGST-Win64-Shipping.exe`, 64-bit
   Unreal Engine 4, Direct3D 11; the PDB in the dump gives every symbol and struct): `apm.dll`
   next to the exe (`payload_install`), the dump's `game.bat` argument; test mode = the same
@@ -9499,26 +11911,31 @@ payload is loaded by `wal-loader` (no driver DLL imported).
 
 ### 6.4 Batocera integration
 
-A configgen generator (`windows-arcade-loader`, kept in the rgs Batocera tree, not in this
-repository) runs `arcade-launcher run <rom> --root <emulator dir> --profile <es options>`:
+A configgen generator (`openarcadeloader`, `tools/batocera/openArcadeLoaderGenerator.py`,
+installed in the rgs Batocera tree) runs `arcade-loader run <rom> --root <emulator dir> --profile <es options>`
+(the Windows loader's games in Wine, the Linux loader's natively):
 
-* Emulator directory `/userdata/system/rgs/emulators/windows-arcade-loader`:
-  `arcade-launcher`, `payloads/`, `systemprofiles/`, `launcher.yaml` (machine layer:
-  `runners_dir: /userdata/system/wine/custom`, `runner: GE-Proton11-10-x86_64`,
-  `payloads_dir: payloads`; template in `tools/batocera/launcher.yaml`). The Wine prefixes are
-  created there. `tools/batocera/install.sh [DEST]` copies a build (and the profiles) into it.
+* Emulator directory `/userdata/system/rgs/emulators/openarcadeloader`:
+  `arcade-loader`, `payloads/`, `systemprofiles/`, `linuxloader/`, `launcher.yaml` (machine
+  layer: `runners_dir: /userdata/system/wine/custom`, the runner, `payloads_dir: payloads`;
+  template in `tools/batocera/launcher-openarcadeloader.yaml`), `userprofiles/`, and
+  `wine-prefix/`: the prefixes, created there, each unpacked from its archive
+  (`<prefix>.tar.gz` + `.version`) at its games' first start.
+  `tools/batocera/install-openarcadeloader.sh [DEST]` copies a build, the profiles and the
+  checkout's newer prefix archives into it. (Until 2026-12 the Windows loader alone was the
+  `windows-arcade-loader` emulator, removed.)
 * The GE-Proton runner (with the runner hotfixes) is copied to
   `/userdata/system/wine/custom/GE-Proton11-10-x86_64`: Batocera's own Wine builds lack them.
 * Roms: the dump directory's `<gameid>.windowsloader` file (ES extension `.windowsloader`), or
   the dump as a `.squashfs` image: configgen mounts it with a writable overlay
   (`writesToRom`, kept in `/userdata/saves/<system>/<image>`) and hands the mounted directory.
-* ES options (`es_features_windowsarcadeloader.cfg`): rotation (`reshade`), renderer (`dxvk`),
+* ES options (`es_features_openarcadeloader.cfg`): rotation (`reshade`), renderer (`dxvk`),
   mouse as gun (`input.guns_mouse`), keyboard (`input.keyboard_enabled`), keep aspect ratio
   (`env.WAL_KEEP_ASPECT_RATIO`), crosshairs (`env.WAL_CROSSHAIR`, the common crosshair option),
   free play (`env.WAL_FREEPLAY`, §6.6).
   Only the options set in
   ES are written to the `--profile` layer (merged last), so a game's own value stays otherwise.
-* Hotkey exit runs `pkill -TERM -x arcade-launcher` (the launcher stops the game on SIGTERM).
+* Hotkey exit runs `pkill -TERM -x arcade-loader` (the launcher stops the game on SIGTERM).
 
 ### 6.5 Common crosshair option (`WAL_CROSSHAIR`)
 
@@ -9663,6 +12080,21 @@ that reads the cabinets' count at its start, before the others have joined, also
   loads (`link::hook_module_when_loaded`, its `GetProcAddress` of the PC's cards' functions too:
   else it bound every card of the PC). Verified with two instances: "2-PLAYERS CAN COMPETE" in
   the attract, the start pressed together: the head-to-head rule, YOU 0-0 RIVAL, the rival marked,
+### 6.7b Common vsync option (`WAL_VSYNC`)
+
+`WAL_VSYNC=1` (`defaults.yaml`: `0`, as the game asks), native Windows only: each frame shown on
+a refresh of the screen, without tearing (issue #47). payload-common's `vsync.rs` sets the
+interval of the DXGI presents (`dxgi_size.rs`: 1, the tearing flag removed), of the Direct3D
+9 and full screen Direct3D 8 devices (`screenshot.rs`: 1; a windowed Direct3D 8 device takes none,
+the desktop's compositor shows it; the frame limit always paces windowed devices of both) and of the OpenGL contexts (`gl_fps.rs`). On a screen at
+the frame limit's rate (60 Hz) the screen paces the game and the limit is off (both at once drift
+against each other and drop frames); on another (120, 144, 165 Hz) the limit stays, each frame
+shown on the next refresh (a frame every 2 refreshes at 120 Hz came unevenly on Windows). The
+frames are counted: too fast (vsync off in the graphics driver), the limit paces them again. Not DirectDraw games, nor the split screen (its compositor presents).
+The Linux loader's games: `[Display] VSYNC` of its configuration (its `graphics/vsync.c`, the
+same rules with its `FPS_TARGET`). `force`: under Wine too, for tests. The Windows GUI shows it
+in every game's Common options (`config::VSYNC_ENV`).
+
   the same clock.
 * **D1GP Arcade** (typex, `d1gplink.rs`): Microsoft's DirectPlay, 2 cabinets, UDP 55555, the
   client finding the host by a broadcast. Alone the profile's patches keep its link task from
@@ -9895,12 +12327,13 @@ else the profile's file name (`sega-racing-classic`).
 * Mars Sortie (`marssortie.rs`): `MRCQ.Hardware.SetOutputKey(name, on)` / `GetOutputKey(name)`
   replaced (the state kept by the payload: the absent board's bytes were all it fed): `fire01`..
   `fire04` each station's recoil, `start01`..`04` its start lamp, `flashLight`, the rest by name.
-* The dumps carrying DemulShooter's own BepInEx plugin (Quick Shot, DCOP): its output packets
-  (`u32` length, header 2, the payload) decoded by `demul.rs` (`dcop.rs`'s plugin client too),
-  the game told by the payload's size: 13 bytes Top Gun's plugin (`ToByteArray`: playing,
-  recoil, ammo, credits, prize doors, key / screen side / gift lights, ticket motor), 9 bytes
-  DCOP's (its fields by name: direct hit, green test light, gun light, recoil, ammo, life,
-  police light bar, red light, white strobe).
+* The dumps carrying DemulShooter's own BepInEx plugin (Quick Shot): its output packets
+  (`u32` length, header 2, the payload) decoded by `demul.rs`, the game told by the payload's
+  size: 13 bytes Top Gun's plugin (`ToByteArray`: playing, recoil, ammo, credits, prize doors,
+  key / screen side / gift lights, ticket motor), 9 bytes DCOP's former plugin (its fields by
+  name: direct hit, green test light, gun light, recoil, ammo, life, police light bar, red
+  light, white strobe). DCOP's are now the payload's own, same names (`dcop.rs`: Uduino's pin
+  writes, the gun's ammo, the lives).
 * Games read in memory (DemulShooter's outputs, `outputs::mem` / `poll` / `Falling`): only for
   the builds DemulShooter knows (its `_KnownMd5Prints`, compared with the dumps' executables);
   its `Ctm` outputs are computed from the game's state (`P1_CtmRecoil` when the ammo goes down,
@@ -10032,12 +12465,14 @@ simpler than hooks (registry values written at load, files in the run dir).
 
 ## 8. Debugging
 
-* `arcade-launcher <profile> --dry-run`: full env and command, nothing changed on disk.
-* `arcade-launcher show <profile>`: merged profile and the layers used.
-* `arcade-launcher input-test [profile]`: live virtual sticks, device detection messages.
-* Payload log: `<prefix>/drive_c/wal/<system>/<game>/wal-<system>.log` (hooks installed,
-  launcher connection, FastIO registers seen and their changes, P1 input changes).
-* Wine: `WINEDEBUG=+loaddll,+seh,+process,err+all,warn+module arcade-launcher <profile>`.
+* `arcade-loader <profile> --dry-run`: full env and command, nothing changed on disk.
+* `arcade-loader show <profile>`: merged profile and the layers used.
+* `arcade-loader input-test [profile]`: live virtual sticks, device detection messages.
+* Game log: `logs/<game id>.log` next to the launcher (Batocera: `/userdata/system/logs/openarcadeloader/`), the launcher's messages then the payload's (hooks installed,
+  launcher connection, FastIO registers seen and their changes, P1 input changes), rewritten
+  at each launch. `--debug` (GUI: Debug logs): Wine's errors and exceptions, DXVK's and
+  vkd3d's messages, the game's `OutputDebugString` messages, the Linux loader's `DEBUG_MSGS`.
+* Wine: `WINEDEBUG=+loaddll,+seh,+process,err+all,warn+module arcade-loader <profile>`.
   `warn+module` shows missing host libraries (e.g. `ELFCLASS64` = a 64-bit lib picked for a
   32-bit `i386-unix` module → missing lib32 package or use `wow64`).
 * Imports/exports of game files and payloads: `winedump -j import|export <file>`.
@@ -10061,7 +12496,7 @@ seconds (default 60):
 Results in `tools/regression/results/<date>/` (`report.md`, `results.json`, launcher and payload
 logs, screenshots per game), compared with the previous run: a check that passed and now
 fails is a regression (exit status 1). `--only TEXT` runs a subset, `--compare DIR` picks the
-reference run. The prefix is prepared first (`arcade-launcher prepare`). It takes the screen
+reference run. The prefix is prepared first (`arcade-loader prepare`). It takes the screen
 for ~1 minute per game.
 
 ### Screenshots (seeing what the game shows without watching it)
@@ -10072,7 +12507,7 @@ buffer periodically. This is how automated/agent test runs check what is on scre
 ```sh
 RUN=wine-prefix/full/drive_c/wal/typex/gouketsuji-ichizoku-typex2     # the game's run dir
 rm -f $RUN/shot-*.bmp
-timeout 120 env WAL_SCREENSHOT=5 dist/arcade-launcher run "games/typex2/Gouketsuji Ichizoku - Matsuri Senzo Kuyou"
+timeout 120 env WAL_SCREENSHOT=5 dist/arcade-loader run "games/typex2/Gouketsuji Ichizoku - Matsuri Senzo Kuyou"
 ls -l --time-style=+%T $RUN/shot-*.bmp                             # mtime = when it was taken
 magick $RUN/shot-0007.bmp -alpha off /tmp/shot-0007.png            # BMP -> PNG to view it
 magick $RUN/shot-*.bmp -alpha off -resize 320x +append /tmp/strip.png   # contact strip
@@ -10110,7 +12545,7 @@ magick $RUN/shot-*.bmp -alpha off -resize 320x +append /tmp/strip.png   # contac
 ```sh
 S=$(mktemp -d)
 python3 tools/fake_launcher.py &                       # listens on 33700
-dist/arcade-launcher "games/nesicax/Arcana Heart 2" --dry-run 2>/dev/null \
+dist/arcade-loader "games/nesicax/Arcana Heart 2" --dry-run 2>/dev/null \
   | grep -v '^cd ' | sed 's/^/export "/; s/$/"/' > $S/env.sh
 (cd wine-prefix/full/drive_c/wal/nesica/arcana-heart-2 && . $S/env.sh && \
   timeout 40 "$OLDPWD/wine-runners/GE-Proton11-7-x86_64/bin/wine" 'C:\wal\nesica\arcana-heart-2\game.exe')
@@ -10135,7 +12570,8 @@ Verified (GE-Proton11-7, WoW64 mode):
   Wine's splitter and WM ASF Reader read in file order, VLC reads ahead): remuxed once with
   `ffmpeg -c copy`, original kept as `opening.wmv.orig`. Card play to verify.
 
-Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripted test
+Games status, one row per game id (`<gameid>.windowsloader` in the dump, a Linux loader game's
+`.linuxloader`; scripted test
 `--input-script tools/scripts/coin-start-mash.txt` + screenshots):
 
 | Game id | Game | System | Result | Needed |
@@ -10156,6 +12592,8 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `mobile-suit-gundam-extreme-vs-2-overboost` | Mobile Suit Gundam Extreme Vs. 2 OverBoost | namcoes3 | works (user: 100%), Banapassport cards, free play; Japanese text | 4.80 (64-bit Direct3D 12, §6.3c): as XBoost, 4.80 patches, PC check (keyboards, hardware) passed, IAuth v3, AMActivator library, class matches and player levels in the nue server |
 | `mobile-suit-gundam-extreme-vs-2-infinite-boost` | Mobile Suit Gundam Extreme Vs. 2 Infinite Boost | namcoes3 | works (user: 100%), Banapassport cards, free play; Japanese text | 4.90 (64-bit Direct3D 12, §6.3c): as OverBoost, 4.90 patches, the dump's original Banapassport library, practice results in the nue server |
 | `taiko-no-tatsujin-nijiro-version` | Taiko no Tatsujin Nijiro Version | namcoes3 | works (user: 100%; boot online, card registration and load, songs played and scored, results saved), built-in game server with Banapassport cards, free play | 12.00 (64-bit Direct3D 12, §6.3c): USIO drums, WASAPI shared mode, dongle / updater / 22-1 / closing time patches |
+| `synchronica` | Synchronica | namcoes3 | works (user: 100%), Banapassport cards with the built-in game server | REV3.67.08 (32-bit Direct3D 11, §6.3c): USB dongle, NA-JV board, 10-finger WM_TOUCH, in-process ALL.Net (IAuth) and game server (`sync_v01r03`), Banapassport reader, shop hours and content router ping patched, free play |
+| `mobile-suit-gundam-uc-card-builder` | Mobile Suit Gundam U.C. Card Builder | namcoes3 | works (user: 100%), Banapassport cards with the built-in game server, virtual card table and binder; Japanese text | SDBR/GCB1 34.04 (64-bit Direct3D 11, §6.3c): two seat monitors composed in one window, USIO, card dispenser / door switches, dongle serial and seat devices, Y3 card reader (camera) replaced by a virtual table (cards checked by the payload's codes), in-process ALL.Net (IAuth) and game server (`nue.protocol.gcb.r55`, schema recovered from the game), free play |
 | `star-wars-battle-pod` | Star Wars Battle Pod - The Force Awakens | namcoes3 | boots (2026-10-06), not user-verified | 64-bit payload as the launcher's and the game's `hasp_windows_x64_100610.dll` (by ordinal, §6.3c): HASP serial, NA-JV board on COM3 (flight stick, throttle, trigger/weapon/view), USB key enumeration, projector check skipped, flat screen |
 | `wangan-midnight-maximum-tune-5` | Wangan Midnight Maximum Tune 5 | namcoes3 | works (user: game works; headless: cards, new player, car, race, save) | cabinet link across PCs (§6.8); `hasp_windows_x64_109906.dll` payload (§6.3c), JVS on COM3, emulated terminal, Banapass cards on COM4, built-in game server (wm5srv) |
 | `wangan-midnight-maximum-tune-5dx` | Wangan Midnight Maximum Tune 5DX | namcoes3 | works (user), full screen; cards and game server | cabinet link across PCs (§6.8); as `wangan-midnight-maximum-tune-5` with the 5DX version table and server schema |
@@ -10239,7 +12677,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `vampire-savior` | Vampire Savior: The Lord of Vampire | nesica | works (user) | NESYS on ("server not connected" when disabled) |
 | `yatagarasu` | Yatagarasu: Attack on Cataclysm | nesica | works (user: 100%), fullscreen with its side portraits, Japanese text | hide ReShade, `WAL_ANSI_CODEPAGE: 932`, language files with "MS Gothic" instead of "ＭＳ ゴシック" (`files`, fakejapanese: squares otherwise), picture drawn 854x480 in a 1280x720 back buffer and presented to 0,0 1280x720: `WAL_D3D9_WINDOWED_SIZE: 854x480` (also turns its fullscreen Reset windowed, drops the Present rectangles) in a screen-sized popup (`WAL_WINDOW_POPUP`, `WAL_WINDOW_SIZE: screen`) |
 | `hoshi-to-tsubasa-no-paradox` | Hoshi to Tsubasa no Paradox | nesica2 | works (user: 100%): NESiCA play (the loader's game server) and guest play; the touch screen drawn over the main picture, touched with the mouse (START or its button), shown / hidden with the pad's hotkey or Tab | `AcrGame-Win64-Shipping.exe` (Unreal 4.16, 64-bit) started by wal-loader; payload as `GALAXYIO.dll` (the two USB I/O boards, NESiCA reader); NESiCA hours, free play, the cabinet check and the game server (HTTP API + matching) from the payload; sub monitor window composed into the main one (Direct3D 11), Slate's place for it kept |
-| `magicians-dead` | Magician's Dead | nesica2 | works (user: 100%), NESiCA cards (new card registration, the loader's game server: profile and plays saved), tutorial and missions with computer players; Leap Motion hand from the right stick, the mouse or the touchpad | `BppGame-Win64-Shipping.exe` (Unreal 4.12, 64-bit) started by wal-loader; payload as `MAGIDEIO.dll` (I/O board, NESiCA reader) and `Leap.dll` (the Leap SDK 3.2 C++ API, a synthetic hand: shapes for the thumb flick, fist, L); grip controller = XInput pad; free play and NESiCA hours patched back (the dump's executable is another loader's build); game server `message.proto` (protobuf over TCP); no national matches |
+| `magicians-dead` | Magician's Dead | nesica2 | works (user: 100%), NESiCA cards (new card registration, the loader's game server: profile and plays saved), tutorial and missions with computer players; Leap Motion hand from the right stick, the mouse or the touchpad; English (option Language, default; original: Japanese) | `BppGame-Win64-Shipping.exe` (Unreal 4.12, 64-bit) started by wal-loader; payload as `MAGIDEIO.dll` (I/O board, NESiCA reader) and `Leap.dll` (the Leap SDK 3.2 C++ API, a synthetic hand: shapes for the thumb flick, fist, L); grip controller = XInput pad; free play and NESiCA hours patched back (the dump's executable is another loader's build); game server `message.proto` (protobuf over TCP); no national matches |
 | `street-fighter-v` | Street Fighter V Type Arcade | nesica2 | works (user: 100%), NESiCA card (registration, play records saved), free play, arcade against the computer (one player per cabinet) | `StreetFighterV.exe` (Unreal 4, 64-bit) started by wal-loader; payload as `UIO_AMIC.dll` (Taito USB I/O: switches, EX buttons, coins, NESiCA reader); NESiCAxLive delivery paks from the dump's `Patch` folder at `C:\Patch`; `Culture=ja` written (Scaleform fonts); free play by the settings loader; card server XML (card, card_detail records, card_bdata) |
 | `million-arthur-arcana-blood` | Million Arthur Arcana Blood | nesica2 | works (user: 100%: training and story modes), NESiCA network connected | NxL2Core.dll replaced by the NESiCA payload (`nxl2.rs`: inputs, coins, settings, card), NESYS on with `ms`/`ss` in the certificate's server list (`WAL_NESICA_NESYS_HOST`), its HTTP card-service reads answered (`/root/match_conf`), native d3dx9_42 |
 | `kof-xiv` | The King of Fighters XIV | nesica2 | works (user: 100%), NESiCA network connected | 64-bit NxL2Core.dll replacement (`wal_nesica64.dll`), NESYS on with `ms`/`ss` in the certificate's server list (`WAL_NESICA_NESYS_HOST`), `Resolution=1` (1080p: 1920x1080 window; 0 = 1280x720) |
@@ -10269,7 +12707,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `gundam-spirits-of-zeon-2p` | Mobile Suit Gundam: Spirits of Zeon (2 players) | typex | works (user: perfect, in gamescope, guns) | as `gundam-spirits-of-zeon`, 2 player patch, 1280x480 in `gamescope` |
 | `haunted-museum-2` | Haunted Museum II | typex | works (user: guns, inputs, sound, video) | wal-loader, JVS (`haunted-museum` layout, volume knob on analog 0), guns in the gun board record (`COM1,!COM3`), `exe_fixed_base` (rebuilt exe: absolute addresses not relocated, imports without lookup table), known patch restoring its JVSENABLE/GUNENABLE reads (hex-edited to run without boards), both guns pre-calibrated (`initial_files` HM20/HM21.CFG + CRC32), `dxvk: false` (Indeo videos: RADV GPU fault with DXVK), popup 1280x720 window |
 | `k-on-after-school-rhythm-selection` | K-On! After School Rhythm Selection | typex | works (headless tests: boot, card purchase, 3 virtual cards scanned, song select, rhythm game) | wal-loader, JVS (re-init after bus reset, card dispenser `k-on` layout), virtual card scanner with a card picker overlay (`WAL_TYPEX_KON_CARDS`, kon_cards.rs), window mode in a screen-sized popup, `WAL_ANSI_CODEPAGE: 932` (d3dx9 DrawTextA) |
-| `king-of-fighters-maximum-impact-regulation-a` | King of Fighters Maximum Impact Regulation A | typex | works (user: 100%), intro movie | wal-loader, JVS, `dxvk: false`, hide the dump's Wine DLLs, patch 0x447C, runner ddraw overlay emulation (docs/KOF-MIRA-INTRO-VIDEO-DEBUG.md) |
+| `king-of-fighters-maximum-impact-regulation-a` | King of Fighters Maximum Impact Regulation A | typex | works (user: 100%, Linux and Windows), intro movie | wal-loader, JVS, DXVK, hide the dump's Wine DLLs, patch 0x447C, payload DirectDraw overlay emulation `WAL_DDRAW_OVERLAY` |
 | `king-of-fighters-xii` | The King of Fighters XII | typex | in game, intro video | wal-loader, JVS, 1280x800, A/B/C/D button map, runner quartz fix (#823) |
 | `elevator-action-death-parade` | Elevator Action Death Parade | typex | works (user: 100%, perfect), 2 guns, attraction doors and bezel, crosshairs option | wal-loader, JVS (`7D` acknowledged, cabinet switch layout `elevator-action`, volume knob on analog), guns in the gun board record (`WAL_TYPEX_GUNS`, aim relative to the picture), attraction doors and bezel drawn from the dump's pictures in a screen composed over the game's window (`WAL_TYPEX_DOORS`, `doors.rs`; crosshairs `WAL_CROSSHAIR`), PhysX 2.8.1 system runtime (`tricks: [physx]`), portrait 720x1280 windowed device, 60 fps, known patches (door board error, door checks) |
 | `king-of-fighters-xiii` | The King of Fighters XIII | typex | works (user: 100%) | wal-loader, JVS (native 1280x720 in a fullscreen window, no override) |
@@ -10296,7 +12734,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `battle-gear-4` | Battle Gear 4 | typex | works (user: 100%); cabinet link across PCs | cabinet link across PCs (§6.8); original Japanese release (2005): as `battle-gear-4-tuned` (same cabinet, inputs, key reader, `WAL_GAME_DRIVE: E`), patches of this executable (clean: no window menu, intro fix), 800x600 windowed in a screen-sized popup, force feedback from its memory (`WAL_TYPEX_FFB=battle-gear-4-original`), attract movie through DirectShow on its game drive (it crashed ~20 s after boot when not found) |
 | `battle-gear-4-tuned` | Battle Gear 4 Tuned | typex | works (user: wheel, pedals, buttons, intro, music, coins), test menu; cabinet link across PCs | cabinet link across PCs (§6.8); wal-loader, JVS (gas/brake on analog channels 3/4, shift up/down on buttons 2/3, key reader: `battle-gear` layout), steering board on COM1 (inverted, `WAL_TYPEX_WHEEL_AXIS=-lx`), `WAL_GAME_DRIVE: E` (data found from the current directory's drive; music through `mmioOpenA`), patches: hex-edited entry point and transmission lookup restored, no window menu, intro fix, wide monitor without the clutch type (the cabinet type check sets both flags: patched to set only the wide monitor one); 1360x768 windowed in a screen-sized popup (`WAL_D3D9_WINDOWED_SIZE`), `WAL_HIDE_CURSOR`, `WAL_DINPUT_DISABLE` (it shifted gears on the PC arrows and keypad), force feedback from its memory (`WAL_TYPEX_FFB`, untested on a wheel) |
 | `battle-gear-4-tuned-pro` | Battle Gear 4 Tuned (professional) | typex | works (user: H shifter, clutch, coins in the I/O test); cabinet link across PCs | cabinet link across PCs (§6.8); as `battle-gear-4-tuned` (a copy of its dump with this `.windowsloader`), professional cabinet: second JVS board, H shifter (player 2's b1-b6), clutch on analog channel 6 (`+ry`), 1360x768, force feedback as the normal cabinet |
-| `harikiri-professional-baseball` | Harikiri Professional Baseball | typex | works (user: 100%), offline mode, touch = mouse or gun with a pointer dot | touch screen from the mouse, its pointer shown with the common crosshair, test menu |
+| `harikiri-professional-baseball` | Harikiri Professional Baseball | typex | works (user: 100%), offline mode, touch = mouse or gun with a pointer dot, free play (start) | touch screen from the mouse, its pointer shown with the common crosshair, test menu |
 | `fast-and-furious` | The Fast and the Furious | rawthrills | works (user: 100%) | wal-loader, JAMMA USB board reports to the game's parser (§6.3b), files' base path left empty, IO flags back to the board, analog brake + HANDBRAKE, 4 speed lever from shift up/down, keyboard ramp 0.5 s, force feedback from its wheel motor force (untested on a wheel); The Fast and the Furious Drift: dump missing |
 | `fast-and-furious-drift` | The Fast and the Furious Drift | rawthrills | works (user: 100%) | wal-loader, as `fast-and-furious` (§6.3b), switch brake, 4 or 6 speed lever, screen size back to 640x480 (`WAL_PATCHES`: the dump's data said 1280x720, menus in the corner), force feedback from its wheel motor force (untested on a wheel) |
 | `fast-and-furious-supercars` | The Fast and the Furious SuperCars | rawthrills | works (user: 100%) | wal-loader, H2O board inputs through the game's `SetControl` (§6.3b), analog full scale 4095 (normalized steering / pedals otherwise divided by zero), 4 speed lever from shift up/down, files' base path left empty, its 1360x768 picture in a windowed device over the screen (Direct3D 8 interval fix), force feedback from its force board's force (untested on a wheel) |
@@ -10313,7 +12751,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `x-games-snowboarder` | X-Games Snowboarder | rawthrills | in progress: boots, a race played from scripted inputs | as Super Alpine Racer, landscape |
 | `winter-x-games-snocross` | Winter X Games SnoCross | rawthrills | works (user: 100%) | wal-loader, inputs through the game's `SetControl` (§6.3b), no board: I/O init taken as success, no reboot, board missing displays off; the dump's protection traps undone, keyboard developer key Space (ends the game) made Escape, base path empty, force feedback from its handlebar force (untested on a wheel) |
 | `h2o-overdrive` | H2O Overdrive | rawthrills | works (user: 100%) | wal-loader, JAMMA USB board reports to the game's parser (§6.3b), the board's `Open` faked, its poll and `GetStatusBlock` replaced, service / test edges written to the press detector's rings, throttle lever centered (gas forward, brake reverse), boost its own control, Bink's sound not taken from FMOD (attract movie crash), service menu exit reboot = relaunch, keypad selects the tracks and boats, force feedback from the game's wheel force float (untested on a wheel) |
-| `guitar-hero-arcade` | Guitar Hero Arcade EDITION | rawthrills | works (user: 100%) | Guitar Hero III game 1.0.5 / OS 8.4; two connected virtual guitars, OpenParrot GHA input, per-user Aspyr registry redirect, generated config and menu PAK selection, Game Explorer and window behavior |
+| `guitar-hero-arcade` | Guitar Hero Arcade EDITION | rawthrills | works (user: 100%) | Guitar Hero III game 1.0.5 / OS 8.4; two connected virtual guitars, emulated XInput guitars, per-user Aspyr registry redirect, generated config and menu PAK selection, Game Explorer and window behavior |
 | `virtua-tennis-4` | Virtua Tennis 4 | ringedge | works (user: 100%), test menu | wal-loader, amLib devices (SRAM, SMBus EEPROM and push switches, SMBIOS platform id), keychip and master PCP services with the DS28CN01 MACs from the game's table, JVS on `\\.\mxjvs` (§6.3d), test button relaunches into the test menu (`-t`) |
 | `guilty-gear-xx-accent-core-plus-r` | Guilty Gear XX Accent Core Plus R | ringedge | works (user: 100%) | RingEdge 2 (§6.3d): platform `AAL2`, amAuth PCP service (TCP 40190), 4-byte SRAM access unit, keychip MACs from `SBYG_Table.dat` |
 | `under-night-in-birth-exe-late` | Under Night In-Birth Exe:Late | ringedge | works (user: 100%), Aime offline banner removed; no Aime card play | RingEdge 2 (§6.3d), `RingGame.exe.orig` (the dump's `RingGame.exe` is patched), amAuth 1.40 commands, JVS on COM4 |
@@ -10366,6 +12804,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `super-monkey-ball-ticket-blitz` | Super Monkey Ball Ticket Blitz | ringedge | works (user: 100%) | RingWide (platform AAM) ticket game, trackball: `prjMonkey_tv_final.exe` (game.bat: `-noerror -fullscreen`, test menu `-t`); the executable's drive letter selects its mode (X: product: amLib, JVS, `SBVJ_Table.dat.product`; Z: development; else a PC build without I/O), patched to always X:; JVS with 20 outputs (it wants 16 at least: "JVSNode[0] does not satisfies function"); the trackball is DirectInput's system mouse (relative), the left stick / keyboard arrows added to it (`WAL_DINPUT_MOUSE_STICK`); its check for 2 mice in the raw input list (else error 1001) patched; the dump's exe is a 1920x1080 hack whose attract mode 2D stays at 1280x720 positions: the original 1280x720 restored (4 immediates), windowed in a screen-sized popup, 16:9; free play by default (amCreditInit returns -5, defaults) |
 | `lets-go-safari` | Let's Go Safari | ringedge | works (user: 100%) | RingWide (platform AAM) kids' driving game: `GameSampR_RingWide.exe` (test menu program `GameTestR_RingWide.exe`); JVS on COM4, the board 837-14895 in "FE MODE" (`WAL_TYPEX_JVS_IDENTIFIER`, 1 player x 22 switches, 20 outputs; else error 6402); amStorage on mxstorage 40114 (else a minute's wait, error 1001); region 04 (English; 08 Chinese; keychip and board), credit record; challenge file `SDAX_Table.dat` generated; course buttons 1-4 = JVS buttons 3-6 (pad A B X Y), wheel = HANDLE R / L (buttons 9 / 10), a rotary encoder pulsed while left / right are held (`WAL_TYPEX_JVS_PULSE`); no analog channel read |
 | `lady-luck` | Lady Luck | ringedge | works (user: 100%) | RingWide (platform AAM) medal slot machine satellite (game id SBXF), `App_Release.exe` alone (game.bat's `mbcom.exe`, the network medal bank, and `AimeReader.exe` not needed); 1280x1024 (DIP DF), region 01, credit record, challenge file `Data/amFile/SBXF_Table.dat`; its boards from `Data/script/game_conf.lua` (`IOBoardComPort` 3, `TouchPanelComPort` 1, `CPBoardComPort` 5; 0 = unused, debug): the I/O board on COM3 is Medal no Gunman's protocol with its own switches (`WAL_RINGEDGE_MEDAL_IO`, `satellite.rs`: selector panel / main door closed, reset key = service, transfer; medals counted by `66 0C`, coin = 10 medals), the control panel board on COM5 (`WAL_RINGEDGE_CP_BOARD`: buttons select 1-5, start, payout through command `81`), a 3M MicroTouch EX II on COM1 (`WAL_RINGEDGE_MICROTOUCH`, `microtouch.rs`: the mouse, its left button = b8; format tablet reports streamed through the serial layer's idle callback, Y up; the game's default calibration fits). A fresh backup shows error 3001 until the reset key (service) is turned. The game saves the I/O board's last command list in backup RAM and restores it at boot, then reads the `74` handshake reply against it (its checksum as a report: error 3105 at every boot once a payout saved the list): patched to restore it empty (`WAL_PATCHES` 0x2deac). Payout (b6) pays the medals out |
+| `mushiking-battle-gacchu-guts` | Mushiking Battle - Gacchu Guts | ringedge | works (headless: attract, free play, a battle with a scanned card) | RingWide (platform AAM) beetle card battle game (game id SBWU, `mk4expRingR.exe`), the bundled loader removed. Cabinet display: two 4:3 monitors as one 1024x1536 desktop (set through the ATI driver, ERROR 1000 when refused: the mode check and the ATI gamma calls patched, `WAL_PATCHES`); the top screen above the bottom (touch) one, drawn upside down as its monitor is mounted. `WAL_D3D9_SCREENS` (`rotate_d3d9.rs`) makes the back buffer the cabinet's size and draws each screen's rectangle upright (`WAL_D3D9_SCREENS_LAYOUT`: stacked with the cabinet art bezel (the profile's default), side by side, or one screen), and maps the pointer to the screen under it (`screen_at`). Two 3M MicroTouch EX II touch panels on COM2 / COM3 (`WAL_RINGEDGE_MICROTOUCH` takes a list; with the screens each controller is touched only on its screen). The banks' placeholder files (`fs_root\BANK_*\dummy_*.bin`, missing from dumps) opened empty (`WAL_EMPTY_FILES`, `drive.rs`). Card dispenser on the JVS board (837-14895 FE MODE, 22 switches): its ready line is player 1's switch byte 2 bit 0x40 (`WAL_TYPEX_JVS_HELD=btn10`; 0x20 reads as a jam). Barcode scanner on COM1 (`mushiking.rs`): commands STX `Z4`/`C2`/`C1`/`L3` ETX each answered CR; a scan is `310444` + 8 digits + CR, the digits' 6 low nibbles reversed hold series (2 on the cards sold), edition, beetle, family, variant and a check nibble (decoded at 0x47fcc0; checked against real cards' barcodes; the card table at 0x625c28 says which exist); the 123 cards are `carddata.dat`'s `CARD_PARAMS` (beetle, family, edition, variant, English name, title, skill), chosen in a card binder over the whole window, the screens and the cabinet art (`mushiking_binder`, drawn on the composed window's swap chain: `rotate_d3d9::set_composed_overlay`, the pointer's ring over it; the `card_ui` look of the other binders: tabs all + the 6 families, the d-pad or the pointer frames a card, a touch / A / START scans it, L1 / R1 the tabs; touches and player 1's START kept from the game while open; the pictures made by a thread at start; X / F4 opens it); the touch pointer shown with the common crosshair (`WAL_CROSSHAIR`, on by default: the mouse moves the launcher's pointer, not the desktop's), drawn by the binder after itself (one overlay a payload) and placed on the screen under it (`crosshair.rs` with `WAL_D3D9_SCREENS`); no desktop cursor (`WAL_HIDE_CURSOR`); the bottom panel's touches in the panel's own frame, upside down as its monitor (the game turns them back: its touch library 0x5c1230, the panel opened turned at 0x481400, both panels' objects 0x71bb70 / 0x720698, position +0x250): a card's scan from `WindowsLoader\mushiking-cards\<barcode>.jpg` when there, else a face drawn from the game's data (its family's texture `spr_scan_gc_silhouette_<family>.dds`, DXT1; the beetles exist only as 3D models; the dump's `spr_mushiking_*.dds` are the original Mushiking's cards). Management (play counter) card reader, ERROR 6301 without it: the Toppan library linked in the game is replaced at its exports (`mushiking_mgcard.rs`: one card, 60000 plays, `sv\mgcard.bin`, renewed under 100; the game checks `BWU`/`IDN`, a non-zero counter that never grows, one play spent per game). Free play: the EEPROM credit record (`WAL_RINGEDGE_FREEPLAY_EEPROM`). Card sales after a game (the dispenser's output) not emulated |
 | `sonic-dash-extreme` | Sonic Dash Extreme | seganu | works (user: 100%); headless tests (2026-11-08): attract, coins, start, character select, play, tickets dispensed during play and at the end, back to attract, test menu and back; not user-verified | Sega Nu SX (§6.3m): AMEX board devices, keychip driver, registry values, JVS with 24 outputs and the ticket dispenser (`WAL_TYPEX_JVS_TICKETS`), portrait window in the dump's bezel |
 | `luigis-mansion-arcade` | Luigi's Mansion Arcade | seganu | user (2026-11-08): "game is working perfect" (aim, start, play); headless tests: attract, coins, service, free play from a blank backup; user (2026-11-23): stage 3 plays (its stage select door, locked in this build, opened by a game patch) | Sega Nu (§6.3m), 64-bit: the Capcom protector's game started once unpacked (`WAL_SEGANU_UNPACK`), the I/O board on COM1 (guns, coins, switches; `WAL_SEGANU_LMAIO`), free play in the game's coin settings |
 | `project-diva-arcade-future-tone` | Hatsune Miku Project DIVA Arcade Future Tone | seganu | user (2026-11-16): "game working 100%" (picture, sound, play); headless tests: startup checks, attract (3D PVs), touch, new Aime card registration, a song played to its result (level up saved), next stage | Sega Nu (§6.3m), 64-bit OpenGL: NVIDIA assembly translated (NV_gpu_program5 parameter buffer emulated), Elo touch, TN32 Aime, touch slider, ARTEMiS' title server |
@@ -10402,10 +12841,10 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `initial-d-arcade-stage-6` | Initial D Arcade Stage 6 AA | ringedge | works (user: full screen, inputs, cards, offline); force feedback not felt on a wheel | OpenGL Cg shader fix (`WAL_RINGEDGE_CG_FIX`), drive board on COM1, IC card emulated |
 | `initial-d-arcade-stage-7` | Initial D Arcade Stage 7 AAX | ringedge | works (full screen, cards, offline) | as Initial D 6: shader cache writes redirected, IC card chip emulated |
 | `initial-d-arcade-stage-8` | Initial D Arcade Stage 8 Infinity | ringedge | works (full screen, cards, offline) | as Initial D 7, zeroed heap |
-| `pleasant-goat-and-big-big-wolf-happy-happy-playground` | Pleasant Goat and Big Big Wolf Happy Happy Playground | ringedge | title, attract and coins verified; gameplay, sound, payout not verified | JVS dispenser-ready switch (`WAL_TYPEX_JVS_LAYOUT=happy-playground`), board EEPROM and keychip region 04 / model 02 |
+| `pleasant-goat-and-big-big-wolf-happy-happy-playground` | Pleasant Goat and Big Big Wolf Happy Happy Playground | ringedge | title, attract, coins, touch start and game choice verified headless; sound, payout not verified | JVS dispenser-ready switch (`WAL_TYPEX_JVS_LAYOUT=happy-playground`), board EEPROM and keychip region 04 / model 02; the cabinet's two screens composed upright and stacked (`WAL_D3D9_SCREENS`: its 1024x1536 picture, the bottom touch screen drawn upside down as its monitor is mounted); the bottom screen's MicroTouch panel alone (`WAL_RINGEDGE_MICROTOUCH=,COM3`: an empty entry for the top screen, without one), touched where the pointer is on it (the game's touch library is Gacchu Guts': the point sent in the upside-down panel's frame); the touch pointer (crosshair) on, no desktop cursor |
 | `puyo-puyo-quest-arcade` | Puyo Puyo!! Quest Arcade | ringedge | user 100% (2026-11-13, desktop); headless: coins, login, map | RingEdge 2 |
 | `transformers-shadows-rising` | Transformers: Shadows Rising | segashell | works (user: 100%), test menu (user) | Sega Amusements Shell PC (§6.3e), 2 lightguns, lever on right/middle click, free play; native 1280x720 (option: 1920x1080), vsync and 60 fps limit; test menu: the Shell's `Shell.exe` on TEST (straight into its test menu, inputs written in its memory, exit back to the game), gun calibration saved in `ShellData.ini` (read by the game) |
-| `revolt` | Re-Volt (Tsunami cabinet) | tsunami | works (user: 100%): the cabinet's shell `Tsunami\TVTSHELL.EXE` (dump `games/arcadepc/revolt`), its console then `ReVolt.exe -coinop`; coin then the gas pedal starts a race; wheel, pedals and cabinet buttons through the TsuInput object (GetJoyInfo) | wal-loader, `TsuInput` + `TsuMotion` (idle motion seat) COM objects emulated in the payload, Wine DirectDraw, Wine DirectInput with host joysticks hidden, dump's `tsunet.dll` registered in-proc + adapter-walk patched; `tvtopcon.rs`: the cabinet software (shell, console `tvtopcon.exe`, `Launch.exe`) — Re-Volt registered in `Software\Tsunami\Apps` (profile's `launch.reg`), hardware version and null motion driver (`mdi_null.dll`) set, the console's adapter walk, license and boot waits patched, its programs started through `wal-loader`, its display mode changes kept to the operator console and undone (a 16-bit desktop hid the car bodies), the shell's reboot ending it; a dump whose `.windowsloader` is `ReVolt.exe` runs `-launchGame` (profile `args`) — see docs/REVOLT-DEBUG.md |
+| `revolt` | Re-Volt (Tsunami cabinet) | tsunami | works (user: 100%): the cabinet's shell `Tsunami\TVTSHELL.EXE` (dump `games/arcadepc/revolt`), its console then `ReVolt.exe -coinop`; coin then the gas pedal starts a race; wheel, pedals and cabinet buttons through the TsuInput object (GetJoyInfo) | wal-loader, `TsuInput` + `TsuMotion` (idle motion seat) COM objects emulated in the payload, Wine DirectDraw, Wine DirectInput with host joysticks hidden, dump's `tsunet.dll` registered in-proc + adapter-walk patched; `tvtopcon.rs`: the cabinet software (shell, console `tvtopcon.exe`, `Launch.exe`) — Re-Volt registered in `Software\Tsunami\Apps` (profile's `launch.reg`), hardware version and null motion driver (`mdi_null.dll`) set, the console's adapter walk, license and boot waits patched, its programs started through `wal-loader`, its display mode changes kept to the operator console and undone (a 16-bit desktop hid the car bodies), the shell's reboot ending it; a dump whose `.windowsloader` is `ReVolt.exe` runs `-launchGame` (profile `args`) |
 | `storm-racer-g` | Storm Racer G | wahlap | works (user: 100%) | cabinet link across PCs (§6.8); `bin/racing.exe` (debug build), `usb_io.dll` replaced (wheel, gas, brake, coin switch, boost; start = its own Enter key, real keyboard and XInput hidden), force feedback (centering spring by speed, off-road vibration), WMV9 movies (`WMV9VCM.dll` in `bin/`, Wine AVIStreamRead fix), asserts answered, missing checkpoint billboards skipped, full screen |
 | `storm-rider` | Storm Rider | wahlap | works (user: 100%) | cabinet link across PCs (§6.8); `all_test/game/Gold/motobike.exe` (unprotected build), `motobikeio.dll` replaced (handlebar, throttle, brake, boost, menu buttons, coin counter, board memory in `assets/motobikeio.mem`, uncalibrated channels full range), dongle class answered, start = its own Enter key (real keyboard and XInput hidden), WMV9 movies, full screen |
 | `ford-racing-full-blown` | Ford Racing Full Blown | europar | works (user: 100%); cabinet link across PCs | `FordRacing/fordracing.exe`, `inpout32.dll` replaced: Happ UGCI HID board (wheel, pedals, shift up/down, start, view), the GameShell's credits (coins, free play option), parallel port force feedback, 1024x768 (option); cabinet link across PCs (§6.8); test menu (the GameShell's) not yet |
@@ -10416,6 +12855,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `daytona-championship-usa-new-season-edition` | Daytona Championship USA New Season Edition | europar | works (user: 100%); the manual gearbox not engaged (the race in automatic); cabinet link across PCs | cabinet link across PCs (§6.8); `Sega/Daytona/Daytona.exe`, as the first edition; the shell's cabinet SKU (else NETWORK DISCOVERY) |
 | `men-in-black` | Men In Black | europar | works (headless test: attract, coins and free play, both players, guns aimed and shooting; user played on the desktop) | `MIB.exe` (Unity 2020 Mono, 64-bit), wal-loader64: Unity's input functions answered with the guns, the shell over TCP 18888 (credits, free play, security answers), `ShellData` settings from the profile, no lamp board |
 | `mission-impossible-arcade` | Mission: Impossible Arcade | europar | works (user: 100%; headless test: attract, coins and free play, both players, guns aimed, both triggers shooting in a mission, mission 3 and a later stage chosen) | `Sega/MissionImpossible/MissionImpossible.exe` (Unity 2018.4 Mono, 64-bit), wal-loader64: Unity's joystick keys and axes answered with the guns (two triggers each), the shell over TCP 18888 ("MIG": credits, free play, security answers), `ShellData.ini` from the profile, every mission and stage selectable (option), Sinden cameras hidden from the lobby photo |
+| `drone-racing-genesis` | Drone Racing Genesis | europar | works (headless test: attract, free play, a quick race with stick, throttle, boost and view, the test mode's menus and I/O test) | `DroneRacing/DroneRacing.exe` (Unity IL2CPP, 64-bit), wal-loader64: Unity's input functions answered as the cabinet's board (stick, throttle lever, buttons), the shell over TCP 18888 ("DRN": credits, free play, security answers), `ShellData.ini` from the profile, TEST opens the game's test mode, gamepad rumble from the race's sound effects (impacts, boosts, water) |
 | `nobiteke-byon-byon` | Nobiteke! Byon Byon Daisakusen | konami | works (user: 100%) | `bin/byy.exe ..\ ..\` (§6.3h), `libacio.dll` replaced: HBHI board (switches, coins, two positional guns scaled onto the default calibration, security plugs), ICCA card reader, cabinet IP setup answered, e-Amusement offline (local mode), picture at the screen resolution in a borderless window |
 | `gashaaaan` | Gashaaaan | konami | works (user: 100%; headless test) | `bin/ballshooting.exe` (§6.3h), `iob.dll` replaced: I/O board (buttons, coins, ball supply, plugs), ballio's camera board answered (ball hits from the guns), the two overlapping screens shown as one picture, E:/F: save drives, OpenGL crosshairs |
 | `gashaaaan-refill` | Gashaaaan Refill! | konami | works (user: 100%) | `IG2/exec_root/gasya.exe` (§6.3h), `libbms.dll` replaced: BM-System (credits, e-Amusement offline), ig2ACLib's boards without hardware and its inputs answered (buttons, coins, ball hits from the guns), two screens in one window, E:/F: save drives, crosshairs |
@@ -10430,6 +12870,9 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `hello-popn-music` | Hello! Pop'n Music | konami | works (user: 100%), e-Amusement cards for both players (loader's server) | `PMU/popn.dll` run by `wal-avs-boot.exe` (§6.3h, 30 MB heaps); `libacio.dll` replaced: HBHI board (2 players: OK, red, blue, yellow, green), a card reader per player (PIN typed); kbt.dll answered; DirectInput joystick config refused; e-AMUSEMENT option set with the server (`game` module as Asphyxia's plugin) |
 | `metal-gear-arcade` | Metal Gear Arcade | konami | works (user: 100%), gun, e-Amusement cards (loader's server), test menu | `game/launch.dll` run by `wal-avs-boot.exe` (§6.3h); `libacio.dll` replaced: I36G cabinet and gun boards, gun aim (COM1), card reader; fake e-Amusement server (cards: touch, PIN typed by the reader; player data), or offline (boot error taken as non-fatal); free play set in the dump; 3D (line-interleaved) still on by default, START toggles |
 | `steel-chronicle-victroopers` | Steel Chronicle Victroopers | konami | works (user: 100%), two flight sticks, touch screen (mouse or gun), e-Amusement cards (loader's server) | `arkkgg.dll` run by `wal-avs-boot.exe` (§6.3h, AVS2 2.16.7), `gamekgg.dll` the game; `libacio.dll` replaced: HBHI board (two flight sticks), card reader; touch screen (TwTouchDriver), LCD (COM1), TTC fonts split per face for Wine's GDI+, Japanese locale, settings marked calibrated, fake e-Amusement server (`WAL_KONAMI_EASRV`) |
+| `monster-retsuden-oreca-battle` | Monster Retsuden Oreca Battle | konami | headless (2026-12-23): boot online, free play, battles, cards printed, card binder (printed cards and new monster cards scanned) | `modules/arkkep.dll` run by `wal-avs-boot.exe` (§6.3h, AVS2 2.16.7), `game.dll` the game; P4IO (lever, two buttons), card printer (CPUSBXPKM.dll), the camera's QR decoder fed by the card binder (monster art from the game's IFS archives), free play through the PLAY FEE, nvram defaults copied through AVS, fake e-Amusement server; `-mifs` (the monster model archives); native Windows on DXVK (`windows_dxvk`: Windows' own Direct3D 9 on NVIDIA drew no skill effects nor damage numbers, issue #31) |
+| `otoca-d-or` | Otoca D'or | konami | headless (2026-12-24): boot online, free play, doll cards scanned, rhythm battles, dress-up, cards printed, card binder (rival cards too) | `contents/modules/arkkep.dll` run by `wal-avs-boot.exe` (AVS2 2.17), `game.dll` the game (the payload starts on the copy whose `gameMain` runs); P4IO (`p4io.dll`), card printer (CPUSBXPKM.dll, printer type 0x870), a fake camera and the QR decoder fed by the binder (doll cards made by the payload), ESS key checks passed, coin.xml free play, the `game` module in the fake e-Amusement server (`easrv/ncg.rs`) |
+| `silent-scope-bone-eater-native` | Silent Scope: Bone Eater | konami | works (user OK; story and Score Attack), gun or mouse, scope held; e-Amusement card | `game/modules/arkndd.dll` run by `wal-avs-boot64.exe` (§6.3h, AVS2 2.16.3), `libacio.dll` replaced: BMPU (gun, switches) and NDDB (recoil) boards, projector on COM2; one screen of any size: portrait layers fitted, scope composed on the aim |
 | `silent-scope-bone-eater` | Silent Scope: Bone Eater (Widescreen Edition) | konami | works (user: 100%), gun or mouse, scope tap / hold | the edition's `game/BoneEater.exe` (§6.3h, a spice2x runtime: one 16:9 picture), the payload as its `dxva2.dll`: `../user` prepared (NVRAM mounts, full range gun calibration, free play), keys / gun (cursor) / scope key messages from the virtual sticks, real keyboard, mouse buttons and pads hidden, TTC fonts split per face |
 | `road-fighters-3d` | Road Fighters 3D | konami | works (headless tests: attract, race, test menu) | `jgt.dll` run by `wal-avs-boot.exe` (§6.3h): AVS and e-Amusement booted from `prop/`, the cabinet's `kbt.dll`/`kld.dll` loaded; `libacio.dll` replaced: HBHI board (switches, H-pattern lever with a sequential gear, coins, security plug), card reader (workflow API); `libacioEx.dll` loads the payload: HGTH board (wheel and pedals, motor torque as force feedback); C: the only drive, wined3d |
 | `contra-evolution` | Contra: Evolution | konami | works (user: 100%) | `AMContra.exe` (§6.3h), `libacio.dll` replaced (its MSVC-named imports, never called): controls on a fake DirectInput keyboard from the virtual sticks (the game's key table), coins from the COM1 control panel, clock reported set, GB2312 text (code page 936) |
@@ -10482,6 +12925,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `hot-wheels-kings-of-the-road` | Hot Wheels: Kings of the Road | adrenaline | works (user: 100%; headless 2026-11-02), 4 of 6 seats | Adrenaline's six-seat driving game (Unity 2018.3, 64-bit, §6.3k): the payload (`xinput1_3.dll`) emulates its three Kaboom Adrio Hot Wheels boards (wheels, pedals, coins, callbacks from a Mono-attached thread) and Matrix dongle; Wine's `winhttp` (no third-party patch) |
 | `need-for-speed-heat-takedown` | Need for Speed Heat Takedown | adrenaline | user 100% (2026-11-03), 1 wheel, force feedback, render scale | Sarbakan's driving game (Unity 2021.2, Mono, 64-bit, §6.3k): the payload (`xinput1_3.dll`) emulates its steering board on COM3 (Mono's `SerialPort`: the port listed in the registry, the wheel, pedals, nitro, keypad, coins; the car info played as force feedback) and Matrix dongle; its seat shaker output (Wwise `SystemButt`, the race-long rumble on the speakers) not added unless `WAL_NFS_BUTTKICKER=1`; its sound +`WAL_NFS_GAIN` dB (18: Wwise `SetOutputVolume` on its outputs, the mix made for the cabinet's amplifier with the Master bus at -24.8 dB) and the operator volumes (`MenuOp_GameVol` / `MenuOp_AttractVol`) at their top step; Wine's `winhttp` (no third-party patch) |
 | `hot-wheels-victory-lap` | Hot Wheels: Victory Lap | adrenaline | user 100% (2026-11-04), 1 wheel, force feedback | Sarbakan's driving game (Unity 6 IL2CPP, 64-bit, §6.3k): NFS Heat Takedown's steering board on COM3 through the game's `RS_232_DLL.dll` (the payload's), Matrix dongle, webcam pictures off; Wine's `winhttp` (no third-party patch) |
+| `disney-speedstorm-arcade` | Disney Speedstorm Arcade | adrenaline | user 100% (2026-12-25), 1 wheel, force feedback | Sarbakan's driving game (Unity 6 IL2CPP, 64-bit, §6.3k): Victory Lap's steering board, the other boards and the Matrix dongle switched off in the game's code, Rewired's actions from the virtual stick; card binder (racer suits), all suits unlocked (option), the cup previews as attract video; one `GameAssembly.dll` build; `level93` (results) repaired in the dump |
 | `infinity-blade-fx` | Infinity Blade FX | adrenaline | works (user: 100%; headless 2026-11-03: coins, start, fight, gun swipes, shield, dodges), 1 player | Adrenaline's touch screen sword game (Unreal Engine 3, 32-bit, §6.3k): the payload (`xinput1_3.dll`, imported by the game) hooks its PQ Labs client and Matrix dongle imports, answers its built-in Kaboom board on the serial port; gun swipe gain option; engine ini without joysticks, Direct3D 9 |
 | `fruit-ninja-fx` | Fruit Ninja FX | adrenaline | user 100% (2026-11-05), gun slices, decrypted executable | Fruit Ninja FX 2's hardware path (§6.3k) on the dump's `FruitNinja.decrypted.exe` (the Matrix envelope removed, FRUIT-NINJA-FX-DECRYPTION.md): PQ Labs client and built-in Kaboom board; no dongle or figurine portal imports |
 | `fruit-ninja-fx2` | Fruit Ninja FX 2 | adrenaline | user 100% (2026-11-04), gun slices | Halfbrick's touch screen game (native, 32-bit, §6.3k): Infinity Blade FX's PQ Labs client, Matrix ordinals and built-in Kaboom board (version command 24); each gun pull draws a slice (`WAL_GUN_SLICE` option); figurine portal without a reader; heap slack for its scaler; ReShade hidden |
@@ -10492,14 +12936,19 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `disney-crossy-road` | Disney Crossy Road | adrenaline | user 100% (2026-11-03), 2 buttons, portrait (64-bit, wal-loader64), stretched bezel | as Crossy Road |
 | `shooty-skies` | Shooty Skies | adrenaline | user 100% (2026-11-03), 2 joysticks (the game's keys) + buttons, portrait (64-bit), stretched bezel | as Crossy Road, stick keys |
 | `flappy-tickets` | Flappy Tickets | adrenaline | user 100% (2026-11-03), 2 buttons, portrait, stretched bezel | as Crossy Road |
+| `crazy-tower` | Crazy Tower | adrenaline | user OK (2026-12-21), views upright; headless: attract, free play, coins, 4 players' buttons, operator menu | Unity 2022.3 rebuild: four-feeder board polled, 32-bit library names stood in (`LoadLibraryExW`), free play |
+| `snaky-tickets` | Snaky Tickets | adrenaline | headless (2026-12-21): attract, free play, coins, both players steering, operator menu | Unity 5.2, 32-bit, packed exe (decrypts Assembly-CSharp.dll at load), as Shooty Skies (stick keys) + free play from the two-feeder board's main-thread calls (`WAL_ADRIO2_FREEPLAY`) |
 | `mech-dinosaur` | Mech Dinosaur | arcadepc | user 100% (2026-10-26, all maps open), 4 guns | JxSoftWare's "RobotDragon" (Unity 2017.2, 64-bit, §6.3i): rebuilt dump; the payload emulates the JX COM1 board (`jxboard.rs`) |
 | `wisdom-zombies` | Wisdom Zombies | arcadepc | user 100% (2026-10-26, all maps open), 4 water guns | JxSoftWare's "ShotZembies" (§6.3i): same board as Mech Dinosaur, up/down swapped |
 | `top-gun-2` | Top Gun 2 | arcadepc | works (headless tests 2026-11-04: coins, start, aim and shots scoring, operator menu; user: display, crosshairs; 2026-11-05 user: levels full screen in landscape; 2026-11-22: aim at any screen size), 2 camera guns, landscape option | JXCompany's "ShotRedLight" (Unity 2017.2, 64-bit, §6.3i): rebuilt dump without BepInEx/ReShade (`TopGun2.exe`); the payload emulates the JX COM1 board (`jxboard.rs`, `jxcamera`), the SoftKey HID dongle and the camera tracker's positions; landscape by default (levels full screen, not stretched; menus, attract and loading in the bezel), portrait 1080x1920 fitted as an option, crosshair |
 | `galaxian-3` | Galaxian 3 | arcadepc | user 100% (2026-11-09), 4 guns (of the cabinet's 6) | Namco's Theater 6 LaserDisc game in the dump's patched MAME (`mame.exe gal3`, H.264 laserdiscs, §6.3i): the payload is MAME's raw input devices (a keyboard and one absolute mouse per player, `mame.rs`), `ctrlr\wal.cfg` maps them; startup popups patched out; ReShade off by default; stretch option (`keepaspect`) |
+| `michael-jackson-scramble-training` | Michael Jackson's Scramble Training | arcadepc | headless OK (2026-12-06), 4 seats (of the ride's 8) | Sega AS-1 ride in the dump's MAME build (`mame.exe as1c`, laserdisc CHD): board `mame` (§ above), `ctrlr\wal.cfg` maps seats by port tag (fire, landing mats, start), `wal.lua` fastens the seatbelts, startup popups patched out, Game Screen view, OpenGL renderer |
+| `ps-attack` | P's Attack | arcadepc | headless tests (2026-12-11), 2 guns | Uniana's gun game in the dump's MAME build (`mame.exe psattack`): board `mame` (§ above), `ctrlr\wal.cfg` maps the guns (out-of-screen trigger = the trigger off the screen), `wal.lua` writes free play in the EEPROM, MAME's crosshairs from the common option, the dump's ini hidden |
 | `burning-striker` | Burning Striker | arcadepc | user 100% (2026-11-09), 2 players (stick, 3 buttons) | Eolith's football game (DirectDraw / D3D7, 32-bit, §6.3i): COM1 board and DIP switches emulated (free play option), the protection's 3ddata.pak key from the dump's `eolith.key`; intro movie needs GE patches 0116/0117 (qasf DMO wrapper); focus loss no longer minimizes (wined3d behind d7vk) |
 | `come-on-baby` | Come on Baby! | arcadepc | user 100% (2026-11-14), 2 players (stick, 2 buttons, start) | ExtraLine's party game (Glide 2, 32-bit, §6.3i): the parallel port board's reader replaced (sticks, buttons, operator keys), the menu's service select given its own edge detection, free play option over `eep.rom`'s coins, the C: serial check patched; the frame timer's mixed clocks made one (`GetTickCount` is `timeGetTime`: the title was never drawn); the dump's dgVoodoo 2.53 in its own window, its packed `SetWindowPos` kept on the centered 4:3, black bezel |
 | `come-on-baby-2` | Come On Baby! 2 Winter Championship | arcadepc | user 100% (2026-11-09), 2 players (stick, 2 buttons, start) | The sequel (DirectDraw / Direct3D 7 on d7vk, §6.3i): `comeonbaby.rs`'s second build (the parallel port reader, free play over `eep.rom`), the lamps' `out` writers and the C: serial check patched, the attract movie's `IDirectDrawVideo` setup skipped (the MPEG plays), the Korean operator menu in code page 949 |
 | `robin-hood` | Robin Hood | arcadepc | user 100% (2026-11-09), 1 gun | ICE's ticket redemption crossbow game (Direct3D 9, 32-bit, §6.3i): the serial board emulated (switches, coins, tickets paid at once), the crossbow's DirectInput joystick X from the gun's X position, the linked HASP HL API patched, free play option over `coinfree`, the dump's root as working directory |
+| `shell-game` | The Price is Right Shell Game | arcadepc | user 100% (2026-12-02), 1 player (3 buttons) | ICE's ticket redemption shell game (Direct3D 9, 32-bit, §6.3i): the Robin Hood engine; the serial board emulated (buttons, coins, tickets paid at once), the linked HASP HL API patched, `HIDENABLE` forced on, free play option over `coinfree`; dgVoodoo 2.79.3 (DXVK's Direct3D 9 faults the GPU) |
 | `akuma-mortis-immortal` | Akuma Mortis Immortal | arcadepc | user 100% (2026-11-09), 2 guns | Lightgun game (Direct3D 9, 32-bit, §6.3i): the parallel port gun board emulated (`inpout32`'s `Inp32` / `Out32`: aim, triggers, switches, a gun sample per shot), the Dinkey dongle's checks patched, free play option, crosshairs, the dump's bezel |
 | `dcop` | DCOP | arcadepc | user 100% (2026-11-09), 1 gun | Klockworks' live-action police shooter (Unity 2020.3, 64-bit, §6.3i): the game plays with the mouse (left shoots, right reloads, any key starts / continues: free play by design), played by the gun (`dcop.rs`: `post_mouse`, `GetCursorPos`); the dump's DemulShooter plugin kept (Uduino serial off, NVRAM saves, pause menu on 0), told to hide the game's cursor; common crosshair, 16:9 borderless window (other screens: a 1920x1080 desktop, fitted or stretched with KEEP ASPECT RATIO off) |
 | `ballistics` | Ballistics | arcadepc | user 100% (2026-11-09), 1 player (steering, throttle, buttons) | Grin's tube racer, arcade version (Direct3D 8 through dgVoodoo on DXVK, §6.3i): the cabinet's HAPP UGCI GameFrame as the common fake DirectInput joystick (by name, X steering, Y throttle, buttons by name) next to a DirectInput keyboard, coins as the coin program's `COINDROP` window messages, free play as the game's price 0, no hourly restart, the display settings dialog accepted, the D-Box seat's library not loaded, dgVoodoo's 4:3 picture, black sides |
@@ -10517,7 +12966,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `mad-bullets` | Mad Bullets | arcadepc | user 100% (2026-11-10), 1 gun | Ironbird's PC shooting game (OpenGL, 32-bit, §6.3i): the gun plays its mouse (window messages), the crosshair drawn by the payload over its picture (the game's cursor hidden), OpenAL from winetricks, reload = a click on the bullet belt (b2 or a shot off the screen), Escape on start |
 | `pull-the-trigger` | Pull The Trigger | arcadepc | user 100% (2026-11-10), 1 gun | Digital Silkroad's shooter (OpenGL, 32-bit, §6.3i): the dump's decrypted `PTW-BootTest.exe` + community `PttBootTest.dll` (MP4 videos, FREEPLAY), the gun plays its mouse and keys (COM2 board absent), free play = price 0, the library's window on the screen's 4:3 with the dump's bezel (unmanaged), crosshair, native DirectMusic |
 | `the-house-of-the-dead-3` | The House of the Dead 3 | arcadepc | user 100% (2026-11-10), 2 guns | SEGA's PC release (Direct3D 8, 32-bit, §6.3i) with the community ArcadeMod 7.0, whose patches the payload applies itself (its sprites read from the dump's .NET launcher); the guns written into the game's input blocks (DemulShooter's), start / coin as its window keys, saves beside the executable, the 4:3 picture windowed on the screen |
-| `the-house-of-the-dead-remake` | The House of the Dead: Remake | arcadepc | user 100% (2026-11-10), 2 guns | MegaPixel's PC remake (Unity 2020.3 HDRP, Mono, 64-bit, §6.3i, board `hotdr`) with the community arcade plugin (BepInEx): the guns written into the plugin's DemulShooter shared memory, start / coin as its Unity keys (the trigger is start too, right button reload), its ini set at start (free play, crosshairs, difficulty, lives, credits, language), 1280x720 picture (an iGPU's reset at 1920x1080) |
+| `the-house-of-the-dead-remake` | The House of the Dead: Remake | arcadepc | user 100% (2026-11-10), 2 guns | MegaPixel's PC remake (Unity 2020.3 HDRP, Mono, 64-bit, §6.3i, board `hotdr`) unmodified, made an arcade game by our C# arcade mode (`tools/hotdr-arcade`, loaded into its Mono by the payload, native prefix / postfix hooks): attract, credits, free play, joins, continues, guns from the payload's block, outputs; start / coin as Unity keys (the trigger is start too, right button reload), 1280x720 picture (an iGPU's reset at 1920x1080) |
 | `plants-vs-zombies-the-last-stand` | Plants vs. Zombies: The Last Stand | arcadepc | user 100% (2026-11-10), 1 gun | Hollywood Gaming's redemption game (Shell Direct3D 9 + Unity 4.3, 32-bit, §6.3i, board `pvz`): the Shell patched as the community did, the game started with the payload, the gun plays its mouse (no BepInEx plugin), the Shell's START button and coin meter from the sticks (the trigger is start too), portrait 1080x1920 fitted with the dump's bezel |
 | `savage-quest` | Savage Quest | arcadepc | user 100% (2026-11-10), 1 player | Immersia's DOS game (DOS4GW, Glide, §6.3i, board `savagequest`) in the community `winsavage.exe` loader with the dump's dgVoodoo: the payload is its XInput pad (stick axes swapped, bite, roar, run, start), the real keyboard filtered; free play from the dump's settings, no coins / operator menu (Gandalf serial board not emulated) |
 | `pop-moto` | Pop Moto | arcadepc | user 100% (2026-11-10), 1 player (handlebar, throttle, item) | Tecway's motorbike racing game (3D GameStudio, Direct3D 9, 32-bit, §6.3i): the payload is its `USB_board.dll` (handlebar, throttle lever, keys, coins) and patches the engine's scripts as the community library, no server, free play as the game's free mode |
@@ -10530,6 +12979,8 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `monsterous` | Monsterous | arcadepc | user 100% (2026-11-12), 1 player | Game Concepts' coin pusher screen game (SDL 1.2, 32-bit, §6.3i, board `monsterous`): the game's own desktop mode (its board simulated), the payload aims at its ten targets with the stick (a ring drawn), fires them (its digit keys), the gun or mouse aims (a cross, the Sinden frame), the bonus maze, the volumes, the coins, free play, the operator menu's switches; its 1280x768 picture stretched to the window |
 | `rerave` | ReRave | arcadepc | user 100% (2026-11-12), 1 touch (player 1 alone) | Step Revolution's touch screen rhythm game (Unity 3.5, 32-bit, §6.3i): the payload is the cabinet's RaveSvc service (coins, settings), replaces the SenseLock dongle checks, plays the touch with a touch screen, the gun or the mouse, free play as the game's Event Mode, a 1920x1080 desktop stretched |
 | `deathsmiles-ii` | Deathsmiles II | arcadepc | user 100% (2026-11-12), 2 players | Cave's shooting game (Direct3D 9, 32-bit, 640x480, §6.3i, board `cave`): the payload emulates the COM3 I/O board (4-byte messages on change: sticks, 3 buttons, start, service, test, coins), clears the file loader's allocation (a boot divide by zero), free play as the SYSTEM menu's COIN MODE |
+| `dino-king-battle` | Dino King Battle - King of Jurassic | arcadepc | user 100% (2026-12-02), 2 players | Netdol's Korean card battle game (Direct3D 8, 32-bit, 640x480, §6.3i, board `dinoking`): the payload emulates the COM1 board (buttons, coin, card dispenser), the camera card reader replaced by card binders drawn over the game (the game's developer scan keys), free play as the game's Event mode |
+| `frost-island` | Frost Island | arcadepc | headless tests (2026-12-11), 2 players | UNIS's Virtools water gun game (§6.3i, board `frostisland`): the dump's missing player and root composition replaced by the loader's Virtools player (`wal-virtools.exe`) and a boot script; the payload stands in for the I/O board (both guns' potentiometers, the start / middle / menu buttons as messages, coins as keys, free play, outputs); the PC repack removed |
 | `omatsuri-yasan-kingyo-sukui` | Omatsuri Yasan Kingyo Sukui | arcadepc | user 100% (2026-11-15), 1 player | Cave's goldfish scooping touch game (Direct3D 9, 32-bit, 1024x768, §6.3i, board `omatsuri`): the payload emulates the COM3 I/O board (coins, service, test), plays the touch screen (cursor + DirectInput mouse button events), passes the machine check (`common.log`), native `d3dx9_36` (mesh crash), free play as credits kept at 1 |
 | `omatsuri-yasan-ganso-takoyaki` | Omatsuri Yasan Ganso Takoyaki | arcadepc | user 100% (2026-11-15), 1 player | Cave's takoyaki cooking touch game (Direct3D 9, 32-bit, 1024x768, §6.3i, board `omatsuri`): as Kingyo Sukui, plus the prize dispenser's answer |
 | `quake-arcade-tournament-edition` | Quake: Arcade Tournament Edition | arcadepc | user 100% (2026-11-15), 1 player | Lazer-Tron / LBE Systems' GLQuake cabinet (OpenGL 640x480, 32-bit, §6.3i, board `quakearcade`): its GCI board off (`-nogci`), the payload posts its arcade keys (`AUX1`..`AUX32` through the scan code table) and the mouse look, shows and fits the attract movies' window, `-basedir .` (a map path overflow), free play as the operator's free time, the mouse as the trackball (pedal axes) |
@@ -10538,6 +12989,7 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `house-of-the-dead-overkill` | The House of the Dead: Overkill | arcadepc | user 100% (2026-11-10), 2 guns | The Typing of the Dead: Overkill's Steam build (BlitzTech, Direct3D 9, 32-bit, §6.3i, board `hotdo`), with gbe_fork's `steam_api.dll` and `steam_settings\` (the game's interface versions): Overkill's menu opened at start (the Typing of the Dead's menu clicked behind a black screen); player 1's gun is the mouse (`GetCursorPos`, DirectInput's system mouse and keyboard); player 2 is a fake online player inside the same game (`hotdo_peer.rs`: Multi Player, Search for online player, Ready), the host running its score, health, reload and weapons; d-pad weapon switch, gun shop cash kept, every level and game mode unlocked (Director's Cut) |
 | `left-4-dead-survivors` | Left 4 Dead: Survivors | nesica | user 100% (2026-11-16), NESiCA card (new player, CPU play), mouse and pad | Type X3 Source engine (§6.2): `bin\inputsystem.dll` loads the payload; Type X3 reader security and commands, FastIO hub/universal board registers, HID mouse and winmm grip emulated, the gun's mouse from the sticks or the mouse (menus point and click), `+arcade_NESiCA_Accept 1`, getCardInfo record for a new card, lobby server answered with no rooms |
 | `groove-coaster-2` | Groove Coaster 2: Heavenly Festival | nesica | user 100% (2026-11-16), boosters, NESiCA card (registration, saves), free play | Type X3 portrait rhythm game (§6.2): windowed 9:16 with black bezel, GetAdaptersInfo MAC for the LAN link, update downloader answered (NESYS thread deadlock under Wine), Type X3 reader with C:\TypeXZEROTemp.dat, the boosters on FastIO, free play patch, Groove Coaster card server (registration, player, song records, settings) |
+| `groove-coaster-ex` | Groove Coaster EX | nesica | works (headless tests 2026-12-22, Linux and Windows: attract, coin, guest play, NESiCA card read -> registration and name entry), boosters, reader on COM1, portrait; saves across cards not tested; no free play | Type X Zero portrait rhythm game (§6.2 "Groove Coaster EX"): the Groove Coaster 2 integration, its reader on COM1 with the game's own security LCG (`WAL_NESICA_RFID_LCG` 22AD:198F) |
 | `puzzle-and-dragons-battle-tournament` | Puzzle & Dragons Battle Tournament | nesica | works (user: 100%); headless (2026-11-23): NESiCA play (registration, saves, returning card), story battles, gacha, free play, test menu; user: free play, red dot | Type X3 touch puzzle game (§6.2): Windows touches (`wmtouch.rs`: digitizer, WM_TOUCH from the mouse / gun / touchpad), SELECT on FastIO 0x08, coin counters, Type X3 reader, free play byte of the play settings kept on; NESYS HTTPS requests (0x26 / 0x27) to its title server (`puzzledragons_server.rs`), NESiCA registration and JSON card saves, Alive.txt answer |
 | `gunslinger-stratos-2` | Gunslinger Stratos 2 | nesica | user 100% (2026-11-17), G devices, two lightguns, free play, intro and attract movies; NESiCA play unavailable (no game server) | Type X3 64-bit twin-gun game (§6.2): x86_64 iDmacDrv64.dll, the two 2D sensor boards on COM1/COM3 (aim, triggers), levers and buttons on FastIO, two lightguns, reader bus reset fix, time mode kept off for free play, movies through GE quartz/msrle32 fixes (0123-0125) |
 | `gunslinger-stratos-3` | Gunslinger Stratos 3 | nesica | works (headless tests: first boot G device setup, test menu, attract with its movies, free play, guest play into a mission); NESiCA play and voice chat unavailable (no game servers) | Gunslinger Stratos 2's cabinet (§6.2): the same G devices and FastIO, the headset amplifier on COM4 emulated, the sound engine's "スピーカー" device name match patched (sound device error 10000008), the voice chat HUD skipped (no server: red box), free play in its settings object (+0x100) |
@@ -10558,11 +13010,174 @@ Games status, one row per game id (`<gameid>.windowsloader` in the dump; scripte
 | `border-break-scramble` | Border Break Scramble | ringedge2 | user (2026-11-15): "working 100% excluding online mode" | RingEdge 2 NRS engine (§6.3d), SBVA 4.5.0, OpenGL: its NV_gpu_program4 shaders translated, JVS left grip and move stick, raw input aim mouse listed, the mouse or stick as touch pointer (red dot), free play, the extended image's markers |
 | `shining-force-cross-raid` | Shining Force Cross Raid | ringedge | works (user: 100%); headless tests (2026-11-19): IC card in files, free play tickets, a scenario quest to its end (card saved), input test; user: works on the desktop (2026-11-19) | RingEdge (§6.3d), SBVB 1.05, Project DIVA Arcade's engine (OpenGL, NVIDIA programs translated): its title server (`sfcserver.rs`, binary structures zlib packed, the card's data handed back), the development IC card in files (card input = its Delete key, a blank card created), CTR-251500 touch panel and pointer, JVS stick and buttons, ALL.Net and billing, free play, open all day |
 | `shining-force-cross-elysion` | Shining Force Cross Elysion | ringedge | works (user: 100%); headless tests (2026-11-19): IC card in files, free play GP, a scenario quest to its end (card saved); user: works on the desktop (2026-11-19) | Raid's profile and title server (§6.3d), Ver.C 2.06: its own protocol (22 commands), card format and addresses |
+| `shining-force-cross-exlesia` | Shining Force Cross Exlesia | ringedge2 | user tested on the desktop (2026-12-06); headless tests (2026-12-06): boot, title server, billing, free play, new IC card, character creation, GP, scenario quest to its end, card written at the session's end; lit objects unlit (texture color) | Elysion's profile and title server (§6.3d), SBVB 3.01 (2013): its own protocol (23 commands, `guild_info`), card format and addresses; lit objects drawn with their texture color |
+| `shining-force-cross-exlesia-zenith` | Shining Force Cross Exlesia Zenith Ver. 2.0 | ringedge2 | headless tests (2026-12-08): boot, title server (all init requests), billing, free play, new IC card, character creation (card written), GP, scenario mode, quest started; lit objects unlit (texture color) | Exlesia's profile and title server (§6.3d), Ver.D bugfix01 SBVB 3.10 (2015): its own protocol (24 commands, `scratch_farm_conf`), card format and addresses |
 | `shining-force-cross` | Shining Force Cross | ringedge | headless tests (2026-11-25): boot, free play, new IC card registered, card read and written at a game's start, scenario quest to its end; open: ERROR 8103 after a game's end (ALPB's end credit never finalized), no save at the end | Raid's profile and title server (§6.3d), SBRT 1.03 (2009): its own protocol (12 commands, not packed), card format (`0x7212BC`, the game's own blank card) and addresses, keychip play limit upload |
 | `maimai-green` | maimai GreeN | ringedge | headless tests (2026-11-20): offline, guest play, test menu; user test pending | Chinese edition SBYC 1.01.00, `maimai_dump_.exe` (unpacked), amLib in the game: system, JVS, touch sensors (COM3) and LED boards emulated in the game's process (`WAL_RINGEDGE_MAIMAI`), the two portrait screens side by side (2160x1920) |
 | `maimai-finale` | maimai FiNALE | ringedge | user: perfect (2026-11-22, desktop); online (ARTEMiS), both players' Aime cards | SDEY 1.99B, `maimai_dump_.exe` (unpacked), as `maimai-green` plus the touch controller streaming from the start, player 2's Aime reader on COM2 (`WAL_AIME_READER_2P`), the card touched after the entry button |
 | `kancolle-arcade` | KanColle Arcade | seganu | user 100% (2026-11-15): guest and Aime card play | Sega Nu (§6.3m), SDBZ 7.40, 64-bit: NVIDIA-only OpenGL translated (`WAL_NVGL`: unified memory, command lists, bindless), WGL_NV_DX_interop for its movies, ALL.Net, billing, ICF, AimeDB, Aime COM10, 3M touch COM1, its title server (admirals, sorties, drops, progress per Aime card) |
 | `crossbeats-rev` | crossbeats REV. | alls | user 100% (2026-11-16, desktop): mouse with the red dot, touchpad multi-touch | SUNRiSE's predecessor (§6.3l, `WAL_ALLS_BOARD=cxb`), SDCA: options read up to the executable's last folder, the game server answering requests up to version 10102 (ARTEMiS' REV. tables, songs and events the options hold, REV.'s saves), touches in its 1920x1080 layout (`WAL_CXB_TOUCH`) |
+| `abc` | After Burner Climax | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | flight game; no image on the roms share yet |
+| `abc-rev-a` | After Burner Climax Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | flight game; no image on the roms share yet |
+| `abc-rev-b` | After Burner Climax Rev B | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | flight game; no image on the roms share yet |
+| `abc-sdx` | After Burner Climax SDX | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | flight game; no image on the roms share yet |
+| `abc-sdx-rev-a` | After Burner Climax SDX Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | flight game; no image on the roms share yet |
+| `abc-se` | After Burner Climax SE | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | flight game; no image on the roms share yet |
+| `abc-se-rev-a` | After Burner Climax SE Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | flight game; no image on the roms share yet |
+| `hod-ex` | Ai Sareruyori Ai Shitai: The House of the Dead EX | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `aliens-armageddon` | Aliens Armageddon | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Aliens Armageddon.squashfs`: `game` (`.linuxloader`) |
+| `americas-army` | America's Army | globalvr | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `globalvr/America's Army.squashfs`: `System/armyops-bin` (`.linuxloader`) |
+| `angry-birds` | Angry Birds Arcade | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Angry Birds Arcade.squashfs`: `game` (`.linuxloader`) |
+| `big-buck-hd-wild` | Big Buck HD Wild | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Big Buck HD Wild.squashfs`: `game` (`.linuxloader`) |
+| `big-buck-hd-wild-840` | Big Buck HD Wild v8.40 | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Big Buck HD Wild (8.40).squashfs`: `game` (`.linuxloader`) |
+| `big-buck-hunter-pro` | Big Buck Hunter Pro | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Big Buck Hunter Pro.squashfs`: `game` (`.linuxloader`) |
+| `big-buck-hunter-reloaded` | Big Buck Hunter Reloaded | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Big Buck Hunter Reloaded.squashfs`: `game` (`.linuxloader`) |
+| `big-buck-safari` | Big Buck Safari | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Big Buck Safari.squashfs`: `game` (`.linuxloader`) |
+| `big-buck-world` | Big Buck World | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Big Buck World.squashfs`: `game` (`.linuxloader`) |
+| `centipede-chaos` | Centipede Chaos | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Centipede Chaos.squashfs`: `g7/centipede/game` (`.linuxloader`) |
+| `csneo` | Counter Strike NEO | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `namcoes3/Counterstrike Neo.squashfs`: `csneo2/linux/hlds_amd` (`.linuxloader`) |
+| `crazy-shoot` | Crazy Shoot | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Crazy Shoot.squashfs`: `game/CrazyShoot` (`.linuxloader`) |
+| `crossfire` | Crossfire Maximum Paintball | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `arcadepc/Crossfire Maximum Paintball.squashfs`: `med_pball` (`.linuxloader`) |
+| `cruisn-blast` | Cruis'n Blast | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `rawthrills/Cruis'n Blast.squashfs`: `game` (`.linuxloader`) |
+| `cruisn-blast-231` | Cruis'n Blast (2.31 bonus cars) | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `rawthrills/Cruis'n Blast (2.31 bonus cars).squashfs`: `game` (`.linuxloader`) |
+| `deadheat` | Dead Heat | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Dead Heat.squashfs`: `a.elf` (`.linuxloader`) |
+| `dhriders` | Dead Heat Riders | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Dead Heat Riders.squashfs`: `a.elf` (`.linuxloader`) |
+| `deal-or-no-deal` | Deal or No Deal | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Deal or No Deal.squashfs`: `game` (`.linuxloader`) |
+| `deal-or-no-deal-deluxe` | Deal or No Deal Deluxe | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Deal or No Deal Deluxe.squashfs`: `game` (`.linuxloader`) |
+| `deal-or-no-deal-uk` | Deal or No Deal UK | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Deal or No Deal Deluxe UK.squashfs`: `game` (`.linuxloader`) |
+| `demon-hunter` | Demon Hunter | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Demon Hunter.squashfs`: `game/zombie` (`.linuxloader`) |
+| `doodle-jump` | Doodle Jump | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Doodle Jump.squashfs`: `game` (`.linuxloader`) |
+| `ez-touch` | EZ Touch | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/EZ Touch (Shou Zhi Zhi).squashfs`: `tsg` (`.linuxloader`) |
+| `fish-hunter-skl-2` | Fish Hunter SKL 2 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Fish Hunter SKL 2.squashfs`: `game/FHSKLv2-8p` (`.linuxloader`) |
+| `tuning-race` | Gaelco Championship Tuning Race | gaelco | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `gaelco/Gaelco Championship Tuning Race.squashfs`: `home/joc2001/joc2004/salidas/car` (`.linuxloader`) |
+| `galaga-assault` | Galaga Assault | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Galaga Assault.squashfs`: `game` (`.linuxloader`) |
+| `gsevo` | Ghost Squad Evolution | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `ghostbusters` | Ghostbusters Arcade | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Ghostbusters Arcade.squashfs`: `game` (`.linuxloader`) |
+| `go-go-ball-2-dx` | Go Go Ball 2 DX | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `igspc/Go Go Ball 2 DX.squashfs`: `pitch` (`.linuxloader`) |
+| `go-go-strike` | Go Go Strike | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `arcadepc/Go Go Strike.squashfs`: `bowling_usa` (`.linuxloader`) |
+| `gold-captain` | Gold Captain | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Gold Captain.squashfs`: `GoldCaptain` (`.linuxloader`) |
+| `halo-fireteam-raven` | Halo: Fireteam Raven | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Halo Fireteam Raven.squashfs`: `game` (`.linuxloader`) |
+| `harley` | Harley-Davidson: King of the Road | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `hero-of-robots` | Hero of Robots | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Hero of Robots.squashfs`: `game/exe/child_linux` (`.linuxloader`) |
+| `hummer` | Hummer | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `hummer-ext` | Hummer Extreme | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `hummer-ext-mdx` | Hummer Extreme MDX | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `hummer-sdlx` | Hummer SDLX | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-exp-rev-b` | Initial D Arcade Stage 4 Export Rev B | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-exp-rev-c` | Initial D Arcade Stage 4 Export Rev C | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-exp-rev-d` | Initial D Arcade Stage 4 Export Rev D | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-rev-a` | Initial D Arcade Stage 4 Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-rev-b` | Initial D Arcade Stage 4 Rev B | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-rev-c` | Initial D Arcade Stage 4 Rev C | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-rev-d` | Initial D Arcade Stage 4 Rev D | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-rev-d-serverbox` | Initial D Arcade Stage 4 Rev D Serverbox | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-rev-g` | Initial D Arcade Stage 4 Rev G | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id4-rev-z` | Initial D Arcade Stage 4 Rev Z | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id5-jap-rev-a` | Initial D Arcade Stage 5 Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id5-jap-rev-c` | Initial D Arcade Stage 5 Rev C | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id5-jap-rev-f` | Initial D Arcade Stage 5 Rev F | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id5-jap-serverbox` | Initial D Arcade Stage 5 ServerBox | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id5-exp-20a` | Initial D5 5 EXP 2.0 | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id5-exp` | Initial D5 EXP | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `id5-exp-20` | Initial D5 EXP 2.0 | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `iq-paradise-2008` | IQ Paradise 2008 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/IQ Paradise 2008.squashfs`: `tsg` (`.linuxloader`) |
+| `iq-paradise-4` | IQ Paradise Part 4 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/IQ Paradise Part 4.squashfs`: `tsg` (`.linuxloader`) |
+| `iqnet` | IQnet | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/IQnet.squashfs`: `tsg` (`.linuxloader`) |
+| `jurassic-park` | Jurassic Park Arcade | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Jurassic Park.squashfs`: `game` (`.linuxloader`) |
+| `lgj` | Let's Go Jungle! Lost on the Island of Spice! | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `lgj-rev-a` | Let's Go Jungle! Lost on the Island of Spice! Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `lgj-sp` | Let's Go Jungle! Special! | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `marvel-contest-of-champions` | Marvel Contest of Champions | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Marvel Contest of Champions.squashfs`: `mcoc2.x86_64` (`.linuxloader`) |
+| `maximumheat3d` | Maximum Heat 3D | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Maximum Heat 3D.squashfs`: `a.elf` (`.linuxloader`) |
+| `minecraft-dungeons-arcade` | Minecraft Dungeons Arcade | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Minecraft Dungeons Arcade.squashfs`: `game` (`.linuxloader`) |
+| `gundam-kizuna` | Mobile Suit Gundam: Bonds of the Battlefield | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `namcoes3/Mobile Suit Gundam Bonds of the Battlefield.squashfs`: `n_gun_station_rel_opt_es1` (`.linuxloader`) |
+| `motogp` | MotoGP | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `rawthrills/MotoGP.squashfs`: `game` (`.linuxloader`) |
+| `muzibox` | MuziBox | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/MuziBox.squashfs`: `game/mb` (`.linuxloader`) |
+| `nerf-arcade` | Nerf Arcade | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Nerf Arcade.squashfs`: `Nerf.exe` (`.linuxloader`) |
+| `axa` | Network Taisen Quiz Answer x Answer (SBMS 1.30) | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | quiz game (touchscreen; no image on the roms share yet |
+| `axalive` | Network Taisen Quiz Answer x Answer Live! (SBUR 3.530) | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | quiz game (touchscreen; no image on the roms share yet |
+| `nirin` | Nirin | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Nirin.squashfs`: `a.elf` (`.linuxloader`) |
+| `nitro-trucks` | Nitro Trucks | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `rawthrills/Nitro Trucks.squashfs`: `game` (`.linuxloader`) |
+| `ocean-party` | Ocean Party | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Ocean Party.squashfs`: `game/OceanParty` (`.linuxloader`) |
+| `occ-pinball` | Orange County Choppers Pinball | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `arcadepc/Orange County Choppers Pinball.squashfs`: `game.bin` (`.linuxloader`) |
+| `outrun2` | Outrun 2 SP SDX | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `outrun2-rev-a` | Outrun 2 SP SDX Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `pacman-chomp-mania` | Pac-Man Chomp Mania | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Pac-Man Chomp Mania.squashfs`: `game` (`.linuxloader`) |
+| `panda-family` | Panda Family | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Panda Family.squashfs`: `PF` (`.linuxloader`) |
+| `percussion-master` | Percussion Master | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Percussion Master.squashfs`: `peng` (`.linuxloader`) |
+| `pm2` | Percussion Master 2 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Percussion Master 2.squashfs`: `pm2` (`.linuxloader`) |
+| `pm2008` | Percussion Master 2008 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Percussion Master 2008.squashfs`: `game/PM2008v2` (`.linuxloader`) |
+| `pm3` | Percussion Master 3 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Percussion Master 3.squashfs`: `game/exe/pm3` (`.linuxloader`) |
+| `percussion-master-kids` | Percussion Master Kids | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Percussion Master Kids.squashfs`: `pkids` (`.linuxloader`) |
+| `pm-plus` | Percussion Master Plus | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Percussion Master Plus.squashfs`: `pm` (`.linuxloader`) |
+| `pink-panther` | Pink Panther Jewel Heist | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Pink Panther Jewel Heist.squashfs`: `game` (`.linuxloader`) |
+| `pirate-revenge` | Pirate Revenge | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Pirate Revenge.squashfs`: `sship` (`.linuxloader`) |
+| `police-trainer-2` | Police Trainer 2 | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `arcadepc/Police Trainer 2.squashfs`: `pt2s_g11` (`.linuxloader`) |
+| `power-truck` | Power Truck | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `igspc/Power Truck.squashfs`: `game/pt` (`.linuxloader`) |
+| `power-truck-s` | Power Truck S | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `igspc/Power Truck S.squashfs`: `game/pt` (`.linuxloader`) |
+| `ph` | Primeval Hunt | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `puck-off` | Puck Off | globalvr | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `globalvr/Puck Off.squashfs`: `game` (`.linuxloader`) |
+| `r-tuned` | R-Tuned: Ultimate Street Racing | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `rambo` | Rambo | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `rambo-cn` | Rambo | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `ring-riders` | Ring Riders | gaelco | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `gaelco/Ring Riders.squashfs`: `home/joc2001/joc2003/salidas/gameport` (`.linuxloader`) |
+| `rock-fever-4` | Rock Fever 4 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Rock Fever 4.squashfs`: `rf4` (`.linuxloader`) |
+| `rf5` | Rock Fever 5 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Rock Fever 5.squashfs`: `game/RF5v2` (`.linuxloader`) |
+| `rockin-bowl-o-rama` | Rockin' Bowl-O-Rama | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `arcadepc/Rockin Bowl-O-Rama.squashfs`: `bowlgold` (`.linuxloader`) |
+| `scratch` | Scratch | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Scratch.squashfs`: `game/SWIN` (`.linuxloader`) |
+| `seawolf` | Sea Wolf: The Next Mission | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `arcadepc/Seawolf The Next Mission.squashfs`: `seawolf` (`.linuxloader`) |
+| `mj4-rev-g` | SEGA Network Taisen Mahjong MJ4 | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | mahjong game (touchscreen; no image on the roms share yet |
+| `mj4-evo` | SEGA Network Taisen Mahjong MJ4 Evolution | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | mahjong game (touchscreen; no image on the roms share yet |
+| `srtv` | SEGA Race TV | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; no image on the roms share yet |
+| `skycurser` | Skycurser | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `arcadepc/Skycurser.squashfs`: `runner` (`.linuxloader`) |
+| `space-invaders-frenzy` | Space Invaders Frenzy | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Space Invaders Frenzy.squashfs`: `game_dump.exec` (`.linuxloader`) |
+| `speed-driver` | Speed Driver | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `igspc/Speed Driver.squashfs`: `game/sdlinux` (`.linuxloader`) |
+| `speed-driver-2` | Speed Driver 2 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `igspc/Speed Driver 2.squashfs`: `sd2` (`.linuxloader`) |
+| `speed-driver-3` | Speed Driver 3 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `igspc/Speed Driver 3.squashfs`: `game/sd3` (`.linuxloader`) |
+| `speed-driver-4` | Speed Driver 4 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `igspc/Speed Driver 4.squashfs`: `game/olympus` (`.linuxloader`) |
+| `speed-rider` | Speed Rider | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `igspc/Speed Rider.squashfs`: `bin_linux/SR` (`.linuxloader`) |
+| `speed-rider-2` | Speed Rider 2 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `igspc/Speed Rider 2.squashfs`: `game/bin_linux/speedrider2` (`.linuxloader`) |
+| `spongebob-bowling` | SpongeBob SquarePants Bikini Bottom Bowling | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `arcadepc/SpongeBob SquarePants Bikini Bottom Bowling.squashfs`: `game`; `rawthrills/SpongeBob SquarePants Bikini Bottom Bowling.squashfs`: `game` (`.linuxloader`) |
+| `star-trek-voyager` | Star Trek: Voyager | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `arcadepc/Star Trek Voyager.squashfs`: `trek` (`.linuxloader`) |
+| `super-bikes-3` | Super Bikes 3 | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `rawthrills/Super Bikes 3.squashfs`: `fnfmega.exe` (`.linuxloader`) |
+| `tanktanktank` | Tank! Tank! Tank! | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Tank Tank Tank.squashfs`: `n_tank_release` (`.linuxloader`) |
+| `target-terror-gold` | Target: Terror Gold | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Target - Terror Gold.squashfs`: `game` (`.linuxloader`) |
+| `temple-run` | Temple Run | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `arcadepc/Temple Run.squashfs`: `tr` (`.linuxloader`) |
+| `terminator-salvation` | Terminator Salvation | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Terminator Salvation.squashfs`: `game` (`.linuxloader`) |
+| `the-act` | The Act | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `arcadepc/The Act.squashfs`: `decaf/bin/decaf_Linux` (`.linuxloader`) |
+| `hod4-rev-a` | The House of the Dead 4 Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `hod4-rev-b` | The House of the Dead 4 Rev B | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `hod4-rev-c` | The House of the Dead 4 Rev C | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `hod4-sp` | The House of the Dead 4 Special | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `hod4-sp-rev-b` | The House of the Dead 4 Special Rev B | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `walking-dead` | The Walking Dead | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/The Walking Dead.squashfs`: `game` (`.linuxloader`) |
+| `tippin-bloks` | Tippin' Bloks | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/Tippin Bloks.squashfs`: `game` (`.linuxloader`) |
+| `tokyo-cop` | Tokyo Cop | gaelco | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `gaelco/Tokyo Cop.squashfs`: `gameport` (`.linuxloader`) |
+| `2spicy` | Too Spicy | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; no image on the roms share yet |
+| `tux-racer` | Tux Racer | arcadepc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `arcadepc/Tux Racer.squashfs`: `tuxracer` (`.linuxloader`) |
+| `vibraphone` | Vibraphone | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/Vibraphone.squashfs`: `Vibraphone` (`.linuxloader`) |
+| `vf5` | Virtua Fighter 5 | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-exp` | Virtua Fighter 5 Export | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-fs-rev-a` | Virtua Fighter 5 Final Showdown REV A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-fs-rev-b` | Virtua Fighter 5 Final Showdown REV B | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-fs-rev-b-6000` | Virtua Fighter 5 Final Showdown REV B ver 6.0000 | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-r` | Virtua Fighter 5 R | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-r-rev-d` | Virtua Fighter 5 R Rev D | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-r-rev-g` | Virtua Fighter 5 R Rev G | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-rev-a` | Virtua Fighter 5 Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-rev-b` | Virtua Fighter 5 Rev B | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vf5-rev-e` | Virtua Fighter 5 Rev E (Public Version C) | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vt3` | Virtua Tennis 3 | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vt3-rev-a` | Virtua Tennis 3 Rev A | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vt3-rev-b` | Virtua Tennis 3 Rev B | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `vt3-rev-c` | Virtua Tennis 3 Rev C | lindbergh | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; no image on the roms share yet |
+| `wmmt3` | Wangan Midnight Maximum Tune 3 | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Wangan Midnight Maximum Tune 3.squashfs`: `main` (`.linuxloader`) |
+| `wmmt3dxp` | Wangan Midnight Maximum Tune 3DX+ | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Wangan Midnight Maximum Tune 3DX+.squashfs`: `main` (`.linuxloader`) |
+| `wmmt4` | Wangan Midnight Maximum Tune 4 | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Wangan Midnight Maximum Tune 4.squashfs`: `WMN4r` (`.linuxloader`) |
+| `wmmt5dxp` | Wangan Midnight Maximum Tune 5DX+ | namcoes3 | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | driving game; image `namcoes3/Wangan Midnight Maximum Tune 5DX+ (NS2).squashfs`: `WMN5r` (`.linuxloader`) |
+| `we-dancing-online-2` | We Dancing Online 2 | igspc | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `igspc/We Dancing Online 2.squashfs`: `wedo` (`.linuxloader`) |
+| `wheel-of-fortune` | Wheel of Fortune | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | gun game; image `rawthrills/Wheel of Fortune.squashfs`: `game` (`.linuxloader`) |
+| `worlds-largest-pacman` | World's Largest Pac-Man | rawthrills | not tested: a Linux loader game (the launcher starts the Linux loader; its TCP input mode not written yet) | panel game; image `rawthrills/World's Largest Pac-Man.squashfs`: `game_dump.exec` (`.linuxloader`) |
 
 Wine's builtin DirectSound breaks several games in ways that do not look like sound bugs
 (Crimzon Clover's window/mixer sizes, Dragon Dance's crash, Homura stuck loading, Exception and

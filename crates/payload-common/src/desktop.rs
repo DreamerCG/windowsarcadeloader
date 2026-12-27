@@ -205,7 +205,7 @@ fn is_fitted_child(hwnd: P) -> bool {
 }
 
 /// A window created with a size, top-level: fitted.
-fn created(style: u32, parent: P, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+fn created(ex: u32, style: u32, parent: P, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
     if !top_level(parent, style) {
         return desktop_child(parent, x, y, w, h).unwrap_or((x, y, w, h));
     }
@@ -213,15 +213,98 @@ fn created(style: u32, parent: P, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, 
         return (x, y, w, h);
     }
     let (x, y) = if x == CW_USEDEFAULT { (0, 0) } else { (x, y) };
+    // made a borderless popup (`WAL_WINDOW_POPUP`): its client area is the window, the frame
+    // its size counted left out (Harikiri's 1040x807 framed window, 1024x768 inside, fitted
+    // 1463x1135 at 228,-27 over a 1920x1080 screen)
+    let (w, h) = if crate::window::popup() { without_frame(w, h, frame(style, ex)) } else { (w, h) };
     to_screen(x, y, w, h)
+}
+
+/// Native Windows: a window fitted to the game's whole desktop not covering the screen (a 4:3
+/// desktop on a 16:9 screen): black strips beside it and the taskbar behind it (Harikiri's
+/// 1440x1080 window: the desktop's windows and the taskbar each side of it).
+fn strips_beside(hwnd: P, placed: (i32, i32, i32, i32)) {
+    if crate::registry::under_wine() || !strips_needed(placed, screen_rect(), screen()) {
+        return;
+    }
+    crate::bezel::black_strips();
+    crate::window::mark_fullscreen(hwnd as _);
+}
+
+/// A window placed over the whole fitted desktop, which leaves some of the screen uncovered.
+fn strips_needed(placed: (i32, i32, i32, i32), desktop: Option<(i32, i32, i32, i32)>, (sw, sh): (i32, i32)) -> bool {
+    desktop.is_some_and(|d| d == placed && (d.2, d.3) != (sw, sh))
+}
+
+/// The frame `style` and `ex` put around a client area (left, top, right, bottom widths).
+fn frame(style: u32, ex: u32) -> (i32, i32, i32, i32) {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx(&mut r, style, 0, ex) } == 0 {
+        return (0, 0, 0, 0);
+    }
+    (-r.left, -r.top, r.right, r.bottom)
+}
+
+/// A window's size less its frame (a frame larger than the window: the size kept).
+fn without_frame(w: i32, h: i32, (l, t, r, b): (i32, i32, i32, i32)) -> (i32, i32) {
+    let (cw, ch) = (w - l - r, h - t - b);
+    if cw > 0 && ch > 0 { (cw, ch) } else { (w, h) }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    #[test]
+    fn client_size_of_a_framed_window() {
+        // Harikiri: WS_OVERLAPPEDWINDOW around 1024x768 on Windows 10 (8 pixel frame, caption)
+        assert_eq!(super::without_frame(1040, 807, (8, 31, 8, 8)), (1024, 768));
+        assert_eq!(super::without_frame(1024, 768, (0, 0, 0, 0)), (1024, 768));
+        assert_eq!(super::without_frame(10, 10, (8, 31, 8, 8)), (10, 10));
+    }
+
+    #[test]
+    fn strips_beside_a_fitted_desktop_only() {
+        let screen = (1920, 1080);
+        assert!(super::strips_needed((240, 0, 1440, 1080), Some((240, 0, 1440, 1080)), screen));
+        // a smaller window of the game (a dialog): nothing
+        assert!(!super::strips_needed((660, 300, 600, 480), Some((240, 0, 1440, 1080)), screen));
+        // a desktop of the screen's aspect: covered
+        assert!(!super::strips_needed((0, 0, 1920, 1080), Some((0, 0, 1920, 1080)), screen));
+        assert!(!super::strips_needed((240, 0, 1440, 1080), None, screen));
+    }
+}
+
+/// A `CreateWindowEx` class argument's name (an atom's too: Unity passes its class's atom).
+unsafe fn class_name_a(class: *const u8) -> Option<String> {
+    if class as usize >> 16 == 0 {
+        return crate::window::atom_class_name(class as usize);
+    }
+    Some(unsafe { std::ffi::CStr::from_ptr(class.cast()) }.to_string_lossy().into_owned())
+}
+
+unsafe fn class_name_w(class: *const u16) -> Option<String> {
+    if class as usize >> 16 == 0 {
+        return crate::window::atom_class_name(class as usize);
+    }
+    Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(class, (0..).take_while(|&i| *class.add(i) != 0).count()) }))
 }
 
 unsafe extern "system" fn create_a(
     ex: u32, class: *const u8, title: *const u8, style: u32, x: i32, y: i32, w: i32, h: i32, parent: P, menu: P, inst: P, param: P,
 ) -> P {
     let orig: CreateWindow<u8> = unsafe { std::mem::transmute(ORIG_CREATE_A.load(Ordering::Relaxed)) };
+    // Unity's first window left at its own size (`window.rs`): fitted (320x240 -> 180x135 on a
+    // portrait desktop) its window procedure took the other size before its screen manager
+    // existed (Plants vs Zombies The Last Stand: crash reading 0x1560)
+    if unsafe { class_name_a(class) }.is_some_and(|c| crate::window::unity_first_window(&c, w, h)) {
+        let hwnd = unsafe { orig(ex, class, title, style, x, y, w, h, parent, menu, inst, param) };
+        if !hwnd.is_null() {
+            subclass(hwnd);
+            managed_again();
+        }
+        return hwnd;
+    }
     let child = !top_level(parent, style) && desktop_child(parent, x, y, w, h).is_some();
-    let (x, y, w, h) = created(style, parent, x, y, w, h);
+    let (x, y, w, h) = created(ex, style, parent, x, y, w, h);
     let hwnd = unsafe { orig(ex, class, title, style, x, y, w, h, parent, menu, inst, param) };
     if child {
         fitted_child(hwnd, true);
@@ -230,6 +313,7 @@ unsafe extern "system" fn create_a(
         subclass(hwnd);
         size_again(hwnd);
         managed_again();
+        strips_beside(hwnd, (x, y, w, h));
     }
     hwnd
 }
@@ -238,8 +322,19 @@ unsafe extern "system" fn create_w(
     ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: P, menu: P, inst: P, param: P,
 ) -> P {
     let orig: CreateWindow<u16> = unsafe { std::mem::transmute(ORIG_CREATE_W.load(Ordering::Relaxed)) };
+    // Unity's first window left at its own size (`window.rs`): fitted (320x240 -> 180x135 on a
+    // portrait desktop) its window procedure took the other size before its screen manager
+    // existed (Plants vs Zombies The Last Stand: crash reading 0x1560)
+    if unsafe { class_name_w(class) }.is_some_and(|c| crate::window::unity_first_window(&c, w, h)) {
+        let hwnd = unsafe { orig(ex, class, title, style, x, y, w, h, parent, menu, inst, param) };
+        if !hwnd.is_null() {
+            subclass(hwnd);
+            managed_again();
+        }
+        return hwnd;
+    }
     let child = !top_level(parent, style) && desktop_child(parent, x, y, w, h).is_some();
-    let (x, y, w, h) = created(style, parent, x, y, w, h);
+    let (x, y, w, h) = created(ex, style, parent, x, y, w, h);
     let hwnd = unsafe { orig(ex, class, title, style, x, y, w, h, parent, menu, inst, param) };
     if child {
         fitted_child(hwnd, true);
@@ -248,6 +343,7 @@ unsafe extern "system" fn create_w(
         subclass(hwnd);
         size_again(hwnd);
         managed_again();
+        strips_beside(hwnd, (x, y, w, h));
     }
     hwnd
 }
@@ -510,7 +606,37 @@ fn subclass(hwnd: P) {
     let orig = unsafe { set_long(hwnd, GWLP_WNDPROC, window_proc as *const () as usize as _) } as usize;
     if orig != 0 {
         procs.push((hwnd as usize, orig));
+        drop(procs);
+        activate_hidden(hwnd);
     }
+}
+
+/// `WAL_DESKTOP_ACTIVE`: a hidden window of the game's (no owner, the executable's), never shown
+/// (the split screen's, kept off the screen) told it is active and has the focus: never activated,
+/// Mario Party's center never set its own active flag (its window procedure's, on
+/// `WM_ACTIVATEAPP`) and drew nothing after its boot logo.
+fn activate_hidden(hwnd: P) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GW_OWNER, GWLP_HINSTANCE, GetWindow, IsWindowVisible, PostMessageW};
+    #[cfg(target_pointer_width = "64")]
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW as get_long;
+    #[cfg(target_pointer_width = "32")]
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW as get_long;
+    if !ACTIVE.load(Ordering::Relaxed) || unsafe { IsWindowVisible(hwnd) } != 0 || !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
+        return;
+    }
+    let exe = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
+    if unsafe { get_long(hwnd, GWLP_HINSTANCE) } as usize != exe {
+        return;
+    }
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WM_SETFOCUS: u32 = 0x0007;
+    const WM_ACTIVATEAPP: u32 = 0x001C;
+    unsafe {
+        PostMessageW(hwnd, WM_ACTIVATEAPP, 1, 0);
+        PostMessageW(hwnd, WM_ACTIVATE, 1, 0);
+        PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+    }
+    log!("desktop: hidden window {:#x} told it is active", hwnd as usize);
 }
 
 /// The window's size limits (`WM_GETMINMAXINFO`, which Wine gives the window manager) and
@@ -927,4 +1053,58 @@ pub fn init() {
 pub fn from_screen(x: f64, y: f64) -> (f64, f64) {
     let (sx, sy, ox, oy) = fit();
     ((x - ox) / sx, (y - oy) / sy)
+}
+
+#[cfg(test)]
+mod unity_placeholder_tests {
+    #[test]
+    fn class_names_read_and_unity_window_kept() {
+        let a = c"UnityWndClass";
+        let w: Vec<u16> = "UnityWndClass\0".encode_utf16().collect();
+        let name_a = unsafe { super::class_name_a(a.as_ptr().cast()) }.unwrap();
+        let name_w = unsafe { super::class_name_w(w.as_ptr()) }.unwrap();
+        assert_eq!(name_a, "UnityWndClass");
+        assert_eq!(name_w, "UnityWndClass");
+        // a class registered and passed as its atom (Unity 5's player): its name
+        let atom = crate::window::register_test_class("WalAtomTestClass");
+        assert_eq!(unsafe { super::class_name_w(atom as *const u16) }.as_deref(), Some("WalAtomTestClass"));
+        // an atom of no class
+        assert!(unsafe { super::class_name_a(0 as *const u8) }.is_none());
+        // the test process has no UnityPlayer.dll: a monolithic player's first window
+        assert!(crate::window::unity_first_window(&name_a, 320, 240));
+        assert!(!crate::window::unity_first_window(&name_a, 180, 135));
+    }
+}
+
+/// Native Windows: the game marked DPI aware (per monitor, else system), before its first
+/// window. A game without the manifest entry (Unity 4: Monster Eye 5D) sees a display scaled
+/// to 150% as a smaller screen (1920x1200 as 1280x800): its window, sized from
+/// `GetSystemMetrics`, covered two thirds of the screen. `WAL_DPI_AWARE=0`: left as it is.
+pub fn dpi_aware() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+    if crate::registry::under_wine() || std::env::var("WAL_DPI_AWARE").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    unsafe {
+        let mut user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        }
+        if user32.is_null() {
+            return;
+        }
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (Windows 10 1703)
+        if let Some(f) = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast()) {
+            let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(f);
+            if f(-4) != 0 {
+                log!("desktop: DPI aware (per monitor)");
+                return;
+            }
+        }
+        if let Some(f) = GetProcAddress(user32, c"SetProcessDPIAware".as_ptr().cast()) {
+            let f: unsafe extern "system" fn() -> i32 = std::mem::transmute(f);
+            let ok = f() != 0;
+            log!("desktop: DPI aware (system) {}", if ok { "set" } else { "not set" });
+        }
+    }
 }

@@ -11,6 +11,12 @@
 //!
 //! Each end has a small band (3 % of its half) that gives exactly its value: a released pedal
 //! is 0 and a fully turned wheel is the stick's end even with a jittering sensor.
+//!
+//! The steering is calibrated stop to stop, with the wheel's rotation there (`rotation`,
+//! degrees). A game steers over its cabinet's lock (profile `input.wheel_lock`, 270 by
+//! default): its full left and right are that many degrees apart, the rest of the turn held at
+//! the end (`Calibration::locked`). A wheel its driver already locks (Linux `range`, as
+//! Batocera sets it) reports its whole axis over the lock: its rotation is that range.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -55,6 +61,10 @@ pub struct Calibration {
     pub brake: Option<Pedal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clutch: Option<Pedal>,
+    /// The wheel's rotation between the calibrated stops, degrees (none: the steering is used
+    /// as calibrated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<u32>,
     /// Gamepad button name (`a`, `r1`, `dpup`...) -> the wheel's raw source (`button4`, `hat0up`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buttons: BTreeMap<String, String>,
@@ -114,6 +124,68 @@ impl Steering {
     }
 }
 
+impl Steering {
+    /// The steering over `keep` per mille of its travel each side: its ends nearer the center.
+    pub fn narrowed(self, keep: i64) -> Steering {
+        let near = |end: i32| self.center + ((end - self.center) as i64 * keep / 1000) as i32;
+        Steering { left: near(self.left), right: near(self.right), ..self }
+    }
+}
+
+/// The rotations of known wheels, degrees, by a part of their name.
+const MODEL_ROTATIONS: [(&str, u32); 12] = [
+    ("PRO Racing Wheel", 1080),
+    ("G923", 900),
+    ("G920", 900),
+    ("G29", 900),
+    ("G27", 900),
+    ("G25", 900),
+    ("Driving Force GT", 900),
+    ("T300", 1080),
+    ("T150", 1080),
+    ("TMX", 900),
+    ("T248", 900),
+    ("TX Racing", 900),
+];
+
+/// A wheel's rotation by its model (its device name), if known.
+pub fn model_rotation(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    MODEL_ROTATIONS.iter().find(|(m, _)| lower.contains(&m.to_ascii_lowercase())).map(|(_, r)| *r)
+}
+
+/// The rotation a wheel's driver locks it to, degrees: Linux's `range` of the wheel's HID device
+/// (hid-logitech, hid-lg4ff), from its evdev node (`/dev/input/eventN`).
+#[cfg(target_os = "linux")]
+pub fn driver_rotation(path: &str) -> Option<u32> {
+    let node = Path::new(path).file_name()?.to_str()?;
+    let text = std::fs::read_to_string(format!("/sys/class/input/{node}/device/device/range")).ok()?;
+    text.trim().parse().ok().filter(|r| *r > 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn driver_rotation(_path: &str) -> Option<u32> {
+    None
+}
+
+/// The part of a wheel's travel a lock keeps, per mille: `lock` of `rotation` degrees (1000: all,
+/// a lock as wide as the wheel or wider, or no rotation known).
+pub fn lock_keep(lock: u32, rotation: Option<u32>) -> i64 {
+    match rotation {
+        Some(r) if r > 0 && lock > 0 && lock < r => lock as i64 * 1000 / r as i64,
+        _ => 1000,
+    }
+}
+
+impl Calibration {
+    /// The calibration a game uses: the steering narrowed to `lock` degrees of the wheel's
+    /// `rotation` (its driver's lock, else the calibration's).
+    pub fn locked(&self, lock: u32, rotation: Option<u32>) -> Calibration {
+        let keep = lock_keep(lock, rotation.or(self.rotation));
+        Calibration { steering: self.steering.map(|s| s.narrowed(keep)), ..self.clone() }
+    }
+}
+
 impl Pedal {
     /// 0 (released)..=32767 (fully pressed).
     pub fn value(&self, v: i32) -> i32 {
@@ -122,7 +194,11 @@ impl Pedal {
 }
 
 /// The gamepad buttons a wheel button can give, in the GUI calibration's order: (name, label).
-pub const BUTTONS: [(&str, &str); 14] = [
+/// The H shifter's gears follow (`GEARS`): a shifter plugged into the wheel (Logitech's on a
+/// G920 / G29, Thrustmaster's TH8A on its base) is buttons of the wheel's own device, one held
+/// per gear, none in neutral. They give `gear1`..`gear7` and `gearr`, sources of the games'
+/// `input.wheel` tables (a gamepad has none).
+pub const BUTTONS: [(&str, &str); 22] = [
     ("r1", "RB (R1): right paddle / shift up"),
     ("l1", "LB (L1): left paddle / shift down"),
     ("a", "A"),
@@ -137,7 +213,18 @@ pub const BUTTONS: [(&str, &str); 14] = [
     ("dpdown", "D-pad down"),
     ("dpleft", "D-pad left"),
     ("dpright", "D-pad right"),
+    ("gear1", "Gear 1"),
+    ("gear2", "Gear 2"),
+    ("gear3", "Gear 3"),
+    ("gear4", "Gear 4"),
+    ("gear5", "Gear 5"),
+    ("gear6", "Gear 6"),
+    ("gear7", "Gear 7"),
+    ("gearr", "Reverse"),
 ];
+
+/// The index of the first gear in `BUTTONS`.
+pub const GEARS: usize = 14;
 
 impl Calibration {
     /// The gamepad axes a raw axis drives: (axis, its source name, value).
@@ -215,6 +302,29 @@ mod tests {
     }
 
     #[test]
+    fn lock_of_the_rotation() {
+        let cal = Calibration {
+            steering: Some(Steering { axis: 0, left: -32768, center: 0, right: 32767 }),
+            rotation: Some(1080),
+            ..Default::default()
+        };
+        // 270 of 1080 degrees: full lock at a quarter of the travel, held beyond
+        let s = cal.locked(270, None).steering.unwrap();
+        assert_eq!((s.left, s.right), (-8192, 8191));
+        assert_eq!(s.value(8191), 32767);
+        assert_eq!(s.value(32767), 32767);
+        assert_eq!(s.value(-20000), -32768);
+        assert!((s.value(4096) - 16384).abs() < 600);
+        // the driver locks it to 270 already (Batocera): as calibrated
+        assert_eq!(cal.locked(270, Some(270)), cal);
+        // no rotation known, a lock wider than the wheel: as calibrated
+        assert_eq!(Calibration { rotation: None, ..cal.clone() }.locked(270, None).steering, cal.steering);
+        assert_eq!(cal.locked(1440, None), cal);
+        assert_eq!(model_rotation("Logitech PRO Racing Wheel"), Some(1080));
+        assert_eq!(model_rotation("Logitech G29 Driving Force Racing Wheel"), Some(900));
+    }
+
+    #[test]
     fn pedals_like_triggers() {
         // released at +32767, pressed toward -32768 (inverted, as most wheels)
         let p = Pedal { axis: 2, rest: 32767, full: -32768 };
@@ -246,5 +356,11 @@ mod tests {
         assert_eq!(c.buttons_of(RawKey::JoyHat(0), 0x09), vec![(up, 1)]);
         assert_eq!(c.buttons_of(RawKey::JoyHat(0), 0x04), vec![(up, 0)]);
         assert!(c.buttons_of(RawKey::JoyButton(1), 1).is_empty());
+        // the shifter's gears
+        c.buttons.insert("gear1".into(), "button12".into());
+        c.buttons.insert("gearr".into(), "button18".into());
+        assert_eq!(c.buttons_of(RawKey::JoyButton(12), 1), vec![(RawKey::Gear(1), 1)]);
+        assert_eq!(c.buttons_of(RawKey::JoyButton(18), 0), vec![(RawKey::Gear(0), 0)]);
+        assert_eq!(c.named(RawKey::JoyButton(12), 1), vec![("gear1", 1)]);
     }
 }

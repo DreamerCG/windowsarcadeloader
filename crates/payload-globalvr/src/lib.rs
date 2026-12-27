@@ -69,6 +69,7 @@ mod keyboard;
 mod linking;
 mod netcomm;
 mod netds;
+mod nvcpl;
 mod pga;
 mod pga_trackball;
 mod sin;
@@ -119,6 +120,12 @@ fn module_name(module: HINSTANCE) -> String {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("globalvr helper") {
+        wal_payload_common::drive::init_letter(b'W', "WAL_GLOBALVR_WDRIVE", ".");
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH {
         // the copies installed as gvrNetComm.dll / GvrLinking.dll and as PGA TOUR's GvrNet*.dll /
         // UsbTrackerDll.dll: their exports only (the GvrIO.dll copy initializes)
@@ -150,6 +157,12 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
         sin::init();
         ultrapin::init();
         pga::init();
+        // every frontend: Need for Speed Underground's UniverShell2 starts GammaSet.exe too (its
+        // NvCpl.dll error dialog over the frontend on Windows)
+        nvcpl::hook();
+        // the Indeo 5 attract movies of the Beach Head frontends (UniverShell.exe): their
+        // ir50_32.dll installed for the process on native Windows (none of its own)
+        wal_payload_common::vfw::init();
         log!("globalvr: initialized");
     }
     TRUE

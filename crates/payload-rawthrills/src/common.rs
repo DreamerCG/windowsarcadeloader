@@ -1,7 +1,7 @@
 //! Shared by the Raw Thrills game modules: code patches, pedal bytes, the cabinet keypad read
 //! from the PC's numeric keypad, the wheel motor force sent to the launcher.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use wal_payload_common::{log, send_output};
@@ -71,10 +71,18 @@ pub(crate) fn keypad_key() -> u8 {
 /// The wheel motor's constant force, -10000 (pushing left) ..= 10000 (pushing right).
 static MOTOR: AtomicI32 = AtomicI32::new(0);
 
+/// The game's own motor force (-1..=1, positive pushing left, `f32` bits), for the physics
+/// force feedback.
+pub(crate) static GAME_FORCE: AtomicU32 = AtomicU32::new(0);
+/// The physics force feedback on (`physics_ffb.rs`): its thread sends the forces, the game's
+/// own included, [`FfbSender`] nothing.
+pub(crate) static PHYSICS: AtomicBool = AtomicBool::new(false);
+
 /// Keeps a game's motor force (-1..=1, positive pushing left) for the launcher.
 pub(crate) fn set_motor(force: f32) -> f32 {
     let f = if force.is_nan() { 0.0 } else { force.clamp(-1.0, 1.0) };
     MOTOR.store((-f * output::FFB_MAX as f32) as i32, Ordering::Relaxed);
+    GAME_FORCE.store(f.to_bits(), Ordering::Relaxed);
     f
 }
 
@@ -105,6 +113,9 @@ pub(crate) struct FfbSender {
 
 impl FfbSender {
     pub(crate) fn poll(&mut self) {
+        if PHYSICS.load(Ordering::Relaxed) {
+            return;
+        }
         let value = MOTOR.load(Ordering::Relaxed);
         let due = match self.sent {
             Some((v, at)) => v != value || at.elapsed() > Duration::from_secs(1),
@@ -126,5 +137,64 @@ impl FfbSender {
             send_output(0, output::FFB_SPRING, spring);
             self.spring = Some((spring, Instant::now()));
         }
+    }
+}
+
+/// The 4 (or 6) position gear lever of The Fast and the Furious, its Drift and SuperCars, kept
+/// here: in neutral at the start as on the cabinet; `shiftup` / `shiftdown` step it (from
+/// neutral, `shiftup` gives the 1st), a real H shifter's `gear1`..`gear4` held put it in that
+/// gear, all of them released back in neutral. `WAL_RAWTHRILLS_FIRST_GEAR=1` (a player without
+/// an H shifter): in 1st at the game's start and at each race's start (the game's screen 0xB or
+/// 0xC at `screen`).
+pub(crate) struct Lever {
+    /// Gear (0 = 1st), `None` neutral.
+    gear: Option<usize>,
+    up: bool,
+    down: bool,
+    /// A gear of the H shifter held at the last update.
+    h_held: bool,
+    in_race: bool,
+    /// The 1st asked once at the start (first gear on).
+    start: bool,
+    first_gear: bool,
+    screen: Option<usize>,
+}
+
+impl Lever {
+    pub(crate) fn new(name: &str, screen: Option<usize>) -> Self {
+        let first_gear = std::env::var("WAL_RAWTHRILLS_FIRST_GEAR").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        if screen.is_some() {
+            log!("{name}: gear lever {}", if first_gear { "in 1st at the start and at each race's start" } else { "in neutral at the start" });
+        }
+        Lever { gear: None, up: false, down: false, h_held: false, in_race: true, start: first_gear, first_gear, screen }
+    }
+
+    /// The gear after the shift buttons' presses and the H shifter's gear `held`, `count`
+    /// positions; `None` neutral.
+    pub(crate) fn update(&mut self, up: bool, down: bool, held: Option<usize>, count: usize) -> Option<usize> {
+        let race = self.screen.is_some_and(|at| matches!(unsafe { std::ptr::read_volatile(at as *const u32) }, 0xb | 0xc));
+        let begun = race && !self.in_race;
+        self.in_race = race;
+        if begun {
+            log!("lever: a race begun{}", if self.first_gear { ", the lever in 1st" } else { "" });
+        }
+        if self.first_gear && (std::mem::take(&mut self.start) || begun) {
+            self.gear = Some(0);
+        }
+        if up && !self.up {
+            self.gear = Some(self.gear.map_or(0, |g| g + 1));
+        }
+        if down && !self.down {
+            self.gear = self.gear.map(|g| g.saturating_sub(1));
+        }
+        match held {
+            Some(h) => self.gear = Some(h),
+            None if self.h_held => self.gear = None,
+            None => {}
+        }
+        self.h_held = held.is_some();
+        (self.up, self.down) = (up, down);
+        self.gear = self.gear.map(|g| g.min(count - 1));
+        self.gear
     }
 }

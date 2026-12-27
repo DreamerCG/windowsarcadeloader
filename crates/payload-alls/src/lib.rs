@@ -68,6 +68,8 @@
 //! - `WAL_ALLS_AMLOG`, `WAL_ALLS_AMLOG_LEVELS`: the game's linked amLib's log (CHUNITHM;
 //!   payload-common's `amlog`)
 //! - `WAL_ALLS_DAEMON_PATCHES`: amdaemon's patches (`<rva>:<hex bytes>,...`)
+//! - `WAL_ALLS_DAEMON_ALWLOG` / `_AMLOG` / `_AMLOG_LEVELS`: amdaemon's ALL.Net library and amLib
+//!   log functions (payload-common `amlog.rs`, amdaemon's addresses)
 //! - `WAL_PATCHES`: game code patches (same format)
 //!
 //! Network (`netenv.rs`, `allnet.rs`): one adapter in the keychip's subnet, the store router's
@@ -100,6 +102,7 @@ mod inifile;
 mod io4;
 mod kemono;
 mod netenv;
+mod netsh;
 mod ongeki;
 mod registry;
 mod stat;
@@ -126,6 +129,11 @@ fn is_daemon() -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("alls helper") {
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH {
         unsafe { MODULE = module };
         // a packed program (CHUNITHM SUPERSTAR): started once it is decrypted
@@ -139,6 +147,19 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c
 /// The payload's start: the system's hooks in amdaemon or the game.
 fn start() {
     {
+        // a program the game started (the store server), its windows hidden: the game's window
+        // switches not applied to it (on Windows the launcher's borderless window, bezel and
+        // desktop size showed Initial D ARCADE STAGE Zero's "PC MODE DUMMY" status window over
+        // the game)
+        if child::is_child() {
+            for var in [
+                "WAL_D3D_BORDERLESS", "WAL_WINDOW_POPUP", "WAL_WINDOW_SIZE", "WAL_BEZEL", "WAL_SINDEN_BORDER", "WAL_DESKTOP_SIZE",
+                "WAL_DESKTOP_STRETCH", "WAL_DESKTOP_CLIENT", "WAL_SCREENSHOT",
+            ] {
+                unsafe { std::env::remove_var(var) };
+            }
+        }
+        wal_payload_common::drive::app_user_on_y();
         wal_payload_common::start("alls");
         if std::env::var("WAL_ALLS_CLOCK").map_or(true, |v| v.trim() != "0") { wal_payload_common::clock::init(); }
         stat::init();
@@ -161,6 +182,10 @@ fn start() {
             udp::init();
             netenv::init_game();
             allnet::init_redirect();
+            // linked: the shop's store server is cabinet 1's alone
+            if std::env::var("WAL_ALLS_BOARD").is_ok_and(|v| v.trim() == "idz") {
+                idz::link(true);
+            }
         } else if std::env::var("WAL_ALLS_BOARD").is_ok_and(|v| v.trim() == "chuni") {
             chuni_process();
         } else if std::env::var("WAL_ALLS_BOARD").is_ok_and(|v| v.trim() == "cxb") {
@@ -253,6 +278,9 @@ fn start() {
                 allnet::init_title_redirect();
             } else {
                 allnet::init_redirect();
+            }
+            if std::env::var("WAL_ALLS_BOARD").is_ok_and(|v| v.trim() == "idz") {
+                idz::link(false);
             }
         }
     }

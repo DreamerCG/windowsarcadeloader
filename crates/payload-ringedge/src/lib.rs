@@ -39,6 +39,9 @@ mod maimai;
 mod maimai_server;
 mod microtouch;
 mod mouse;
+mod mushiking;
+mod mushiking_binder;
+mod mushiking_mgcard;
 mod pcp;
 mod racingclassic;
 mod rawmouse;
@@ -57,6 +60,11 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    // a program of the game folder the game started (payload-common helper.rs): only the
+    // cabinet's drives
+    if reason == DLL_PROCESS_ATTACH && wal_payload_common::helper::attach("ringedge helper") {
+        return 1;
+    }
     if reason == DLL_PROCESS_ATTACH {
         // the game's card daemon (picodaemon.exe): its card reader only
         if card::daemon() {
@@ -117,6 +125,8 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
         gunman::init();
         satellite::init();
         microtouch::init();
+        mushiking::init();
+        mushiking_mgcard::init();
         mouse::init();
         // Project DIVA Arcade's network, Aime reader (WAL_RINGEDGE_DIVA=1), touch panel and lamp
         // control board
@@ -127,8 +137,11 @@ pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut 
         maimai::init();
         // the serial ports the SetupDi enumeration lists (WAL_RINGEDGE_COMPORTS)
         wal_payload_common::comports::init();
-        // the touch pointer of the touch screen games (the common crosshair option, `WAL_CROSSHAIR`)
-        wal_payload_common::crosshair::init();
+        // the touch pointer of the touch screen games (the common crosshair option, `WAL_CROSSHAIR`;
+        // Gacchu Guts' card binder draws it after itself: one overlay a payload)
+        if !mushiking_binder::active() {
+            wal_payload_common::crosshair::init();
+        }
         pcp::start();
         log!("ringedge: initialized");
     }

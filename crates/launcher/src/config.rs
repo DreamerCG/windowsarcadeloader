@@ -18,6 +18,22 @@ pub const CROSSHAIR_ENV: &str = "WAL_CROSSHAIR";
 /// The game's sound level in percent (every game: the payload's audio session volume); the
 /// GUI's Common options change it.
 pub const VOLUME_ENV: &str = "WAL_VOLUME";
+/// The common vsync option (payload-common's `vsync.rs`, the Linux loader's `VSYNC`), native
+/// Windows only.
+pub const VSYNC_ENV: &str = "WAL_VSYNC";
+/// The payload's pixel shader chain (`payload-common` shader.rs): the scaling, then the shader
+/// (two GUI options; `WAL_SHADER` also takes a chain of any passes or .hlsl files).
+pub const SCALING_ENV: &str = "WAL_SCALING";
+pub const SCALINGS: [&str; 3] = ["0", "fsr", "sharp"];
+pub const SHADER_ENV: &str = "WAL_SHADER";
+pub const SHADERS: [&str; 4] = ["0", "crt", "crt-curved", "scanlines"];
+
+/// Whether the payload runs a shader chain (`WAL_SCALING`, `WAL_SHADER` or `WAL_SHADER_FILE` set,
+/// not off).
+pub fn shader_on(env: &std::collections::BTreeMap<String, String>) -> bool {
+    let on = |key: &str| env.get(key).is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "none" | "off"));
+    [SCALING_ENV, SHADER_ENV, "WAL_SHADER_FILE"].into_iter().any(on)
+}
 /// The common free play option (`1`/`0`, default `1`: `defaults.yaml`), for the systems whose
 /// payload can set free play ([`FREEPLAY_SYSTEMS`]).
 pub const FREEPLAY_ENV: &str = "WAL_FREEPLAY";
@@ -32,7 +48,7 @@ pub const LINK_MASTER_ENV: &str = "WAL_LINK_MASTER";
 /// How many cabinets race, for the games that read it at their start (their profile sets it,
 /// its default).
 pub const LINK_CABINETS_ENV: &str = "WAL_LINK_CABINETS";
-pub const FREEPLAY_SYSTEMS: &[&str] = &["apm3", "konami", "segashell", "europar", "unis", "namcoes3", "seganu"];
+pub const FREEPLAY_SYSTEMS: &[&str] = &["apm3", "konami", "segashell", "europar", "unis", "namcoes3", "seganu", "linuxloader"];
 const DEFAULTS: &str = include_str!("defaults.yaml");
 
 /// Graphics stack for old DirectDraw/D3D games.
@@ -57,6 +73,8 @@ pub struct Profile {
     pub background_wait_ms: u64,
     pub runner: String,
     pub runners_dir: PathBuf,
+    /// A missing runner is downloaded into `runners_dir` (`wine/runner.rs`).
+    pub runner_install: bool,
     pub prefix: PathBuf,
     /// Archive a new prefix is unpacked from (`<archive>.tar.gz`, `<archive>.version`), empty:
     /// the prefix's own.
@@ -75,6 +93,8 @@ pub struct Profile {
     pub tricks: Vec<String>,
     pub dll_overrides: BTreeMap<String, String>,
     pub hide: Vec<String>,
+    /// Hidden under Wine (Linux) only: on Windows the dump's own DLLs come first.
+    pub wine_hide: Vec<String>,
     pub reshade: bool,
     /// The game can run split screen (two linked instances, [`crate::split`]): the common
     /// option (`WAL_SPLITSCREEN`, the GUI's, Batocera's 2 PLAYERS SPLITSCREEN) applies to it.
@@ -82,6 +102,12 @@ pub struct Profile {
     pub reshade_files: Vec<String>,
     pub exe_fixed_base: bool,
     pub large_address_aware: bool,
+    pub dep_off: bool,
+    /// Native Windows: the `OutputAPI` of the game's `dgVoodoo.conf` (next to the executable).
+    pub windows_dgvoodoo_output: Option<String>,
+    /// Native Windows: DXVK rather than Windows' own Direct3D, from the runtimes folder when no
+    /// runner has it.
+    pub windows_dxvk: bool,
     pub readonly_sections: BTreeMap<String, Vec<String>>,
     pub gamescope: GamescopeConfig,
     pub files: BTreeMap<String, PathBuf>,
@@ -101,6 +127,29 @@ pub struct Profile {
     /// a Banapass card of its own) or for each (`all`: no webcam).
     #[serde(default)]
     pub splitscreen_env: BTreeMap<String, BTreeMap<String, String>>,
+    /// Split screen: the executable of an instance (`"1"`), relative to the dump's root, in place
+    /// of its `.windowsloader` one (Mario Party's center beside its satellites).
+    #[serde(default)]
+    pub splitscreen_exe: BTreeMap<String, String>,
+    /// Split screen: the command line of an instance (`"1"`) in place of `args`.
+    #[serde(default)]
+    pub splitscreen_args: BTreeMap<String, Vec<String>>,
+    /// Split screen: the instances no player plays (Mario Party's center): the players play the
+    /// others, in order.
+    #[serde(default)]
+    pub splitscreen_playerless: Vec<u8>,
+    /// Split screen: the players an instance can host (Mario Party's satellite PC: 2, its left
+    /// and right screens). Above 1, `WAL_SPLITSCREEN_PLAYERS` counts the players: an instance
+    /// hosting two gets `splitscreen_seats_args` and `splitscreen_seats_env`.
+    #[serde(default)]
+    pub splitscreen_seats: u8,
+    #[serde(default)]
+    pub splitscreen_seats_args: Vec<String>,
+    #[serde(default)]
+    pub splitscreen_seats_env: BTreeMap<String, String>,
+    /// Split screen: the players' counts the GUI offers (empty: 2 to 4 instances).
+    #[serde(default)]
+    pub splitscreen_players: Vec<u8>,
     /// The game's own options for the GUI's Options tab (its environment variables).
     #[serde(default)]
     pub options: Vec<OptionGroup>,
@@ -109,6 +158,8 @@ pub struct Profile {
     pub squashfs_saves: PathBuf,
     pub port: u16,
     pub input: InputConfig,
+    /// The Linux loader's games (system `linuxloader`, [`crate::linuxloader`]).
+    pub linuxloader: LinuxLoaderConfig,
 
     /// Game executable, Windows path (`Z:\...`), from the dump's `.windowsloader` file.
     /// Empty when the profile was loaded by id (`show`, `input-test`).
@@ -141,6 +192,43 @@ pub struct GamescopeConfig {
     pub narrow_screen_only: bool,
 }
 
+/// The Linux loader running a game of system `linuxloader` (no Wine).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxLoaderConfig {
+    /// The Linux loader program, relative to the root (Windows: `.exe` added).
+    pub bin: PathBuf,
+    /// Where each game's generated configuration is written (`<run_dir>/<game>`).
+    pub run_dir: PathBuf,
+    /// More Linux loader arguments, before the game's own (`-t`: test mode).
+    pub args: Vec<String>,
+    /// A game the Linux loader does not run (its own program, a shim preloaded): this command
+    /// instead, `{game}` the ELF's folder, `{dump}` the dump root, `{exe}` the ELF, `{loader}`
+    /// the Linux loader's folder, `{library_path}` the library path. []: the Linux loader.
+    pub command: Vec<String>,
+    /// On Windows, `command`'s place when set (`[]`: the Linux loader, whose Windows build runs
+    /// the FreeBSD games itself).
+    pub windows_command: Option<Vec<String>>,
+    /// That command's folder (the same placeholders); empty: the ELF's.
+    pub command_dir: String,
+    /// Its configuration file's sections, `KEY: value` (scalars), `{VAR}` from `env`; a `null`
+    /// value leaves the key out.
+    pub ini: BTreeMap<String, BTreeMap<String, Value>>,
+    /// On Windows, over `ini` (its keys replaced, `null` removing one).
+    pub windows_ini: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Folders first on its `LD_LIBRARY_PATH`, in order: `{game}` the ELF's folder, `{dump}`
+    /// the dump root, relative paths from the root; the missing ones left out.
+    pub library_path: Vec<String>,
+    /// A game's own library folders (the profile's), before `library_path` (the system's,
+    /// which a profile keeps), the same placeholders.
+    pub library_path_first: Vec<String>,
+    /// A game's own library folders searched after `library_path`.
+    pub library_path_last: Vec<String>,
+    /// Its environment besides the profile's `env` (the Linux loader's games only: a system's
+    /// Mesa and PipeWire paths).
+    pub env: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputConfig {
@@ -153,6 +241,9 @@ pub struct InputConfig {
     pub exit_keys: Vec<String>,
     pub gamepad: MapTable,
     pub wheel: MapTable,
+    /// The game's steering lock, degrees: a calibrated wheel steers its full left and right
+    /// over this much of its rotation (`wheels.rs`).
+    pub wheel_lock: u32,
     pub keyboard_enabled: bool,
     pub keyboard: BTreeMap<String, MapTable>,
     pub keyboard_ramp_ms: u32,
@@ -264,7 +355,7 @@ pub enum OptionKind {
 const PANEL_MARK: &str = "panel:";
 
 /// `defaults.yaml` parsed, its keyboard panel keys marked ([`PANEL_MARK`]).
-fn defaults_value() -> Value {
+pub(crate) fn defaults_value() -> Value {
     let mut v: Value = serde_yaml_ng::from_str(DEFAULTS).expect("valid defaults.yaml");
     if let Some(Value::Mapping(players)) = v.get_mut("input").and_then(|i| i.get_mut("keyboard")) {
         for (_, table) in players.iter_mut() {
@@ -313,7 +404,7 @@ fn keyboard_follows_gamepad(input: &mut InputConfig) {
 }
 
 /// Deep merge: maps key by key, anything else replaced.
-fn merge(base: &mut Value, over: Value) {
+pub(crate) fn merge(base: &mut Value, over: Value) {
     match (base, over) {
         (Value::Mapping(b), Value::Mapping(o)) => {
             for (k, v) in o {
@@ -338,6 +429,26 @@ fn read_yaml(path: &Path) -> Result<Value> {
 /// Extension of the file at the root of a game dump: `<gameid>.windowsloader`, whose first line
 /// is the game executable's path relative to the dump root (`/` or `\\`).
 pub const DUMP_EXT: &str = "windowsloader";
+/// The Linux loader's games' file instead (system `linuxloader`): `<gameid>.linuxloader`, the
+/// game's ELF path relative to the dump root, the same way.
+pub const LINUX_DUMP_EXT: &str = "linuxloader";
+
+/// A dump file's extension (`windowsloader` or `linuxloader`).
+pub fn is_dump_ext(ext: &std::ffi::OsStr) -> bool {
+    ext.eq_ignore_ascii_case(DUMP_EXT) || ext.eq_ignore_ascii_case(LINUX_DUMP_EXT)
+}
+
+/// The dump file's extension of game `slug` (a game id without its system): `.linuxloader`
+/// when it is a Linux loader game (`systemprofiles/linuxloader/<slug>.yaml`).
+pub fn game_dump_ext(root: &Path, slug: &str) -> &'static str {
+    let linux = root.join(SYSTEM_PROFILES).join(crate::linuxloader::SYSTEM).join(format!("{slug}.yaml"));
+    if linux.is_file() { LINUX_DUMP_EXT } else { DUMP_EXT }
+}
+
+/// The dump file's extension of a game of `system`.
+pub fn dump_ext(system: &str) -> &'static str {
+    if system == crate::linuxloader::SYSTEM { LINUX_DUMP_EXT } else { DUMP_EXT }
+}
 
 /// A game dump, found from its directory or its `.windowsloader` file.
 #[derive(Debug)]
@@ -348,6 +459,8 @@ pub struct Dump {
     pub root: PathBuf,
     /// Executable path relative to the root.
     pub exe: PathBuf,
+    /// From a `.linuxloader` file (a Linux loader game).
+    pub linux: bool,
 }
 
 impl Dump {
@@ -360,14 +473,14 @@ impl Dump {
                 .with_context(|| format!("reading {arg}"))?
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(DUMP_EXT)))
+                .filter(|p| p.is_file() && p.extension().is_some_and(is_dump_ext))
                 .collect();
             match found.len() {
                 1 => found.remove(0),
-                0 => bail!("{arg}: no <gameid>.{DUMP_EXT} file in this game dump"),
-                _ => bail!("{arg}: several .{DUMP_EXT} files: {found:?}"),
+                0 => bail!("{arg}: no <gameid>.{DUMP_EXT} (or .{LINUX_DUMP_EXT}) file in this game dump"),
+                _ => bail!("{arg}: several dump files: {found:?}"),
             }
-        } else if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case(DUMP_EXT)) {
+        } else if path.is_file() && path.extension().is_some_and(is_dump_ext) {
             path.to_path_buf()
         } else {
             return Ok(None);
@@ -385,10 +498,9 @@ impl Dump {
             bail!("{}: {rel:?} must be a path inside the dump", file.display());
         }
         let root = file.parent().context("dump root")?.to_path_buf();
-        if !root.join(&exe).is_file() {
-            bail!("{}: game executable not found: {}", file.display(), root.join(&exe).display());
-        }
-        Ok(Some(Dump { id, root, exe }))
+        let linux = file.extension().is_some_and(|e| e.eq_ignore_ascii_case(LINUX_DUMP_EXT));
+        // a missing executable may be a profile file (a player the dump lacks): checked at launch
+        Ok(Some(Dump { id, root, exe, linux }))
     }
 }
 
@@ -407,6 +519,11 @@ pub fn profiles_root(root: Option<&Path>) -> Result<PathBuf> {
 }
 
 impl Profile {
+    /// The files hidden on this platform: `hide`, and `wine_hide` under Wine (Linux).
+    pub fn hidden(&self) -> impl Iterator<Item = &String> {
+        self.hide.iter().chain(self.wine_hide.iter().filter(|_| cfg!(unix)))
+    }
+
     /// Loads the profile of a game dump (its directory or `<gameid>.windowsloader` file): the
     /// game id selects `systemprofiles/<system>/<id>.yaml` (+ `userprofiles/`), the dump gives
     /// the executable. A game id (`<id>` or `<system>/<id>`) loads the profile alone.
@@ -417,8 +534,16 @@ impl Profile {
             return Profile::load_id(arg.trim_end_matches(".yaml"), &root, extra);
         };
         let mut profile = Profile::load_id(&dump.id, &root, extra)?;
+        // the marker of the game's loader: a Linux loader game's .linuxloader, the others'
+        // .windowsloader
+        let linux = profile.system == crate::linuxloader::SYSTEM;
+        if dump.linux != linux {
+            let ext = dump_ext(&profile.system);
+            bail!("{}: a game of system {}: its dump file is {}.{ext}", profile.id, profile.system, dump.id);
+        }
         let exe = dump.root.join(&dump.exe);
-        profile.exe = format!("Z:{}", exe.display()).replace('/', "\\");
+        // Wine's Z: drive is the Linux root; on Windows the path itself
+        profile.exe = if cfg!(windows) { exe.display().to_string() } else { format!("Z:{}", exe.display()) }.replace('/', "\\");
         profile.exe_depth = dump.exe.components().count() - 1;
         Ok(profile)
     }
@@ -545,12 +670,15 @@ impl Profile {
                     "Two players on this PC, each in an instance of the game of their own, linked as two \
                      cabinets: player 1's controls play the first, player 2's the second. vertical: side by \
                      side; horizontal: one above the other; monitors: each on a monitor of its own (the \
-                     primary monitor player 1's). Off: one game.",
+                     primary monitor player 1's); overlay (Mario Party): the satellites' screens in rows, \
+                     the roulette over them while a ball rolls. Off: one game.",
                 )
             });
+            let choices: Vec<u8> =
+                if self.splitscreen_players.is_empty() { (2..=crate::split::MAX).collect() } else { self.splitscreen_players.clone() };
             common.push(GameOption {
                 kind: OptionKind::Choice,
-                choices: (2..=crate::split::MAX).map(|n| n.to_string()).collect(),
+                choices: choices.iter().map(|n| n.to_string()).collect(),
                 ..option(
                     crate::split::PLAYERS_ENV,
                     "Split screen players",
@@ -565,6 +693,64 @@ impl Profile {
                 min: Some(0),
                 max: Some(100),
                 ..option(VOLUME_ENV, "Volume", "The game's sound level in percent (all its sounds, music and videos).")
+            });
+        }
+        // (Wine: DXVK and the driver do it)
+        if cfg!(windows) && !declared(VSYNC_ENV) {
+            common.push(option(
+                VSYNC_ENV,
+                "VSync",
+                "Each frame shown on a refresh of the screen: no tearing, a little more input lag. Off: \
+                 as the game asks.",
+            ));
+        }
+        if !declared(SCALING_ENV) {
+            common.push(GameOption {
+                kind: OptionKind::Choice,
+                choices: SCALINGS.map(String::from).to_vec(),
+                ..option(
+                    SCALING_ENV,
+                    "Scaling",
+                    "How the picture is scaled to the screen (Direct3D 8, 9 and 11 games). fsr: AMD FSR 1 \
+                     upscaling and sharpening (3D games drawn at a low resolution); sharp: crisp square pixels \
+                     (2D pixel art). 0: the plain stretch.",
+                )
+            });
+            common.push(GameOption {
+                kind: OptionKind::Number,
+                min: Some(0),
+                max: Some(100),
+                ..option("WAL_FSR_SHARPNESS", "FSR sharpness", "FSR's sharpening in percent (100: the sharpest, 0: the softest).")
+            });
+            common.push(GameOption {
+                kind: OptionKind::Choice,
+                choices: SHADERS.map(String::from).to_vec(),
+                ..option(
+                    SHADER_ENV,
+                    "Shader",
+                    "A shader after the scaling (Direct3D 8, 9 and 11 games). crt: a CRT tube (scanlines, glow, aperture grille; it redraws \
+                     the game's pixels, FSR's detail mostly lost); crt-curved: a curved tube (guns aim slightly \
+                     off near its edges); scanlines: dark lines between the game's lines (FSR's detail kept). 0: off.",
+                )
+            });
+            common.push(GameOption {
+                kind: OptionKind::Choice,
+                choices: ["auto", "224", "240", "288", "360", "480", "540"].map(String::from).to_vec(),
+                ..option(
+                    "WAL_CRT_LINES",
+                    "CRT lines",
+                    "The scanlines of the CRT shaders: auto (the game's lines; a high resolution game shown \
+                     as fewer, full HD as 360, else its scanlines are too fine to see), or a count.",
+                )
+            });
+            common.push(GameOption {
+                kind: OptionKind::Text,
+                ..option(
+                    "WAL_SHADER_FILE",
+                    "Shader file",
+                    "An HLSL pass of your own after the shaders above (its path): it defines float4 effect(float2 \
+                     uv) and reads the picture with Source(uv) (see payload-common's shader.rs). Empty: none.",
+                )
             });
         }
         if !declared(crate::net_outputs::ENV) {
@@ -612,7 +798,7 @@ impl Profile {
         let mut sources = Vec::new();
         let global = root.join("launcher.yaml");
         if global.exists() {
-            merge(&mut value, read_yaml(&global)?);
+            merge(&mut value, machine_settings(read_yaml(&global)?, on_batocera()));
             sources.push(global);
         }
         merge(&mut value, serde_yaml_ng::from_str("{system: none}")?);
@@ -638,6 +824,28 @@ impl Profile {
     pub fn slug(&self) -> String {
         Path::new(&self.id).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
+}
+
+fn on_batocera() -> bool {
+    cfg!(unix) && Path::new("/userdata/system").is_dir()
+}
+
+/// `launcher.yaml`'s settings. The Linux package is Batocera's too and has its `launcher.yaml`:
+/// on another system its `/userdata` folders are left out (the defaults' own, next to the
+/// launcher), with the runner and `runner_install: false` that go with Batocera's.
+fn machine_settings(mut settings: Value, batocera: bool) -> Value {
+    if let (false, Some(map)) = (batocera, settings.as_mapping_mut()) {
+        let there = |map: &Mapping, key: &str| map.get(key).and_then(Value::as_str).is_some_and(|v| v.starts_with("/userdata/"));
+        if there(map, "runners_dir") {
+            map.remove("runners_dir");
+            map.remove("runner");
+            map.remove("runner_install");
+        }
+        if there(map, "squashfs_saves") {
+            map.remove("squashfs_saves");
+        }
+    }
+    settings
 }
 
 /// A game's profile layers, apart: the user layer is what the GUI edits.
@@ -678,14 +886,19 @@ impl Layers {
         }
         let mut base = defaults_value();
         let mut sources = Vec::new();
-        for layer in [root.join("launcher.yaml"), template] {
-            if layer.exists() {
-                merge(&mut base, read_yaml(&layer)?);
-                sources.push(layer);
-            }
+        let global = root.join("launcher.yaml");
+        if global.exists() {
+            merge(&mut base, machine_settings(read_yaml(&global)?, on_batocera()));
+            sources.push(global);
+        }
+        if template.exists() {
+            merge(&mut base, read_yaml(&template)?);
+            sources.push(template);
         }
         let user = if user_path.exists() { read_yaml(&user_path)? } else { Value::Mapping(Mapping::new()) };
-        Ok(Layers { id: rel.with_extension("").display().to_string(), base, sources, user, user_path })
+        // `<system>/<game>` on every platform (Windows paths join with `\`)
+        let id = rel.with_extension("").components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+        Ok(Layers { id, base, sources, user, user_path })
     }
 
     /// The profile without the user layer (the GUI's reference for a user's changes).
@@ -755,8 +968,43 @@ pub fn expand_env(arg: &str, env: &BTreeMap<String, String>) -> String {
 }
 
 #[cfg(test)]
+impl Profile {
+    /// A profile of the defaults and `yaml` (tests).
+    pub fn test_load(yaml: &str) -> Profile {
+        let mut v: Value = serde_yaml_ng::from_str(DEFAULTS).expect("valid defaults.yaml");
+        merge(&mut v, serde_yaml_ng::from_str(yaml).unwrap());
+        Profile::from_value(v, Path::new("/x"), "test/game", vec![]).unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batocera_settings_only_on_batocera() {
+        let shipped = || serde_yaml_ng::from_str::<Value>(include_str!("../../../tools/batocera/launcher-openarcadeloader.yaml")).unwrap();
+        let profile = |batocera| -> Profile {
+            let mut value = defaults_value();
+            merge(&mut value, machine_settings(shipped(), batocera));
+            merge(&mut value, serde_yaml_ng::from_str("{system: none}").unwrap());
+            serde_yaml_ng::from_value(value).unwrap()
+        };
+        let batocera = profile(true);
+        assert_eq!(batocera.runners_dir, Path::new("/userdata/system/wine/custom"));
+        assert_eq!(batocera.squashfs_saves, Path::new("/userdata/saves"));
+        assert!(!batocera.runner_install);
+        let desktop = profile(false);
+        assert_eq!(desktop.runners_dir, Path::new("wine-runners"));
+        assert_eq!(desktop.squashfs_saves, Path::new("saves"));
+        assert!(desktop.runner_install);
+        let defaults: Value = defaults_value();
+        assert_eq!(Some(desktop.runner.as_str()), defaults.get("runner").and_then(Value::as_str));
+        assert_eq!(desktop.payloads_dir, Path::new("payloads"));
+        // a user's own folder is kept
+        let own = machine_settings(serde_yaml_ng::from_str("{runners_dir: /opt/wine, runner_install: false}").unwrap(), false);
+        assert_eq!(own.as_mapping().unwrap().len(), 2);
+    }
 
     #[test]
     fn args_expand_env() {
@@ -801,9 +1049,35 @@ mod tests {
         assert!(missing.is_empty(), "tricks missing from defaults.yaml prefix_tricks: {missing:#?}");
     }
 
+    /// Every system profile's `input.wheel` table compiles (its shifter gears among its
+    /// sources).
+    #[test]
+    fn wheel_tables_compile() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(SYSTEM_PROFILES);
+        let mut bad = Vec::new();
+        let mut gears = 0;
+        for system in std::fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_dir()) {
+            for file in std::fs::read_dir(system.path()).unwrap().flatten() {
+                if file.path().extension().is_none_or(|e| e != "yaml") {
+                    continue;
+                }
+                let v = read_yaml(&file.path()).unwrap();
+                let Some(wheel) = v.get("input").and_then(|i| i.get("wheel")) else { continue };
+                let table: MapTable = serde_yaml_ng::from_value(wheel.clone()).unwrap();
+                gears += table.keys().any(|k| k.starts_with("gear")) as usize;
+                if let Err(e) = crate::mapping::compile(&table, crate::mapping::parse_pad_source) {
+                    bad.push(format!("{}: {e:#}", file.path().display()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        assert!(gears >= 7, "the H shifter games' gears");
+    }
+
     /// Every verb of the profiles is installed by the launcher (`wine/tricks.rs`): no
     /// winetricks.
     #[test]
+    #[cfg(unix)]
     fn launcher_installs_every_trick() {
         let defaults: Value = serde_yaml_ng::from_str(DEFAULTS).unwrap();
         let mut verbs: Vec<String> = serde_yaml_ng::from_value(defaults["prefix_tricks"].clone()).unwrap();
@@ -843,7 +1117,9 @@ mod tests {
 
         let p = Profile::load(dump.to_str().unwrap(), Some(&dir), &[]).unwrap();
         assert_eq!(p.id, "nesica/game");
-        assert_eq!(p.exe, format!("Z:{}", dump.join("bin/Game.exe").display()).replace('/', "\\"));
+        let exe = dump.join("bin/Game.exe");
+        let expected = if cfg!(windows) { exe.display().to_string() } else { format!("Z:{}", exe.display()) }.replace('/', "\\");
+        assert_eq!(p.exe, expected);
         assert_eq!(p.exe_depth, 1);
         assert_eq!(p.sources.len(), 2);
         assert_eq!(p.native_map["b5"], "btn6");
@@ -915,7 +1191,7 @@ options:
         let mut v: Value = serde_yaml_ng::from_str(DEFAULTS).expect("valid defaults.yaml");
         merge(&mut v, serde_yaml_ng::from_str("system: test\n").unwrap());
         let p = Profile::from_value(v, Path::new("/x"), "test/game", vec![]).unwrap();
-        assert_eq!(common_keys(&p), [VOLUME_ENV, OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+        assert_eq!(common_keys(&p), [VOLUME_ENV, SCALING_ENV, "WAL_FSR_SHARPNESS", SHADER_ENV, "WAL_CRT_LINES", "WAL_SHADER_FILE", OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
         assert_eq!(p.env.get(VOLUME_ENV).map(String::as_str), Some("100"));
     }
 
@@ -926,6 +1202,17 @@ options:
     fn common_keys(p: &Profile) -> Vec<&str> {
         assert_eq!(p.options[0].title.as_deref(), Some("Common"));
         p.options[0].options.iter().map(|o| o.key.as_str()).collect()
+    }
+
+    #[test]
+    fn shader_switch() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        assert!(!shader_on(&env(&[])));
+        assert!(!shader_on(&env(&[(SHADER_ENV, "0"), ("WAL_SHADER_FILE", "")])));
+        assert!(shader_on(&env(&[(SHADER_ENV, "crt")])));
+        assert!(shader_on(&env(&[(SHADER_ENV, "0"), ("WAL_SHADER_FILE", "my.hlsl")])));
+        assert!(shader_on(&env(&[(SCALING_ENV, "fsr"), (SHADER_ENV, "0")])));
+        assert!(shader_on(&env(&[(SCALING_ENV, "0"), (SHADER_ENV, "crt")])));
     }
 
     #[test]
@@ -953,10 +1240,10 @@ options:
         // declared by the game itself (its own label): not added again
         let p = load("system: test\nenv: {WAL_CROSSHAIR: \"1\"}\noptions: [{options: [{key: WAL_CROSSHAIR, label: Pointer, kind: bool}]}]\n");
         assert_eq!(p.options.len(), 2);
-        assert_eq!(common_keys(&p), [VOLUME_ENV, OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+        assert_eq!(common_keys(&p), [VOLUME_ENV, SCALING_ENV, "WAL_FSR_SHARPNESS", SHADER_ENV, "WAL_CRT_LINES", "WAL_SHADER_FILE", OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
         assert_eq!(p.options[1].options[0].label.as_deref(), Some("Pointer"));
         // a game without crosshairs: the volume alone
-        assert_eq!(common_keys(&load("system: test\n")), [VOLUME_ENV, OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+        assert_eq!(common_keys(&load("system: test\n")), [VOLUME_ENV, SCALING_ENV, "WAL_FSR_SHARPNESS", SHADER_ENV, "WAL_CRT_LINES", "WAL_SHADER_FILE", OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
     }
 
     #[test]
@@ -971,9 +1258,9 @@ options:
         assert_eq!(p.env.get(FREEPLAY_ENV).map(String::as_str), Some("1"));
         assert_eq!(p.options.len(), 1);
         let keys: Vec<&str> = p.options[0].options.iter().map(|o| o.key.as_str()).collect();
-        assert_eq!(keys, [CROSSHAIR_ENV, FREEPLAY_ENV, VOLUME_ENV, OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+        assert_eq!(keys, [CROSSHAIR_ENV, FREEPLAY_ENV, VOLUME_ENV, SCALING_ENV, "WAL_FSR_SHARPNESS", SHADER_ENV, "WAL_CRT_LINES", "WAL_SHADER_FILE", OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
         // another system: not shown
-        assert_eq!(common_keys(&load("system: typex\n")), [VOLUME_ENV, OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+        assert_eq!(common_keys(&load("system: typex\n")), [VOLUME_ENV, SCALING_ENV, "WAL_FSR_SHARPNESS", SHADER_ENV, "WAL_CRT_LINES", "WAL_SHADER_FILE", OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
     }
 
     #[test]
@@ -985,14 +1272,34 @@ options:
         };
         // a game able to link: off by default, its number found, the master found on the network
         let p = load("system: typex\nenv: {WAL_LINK: \"0\"}\n");
-        assert_eq!(common_keys(&p), [LINK_ENV, CABINET_ENV, LINK_MASTER_ENV, VOLUME_ENV, OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+        assert_eq!(common_keys(&p), [LINK_ENV, CABINET_ENV, LINK_MASTER_ENV, VOLUME_ENV, SCALING_ENV, "WAL_FSR_SHARPNESS", SHADER_ENV, "WAL_CRT_LINES", "WAL_SHADER_FILE", OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
         assert_eq!(p.env.get(CABINET_ENV).map(String::as_str), Some("auto"));
         assert_eq!(p.env.get(LINK_MASTER_ENV).map(String::as_str), Some(""));
         // another game: not shown
-        assert_eq!(common_keys(&load("system: typex\n")), [VOLUME_ENV, OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+        assert_eq!(common_keys(&load("system: typex\n")), [VOLUME_ENV, SCALING_ENV, "WAL_FSR_SHARPNESS", SHADER_ENV, "WAL_CRT_LINES", "WAL_SHADER_FILE", OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
         // a game reading the cabinets' count at its start: shown too
         let p = load("system: ringedge\nenv: {WAL_LINK: \"0\", WAL_LINK_CABINETS: \"2\"}\n");
-        assert_eq!(common_keys(&p), [LINK_ENV, CABINET_ENV, LINK_CABINETS_ENV, LINK_MASTER_ENV, VOLUME_ENV, OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+        assert_eq!(common_keys(&p), [LINK_ENV, CABINET_ENV, LINK_CABINETS_ENV, LINK_MASTER_ENV, VOLUME_ENV, SCALING_ENV, "WAL_FSR_SHARPNESS", SHADER_ENV, "WAL_CRT_LINES", "WAL_SHADER_FILE", OUTPUTS, OUTPUTS_PORT, "WAL_OUTPUTS_RECOIL_ON", "WAL_OUTPUTS_RECOIL_OFF", "WAL_OUTPUTS_DAMAGED"]);
+    }
+
+    #[test]
+    fn splitscreen_seats() {
+        let yaml = |players: u8| format!("system: arcadepc\nsplitscreen: true\nenv: {{WAL_SPLITSCREEN: overlay, WAL_SPLITSCREEN_PLAYERS: \"{players}\"}}\nsplitscreen_playerless: [1]\nsplitscreen_seats: 2\nsplitscreen_seats_args: [/multidisplay]\nsplitscreen_seats_env: {{A: b}}\n");
+        let p = |n: u8| {
+            let mut v: Value = serde_yaml_ng::from_str(DEFAULTS).expect("valid defaults.yaml");
+            merge(&mut v, serde_yaml_ng::from_str(&yaml(n)).unwrap());
+            Profile::from_value(v, Path::new("/x"), "test/game", vec![]).unwrap()
+        };
+        // 1 player: the center and a satellite with one screen; 2: one with both; 4: two
+        assert_eq!([1, 2, 4].map(|n| crate::split::players(&p(n))), [2, 2, 3]);
+        assert_eq!(crate::split::seats_of(&p(1), 2), Some((0, 1)));
+        assert_eq!([2, 3].map(|n| crate::split::seats_of(&p(4), n)), [Some((0, 2)), Some((2, 2))]);
+        let mut s = p(4);
+        crate::split::apply(&mut s, 3);
+        assert_eq!((s.args.clone(), s.env.get("A").cloned()), (vec!["/multidisplay".to_string()], Some("b".into())));
+        let mut s = p(1);
+        crate::split::apply(&mut s, 2);
+        assert!(s.args.is_empty() && !s.env.contains_key("A"));
     }
 
     #[test]
@@ -1021,6 +1328,26 @@ options:
         assert_eq!(p1.env.get("C").map(String::as_str), Some("d"));
         assert_eq!(p.prefix, Path::new("wine-prefix/full-split2"));
         assert_eq!(p.prefix_archive, Path::new("wine-prefix/full"));
+        // Mario Party: the center (instance 1, its own executable and command line, no player)
+        // beside the satellites, played by players 1 and 2
+        let yaml = "system: arcadepc\nsplitscreen: true\nenv: {WAL_SPLITSCREEN: \"vertical\"}\nsplitscreen_exe: {\"1\": 'MPR\\MPRCenter.exe'}\nsplitscreen_args: {\"1\": [/multidisplay]}\nsplitscreen_playerless: [1]\n";
+        let mut c = load(yaml);
+        c.exe = r"Z:\g\mpr\MPR\MPRSatellite.exe".into();
+        c.exe_depth = 1;
+        crate::split::apply(&mut c, 1);
+        assert_eq!(c.exe, r"Z:\g\mpr\MPR\MPRCenter.exe");
+        assert_eq!(c.args, ["/multidisplay"]);
+        let mut s2 = load(yaml);
+        s2.exe = r"Z:\g\mpr\MPR\MPRSatellite.exe".into();
+        s2.exe_depth = 1;
+        crate::split::apply(&mut s2, 2);
+        assert_eq!(s2.exe, r"Z:\g\mpr\MPR\MPRSatellite.exe");
+        assert!(s2.args.is_empty());
+        assert_eq!([1, 2, 3].map(|n| crate::split::player_of(&c, n)), [None, Some(0), Some(1)]);
+        let mut f = wal_protocol::InputFrame::default();
+        f.players[0].buttons = 7;
+        assert_eq!(crate::split::player_frame(&c, f, Some(1)).players[0].buttons, 0);
+        assert_eq!(crate::split::player_frame(&c, f, Some(2)).players[0].buttons, 7);
         // another game: not shown
         assert!(!common_keys(&load("system: typex\n")).contains(&crate::split::ENV));
         // the option set for every game (Batocera): only a game able to run split runs split
@@ -1066,6 +1393,34 @@ options:
         assert!(Profile::load(dump.to_str().unwrap(), Some(&dir), &[]).is_err()); // ambiguous id
         std::fs::write(dump.join("twin.windowsloader"), "../game.exe\n").unwrap();
         assert!(Dump::find(dump.to_str().unwrap()).is_err()); // outside the dump
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn linux_loader_dump() {
+        let dir = tmp("linuxdump");
+        std::fs::create_dir_all(dir.join("systemprofiles/linuxloader")).unwrap();
+        std::fs::create_dir_all(dir.join("systemprofiles/nesica")).unwrap();
+        std::fs::write(dir.join("systemprofiles/linuxloader/hod4.yaml"), "system: linuxloader\n").unwrap();
+        std::fs::write(dir.join("systemprofiles/nesica/win.yaml"), "system: nesica\n").unwrap();
+        let dump = dir.join("dump");
+        std::fs::create_dir_all(dump.join("elf")).unwrap();
+        std::fs::write(dump.join("hod4.linuxloader"), "elf/hod4M.elf\n").unwrap();
+        let d = Dump::find(dump.to_str().unwrap()).unwrap().unwrap();
+        assert!(d.linux);
+        assert_eq!(d.exe, PathBuf::from("elf/hod4M.elf"));
+        let p = Profile::load(dump.to_str().unwrap(), Some(&dir), &[]).unwrap();
+        assert_eq!((p.system.as_str(), p.exe_depth), ("linuxloader", 1));
+        // each loader's own file: a Linux loader game's .windowsloader, a Windows game's
+        // .linuxloader refused
+        std::fs::rename(dump.join("hod4.linuxloader"), dump.join("hod4.windowsloader")).unwrap();
+        assert!(Profile::load(dump.to_str().unwrap(), Some(&dir), &[]).is_err());
+        std::fs::remove_file(dump.join("hod4.windowsloader")).unwrap();
+        std::fs::write(dump.join("win.linuxloader"), "elf/hod4M.elf\n").unwrap();
+        assert!(Profile::load(dump.to_str().unwrap(), Some(&dir), &[]).is_err());
+        // one dump file per dump, of either kind
+        std::fs::write(dump.join("hod4.windowsloader"), "elf/hod4M.elf\n").unwrap();
+        assert!(Dump::find(dump.to_str().unwrap()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

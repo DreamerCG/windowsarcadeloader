@@ -29,6 +29,8 @@
 //! buffer saved around them, while that player's gun moved in the last seconds. The aim spans the
 //! screen: the whole back buffer, as the throws do, or the picture presented letterboxed with
 //! `WAL_D3D9_ASPECT` or the game desktop fitted onto the screen (`screenshot::to_picture`).
+//! With the cabinet's screens composed (`WAL_D3D9_SCREENS`), the aim's place on the screen under
+//! it (`rotate_d3d9::screen_at`), in that screen's part of the back buffer (turned with it).
 //!
 //! Gashaaaan (OpenGL) draws them itself before its swaps ([`draw_gl`]: textured quads of the
 //! fixed-function pipeline, the game's attributes and matrices pushed around them).
@@ -373,24 +375,83 @@ unsafe fn draw(dev: P, _window: P) -> Option<P> {
             state.res = Some(Res { device: dev as usize, textures, states });
         }
         let res = state.res.as_ref().unwrap();
+        let screens = crate::rotate_d3d9::screens();
         draw_over(dev, res.states, |w, h| {
-            let ch = state.size * h as f32;
             for (player, aim) in shown.iter().enumerate() {
                 let (Some(aim), Some(&tex)) = (aim, res.textures.get(player)) else { continue };
                 if tex.is_null() {
                     continue;
                 }
+                let (fx, fy) = ((aim.0 as f32 + 32768.0) / 65535.0, (aim.1 as f32 + 32768.0) / 65535.0);
+                // the aim spans the screen: its place in the back buffer, presented letterboxed
+                // with `WAL_D3D9_ASPECT`; with the cabinet's screens composed
+                // (`WAL_D3D9_SCREENS`), the place on the screen under it, in that screen's part
+                // of the back buffer (none off them)
+                let (x, y, ch) = match screens {
+                    Some(screens) => {
+                        let Some((i, u, v)) = crate::rotate_d3d9::screen_at(fx, fy) else { continue };
+                        let ([vx, vy, vw, vh], upside_down) = screens.views[i];
+                        let (u, v) = if upside_down { (1.0 - u, 1.0 - v) } else { (u, v) };
+                        (vx as f32 + u * vw as f32, vy as f32 + v * vh as f32, state.size * vh as f32)
+                    }
+                    None => {
+                        let (ax, ay) = screenshot::to_picture(fx, fy);
+                        (ax * w as f32, ay * h as f32, state.size * h as f32)
+                    }
+                };
                 let image = &state.images[player];
                 let cw = ch * image.w as f32 / image.h as f32;
-                // the aim spans the screen: its place in the back buffer, presented letterboxed
-                // with `WAL_D3D9_ASPECT`
-                let (ax, ay) = screenshot::to_picture((aim.0 as f32 + 32768.0) / 65535.0, (aim.1 as f32 + 32768.0) / 65535.0);
-                let (x, y) = (ax * w as f32, ay * h as f32);
                 quad(dev, tex, (x - cw / 2.0, y - ch / 2.0, cw, ch));
             }
         });
     }
     None
+}
+
+/// Direct3D 11 games (Dinosaur Era): the crosshairs, the same pictures (style, the players' PNG
+/// images and tint, size, hidden while still), drawn as `images_d3d11`'s quads over the back
+/// buffer before each `Present`. `place` maps an aim (fractions of the screen) to fractions of
+/// the back buffer, `None` off it; the first `players` players' crosshairs (with
+/// `WAL_CROSSHAIR_PLAYERS`). A crosshair's width follows the screen's aspect (the game's
+/// picture fills it). Whether the crosshairs are on.
+pub fn init_d3d11(place: fn(f32, f32) -> Option<(f32, f32)>, players: usize) -> bool {
+    if !load() {
+        return false;
+    }
+    let images = {
+        let guard = STATE.lock().unwrap();
+        let Some(state) = guard.as_ref() else { return false };
+        state.images.iter().map(|i| crate::images_d3d11::Image { w: i.w, h: i.h, bgra: i.bgra.clone() }).collect()
+    };
+    let _ = D3D11.set((place, players.min(MAX_PLAYERS)));
+    crate::images_d3d11::init(images, quads_d3d11);
+    true
+}
+
+/// `init_d3d11`'s `place` and players.
+static D3D11: std::sync::OnceLock<(fn(f32, f32) -> Option<(f32, f32)>, usize)> = std::sync::OnceLock::new();
+
+/// The shown crosshairs' quads (fractions of the back buffer), each frame.
+fn quads_d3d11() -> Vec<crate::images_d3d11::Quad> {
+    let Some(&(place, players)) = D3D11.get() else { return Vec::new() };
+    let mut guard = STATE.lock().unwrap();
+    let Some(state) = guard.as_mut() else { return Vec::new() };
+    let shown = aims(state);
+    let (sw, sh) = crate::gun::screen_size();
+    let aspect = if sw > 0.0 { sh / sw } else { 9.0 / 16.0 };
+    let ch = state.size;
+    shown
+        .iter()
+        .enumerate()
+        .take(players)
+        .filter_map(|(player, aim)| {
+            let aim = (*aim)?;
+            let image = state.images.get(player)?;
+            let (ax, ay) = place((aim.0 as f32 + 32768.0) / 65535.0, (aim.1 as f32 + 32768.0) / 65535.0)?;
+            let cw = ch * aspect * image.w as f32 / image.h.max(1) as f32;
+            Some(crate::images_d3d11::Quad { image: player, rect: [ax - cw / 2.0, ay - ch / 2.0, cw, ch] })
+        })
+        .collect()
 }
 
 /// DirectDraw games presenting with a `Blt` of their back buffer to the primary surface
