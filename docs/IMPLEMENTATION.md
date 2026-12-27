@@ -8624,6 +8624,16 @@ player's `WebPlayer.ocx`, `webplayerconfig.exe`, its manifest and `virtoolsview.
 #### Monster Eye 5D (IGS, `monstereye.rs`, work in progress)
 
 IGS Unity 4.6.6f2 lightgun (2017), 32-bit stock player. The cabinet disk was copied without
+Unattached animation clips: 214 of the readable clips were on no Animation component's default clip
+and in no row of `tools/monster-eye/*.tsv`. Checked against the scripts' references: 192 of them are
+used by the game itself (123 by the shots' `AnimationTriggerAction`, whose character exists in every
+case; the others by Animation lists, `CombatAttack`, `CombatObject` and similar), so the hero
+cutscene clips need no hooking up. 22 have no user: 4 are our own replaced Stage 5 boss copies
+(sharedassets109), 13 are Stage 3 beetle boss clips (sharedassets65: idles, flights, a landing,
+`s3_c05_5830-6017`, `s3_c23_6450-6600`), and 5 are single ones (`Threaten1_forever`,
+`bullet_hit_light`, `Take 001` in sharedassets24, `FlyingFish_die`, `path4-1_13_catch_M_02`). To do:
+look for those last 18's place, first the two beetle clips named after cuts 05 and 23.
+
 IGS's decryption: 20 DLLs and 66 asset files are encrypted. The cipher works on 16-byte blocks
 and does not depend on the block's position (the zero block always encrypts to `b7231ecd...`).
 The clusters of the protected files hold leftovers of an older, fully encrypted install of
@@ -8934,8 +8944,7 @@ is not on the image. The playable copy is rebuilt from what is readable:
     gauges (`WAL_MONSTEREYE_BARS=1`), boss gauge (`WAL_MONSTEREYE_BOSS_BAR=1`), continue
     banners (`WAL_MONSTEREYE_CONTINUE=1`) and stage results (`WAL_MONSTEREYE_RESULT=1`) draw
     them again for a copy rebuilt before these atlases. The payload still draws the stage
-    select, the QTE panels, `GAME OVER` (`UIGameOver`'s atlas is still lost), the hurt flash and
-    the crosshairs.
+    select, the QTE panels, `GAME OVER` (`UIGameOver`'s atlas is still lost) and the crosshairs.
   - *Script slots rechecked* (`monoscripts.tsv`): every used slot's components checked against
     its class's serialized layout (Unity 4.6, 32-bit: 4-byte aligned bools, `[Serializable]`
     nested classes inline, arrays of other classes not serialized, generic bases substituted,
@@ -8963,8 +8972,27 @@ is not on the image. The playable copy is rebuilt from what is readable:
     seconds left (red from 3) and `PRESS START` (free play) or `INSERT COIN`; over the dead
     player's half while the other plays; `GAME OVER`. The start button continues
     (`StageManager.UpdateAfterStage`: a credit, `Revive`).
-  - *Hits*: the hurt pictures (`GetHurtUI.ShowPlayerHurtEffect`: claws, bites) are lost;
-    a player's HP going down flashes the picture's edges red for 0.6 s.
+  - *Hits* (`MonsterEyeHurt.cs`, sharedassets130:130-134): the pictures the game puts over the
+    screen on a hit (`GetHurtUI.ShowPlayerHurtEffect`) were lost with their atlases, in every
+    stage. They are drawn in code after the cabinet videos: the jaw of teeth (`DamageBite`), the
+    cracked glass of a thrown object (`DamageGlass`), claws, whip, sting, scars, slime, electric
+    shock, and the red smoke of the borders; the game's own hurt script shows and fades them.
+    `QTE_time_sign` (atlas 129) fills its rectangle: it is also the white flash of a hit.
+    `--hud <game> <tools> <file>` rewrites one file's atlases, `--hurt <png>` draws previews.
+    A copy rebuilt before this: `WAL_MONSTEREYE_HURT=1` has the payload flash the edges red.
+  - *Effects never started* (every `_TriggerConditionMeet` name of the levels compared with the
+    clips' events): the names no clip calls are either in clips that were lost, or IGS's own
+    leftovers. Stage 5's finale is of the second kind: the cameras of Cut16-18 are readable
+    (sharedassets115) with all their events, and none starts `cam5_16-4_cut_1`, `cam5_16-5`,
+    `cam5_16-7`, `cam5_18-3`, `cam5_18-4_cut_1`...: not added. Same for Cut06 (`cam5_06_cutscene`).
+    Added to rewritten cameras (`lost-clips.tsv`), timed on the video: Cut04's wrecks and smoke
+    (`EF_cut04_02`, `_04`, `_03`, the claw's dust), Cut13's dust (`Stage5_Cut13_1` at the left
+    slam, `_02` at the right one, `_04` and `_03` when the hand breaks the corner,
+    `cam5_13-1_cutscene` over the street). Not placed: Cut03's `EF_stage5_cut03` and
+    `cam5_03-4_cutscene`, Cut04's `EF_cut04_05`, and other stages' (Stage 1-2, 2, 3).
+  - *Placed objects* (`placed-objects.tsv`, `--place <game> <tools>`): copies of the game's own
+    objects put where a level lacks one. Cut13's black smoke column behind the brick building:
+    Cut15's fire smoke, larger, with the dust's dense material (sharedassets3:15).
   - *Free play* (`monstereye.rs`, `WAL_MONSTEREYE_FREEPLAY`, else `WAL_FREEPLAY`):
     `CoinManager.CoinModeType` held at `FREE_PLAY` (every 500 ms: each `Initialize` takes the
     operator setting again, 8 coins a game and 6 a continue on the dump); unset leaves the
@@ -9327,6 +9355,24 @@ is not on the image. The playable copy is rebuilt from what is readable:
     broken weak point (enabled still, `IsHittable` only while `HP > 0`) and reloads 24 key
     reads in every 240.
   - *Stage 1-1's opening* (Cut01, level1; cabinet video 13:31-14:12): its 14 shots (the 15th,
+  - *Stage 1-2 and 4-1 after the cabinet's video*: the deck camera's stands were found from the
+    video's frames: the bearings of parasols, tables, banners and the planter (level54, planter
+    at 4.2,0, radius 2.6) under the clips' 40 degree view give one position each (x,z,heading):
+    10.2,0,270 the planter; 9,1.5,157 the sea railing; 8.75,5,172 the drinks kiosk; 4,4,121 the
+    far arch; a dash round the planter to 0.9,-2.4,8 the bridge, where the king crab drops at
+    0.8,4.2; -6.5,-1,52 for loop 3, the mountains, the crab behind the fallen parasol. The small
+    crabs come over the round railing (centre 5,0, radius 12.9) where the camera looks.
+    - The deck and the ending have their own sky (sharedassets27:1016, `sky:...*r,g,b` = a
+      `_Tint`): Sunny3's readable faces, bright, as the scene's grading (gamma 1.29) darkens
+      them. `patches.tsv` points level54 and level55's RenderSettings and scene-enter trigger at
+      it; Sunny1 stays the other stages'.
+    - Cut13-1 (the swim to the oxygen tanks): Jack's and Betty's clips (sharedassets43:11, 10)
+      were lost, `SwimController` threw at each frame and neither was seen. `swim:` rows
+      (`SwimClip()`) play the breaststroke of the next cut's clips (sharedassets49:11, 13) there
+      and back with the pelvis held: the controller moves them.
+    - Stage 4-1's collapsed hall: its 12 blue smokes were on an invisible stand-in, they have a
+      material of their own (sharedassets26:1140); the planter bushes finer, darker leaves (1141,
+      1142). `patches.tsv` path id `*<class>`: the bytes in every object of that class.
     number 8, is never played) lost everything that moves: cameras, visitors, scorpions, heroes,
     the case, the big tail. All are rows of `lost-clips.tsv` (sharedassets2:182-274, 322-398),
     each shot as long as the video's, laid out over the street of level25 against its frames.
@@ -9374,7 +9420,7 @@ is not on the image. The playable copy is rebuilt from what is readable:
     second camera clip, the king crab's four paths and the 20 small crabs' were lost
     (sharedassets35, a stand-in): the cut ended after 2.5 s, straight on to Cut09. They are
     rebuilt (sharedassets35 rows): the small crabs climb over the railings in waves and attack;
-    the king crab leaps in at 13.6 s, then the scene's own triggers drive it: loop 1
+    the king crab drops from the sky at 16.2 s, then the scene's own triggers drive it: loop 1
     (`T04_toLoop1` at its end), weak points 1 broken -> loop 2 (`T06_Loop2loop` back to 3.5 s),
     2 and 3 broken -> loop 3 (`T11_Loop3loop` back to 0.5 s, camera to 31.5 s), dead ->
     `NextCut`. The camera holds 27-31 s (`/cut08/Trigger02_CameraLoop` at 30.95 s, back to 27
@@ -9404,8 +9450,12 @@ is not on the image. The playable copy is rebuilt from what is readable:
     body is not at its path's point but over it, 2.6 m for the stag beetle and 6-7.5 m for the
     rhino beetle: aimed at the point, the camera had the boss off the top of the picture), the
     stag beetle's weak points `cut07_Atk01/02/04/06` and the rhino beetle's 03/05/07 with their
-    attacks; Cut08's first shot (the rhino beetle against the rock face, which breaks:
-    `/Stage3_Cut8_04`); Cut09's first clip (5.47 s, where `Trigger_Camera3_09_battle` sets the
+    attacks; Cut08's first shot (3.4 s: the rhino beetle in profile against the rock face, slowed
+    down (`_SetGamePlaySpeed`), which breaks: `/Stage3_Cut8_04`, its dust EF_Smoke_04 on a
+    material of its own, sharedassets2:3002, by a patch of level67: the texture's stand-in shared
+    with the fires' smoke is too faint to see). The train's material (sharedassets57:11) has a
+    shader with the normal map (sharedassets2:173, patches.tsv): without it the flat car's floor
+    was one white sheet under the sun; Cut09's first clip (5.47 s, where `Trigger_Camera3_09_battle` sets the
     lift and the beetles' paths when `cam3_09_battle_1` starts: it starts the lift,
     `/Cut09/Trigger_Enable_Elevator`, which was missing, and the camera rides it: the platform,
     up the shaft, then round to the next clip's first view, where the beetle comes). The tree
@@ -9431,16 +9481,70 @@ is not on the image. The playable copy is rebuilt from what is readable:
     doubled. Its own body clips (sharedassets101) were lost too: `copy:<file>:<path id>*2`
     rows of lost-clips.tsv (`ScaledClip()`) write cut 04's 150X clips at twice their size
     (positions and their slopes; the 300X rig is the 150X's doubled) into sharedassets109.
-    Cut09 (the helicopter fight's first part, video 38:46-39:50): its boss path was lost; the
-    rebuilt one keeps the boss on the camera's look (the bitten, clawed or tail bone 30-38 m
-    ahead in an attack, 55-70 m between them, the head toward the camera, the feet not below
-    the street), its six attacks (`cut09_atk01_bite`, `02_tail`, `03_claw`, `04_claw`,
-    `05_bite`, `06_bite` with their `V_cut09_*` attacks) open in the camera's slow-downs
-    (`_SetGamePlaySpeed` at 6.48, 19.5, 31.5, 35, 44.33 s, the bullet time of
-    `cut09_atk03_claw_slowmotion` at 28.67 s), in clip time (a slow-down slows the clips).
-    The fighters' and helicopter's paths (sharedassets109:15-21) are not rebuilt.
+    That layout (one stock 150X clip per beat, one bone pinned to the picture) never looked like the
+    cabinet and is replaced: the chase has its own body clip (sharedassets109:9020, started once
+    with the path) and both were fitted together to about 100 frames of the cabinet video
+    (kqHxvqKdeJQ, 61:18-62:15). Eyes, snout, chin, joints, claw tips and tail were marked on each
+    frame; the root and the joints of spine, neck, jaw, arms, legs and tail were solved so that the
+    marks land there through the readable camera clip of that instant (its field of view is
+    animated, 20-30 degrees), one solution for all frames at once with smooth motion between them.
+    The result is `stage5-chase.tsv` (rotation keys per bone, 0.7 degree tolerance), read by a
+    `copy:...^<stage5-chase.tsv` row; the row 109:14 holds the root's keys every 0.05 s and the
+    attacks. Where the cabinet shows no monster the body waits under the map. Checked on sheets of
+    cabinet frames over game frames of the same clip time. Known differences: the back is turned to
+    the camera where the cabinet shows the throat's side (12 s), the tail's rings sit further
+    along the tail.
+    *The tail goes through the helicopter* (cabinet 61:42.6-61:43.2, looked at 60 frames a second):
+    as the slow motion ends the camera turns 184 degrees left, from the right door through the
+    cockpit to the left door, while the monster stands ahead and swings its tail from the right side
+    over the helicopter to the left: tail in the right door, the rump and its spikes filling the
+    cockpit windows, the tail again in the left door, its tip to the left, sinking away. The bones
+    of the tail are placed round the camera there (azimuth, height, distance at 20.8-21.4 s of the
+    clip), the cabin's turn (109:15) opens the left door in time.
+
+    The players' helicopter (109:15) moves with the camera. `MonsterEyeHelicopter.cs` builds what
+    the cabinet shows of its cabin by picture angles: `DoorView()` (the curved striped door edge, a
+    mounted gun, two seat backs; only the faces turned to the chase camera, so Cut15's flight up to
+    that door shows the heroes) and `CockpitView()` (window frames and dashboard, inside the nose).
+    The row turns them round the camera to the places marked on the video, and keeps the
+    helicopter behind the camera the rest of the time.
+
+    `MonsterEyeRebuild --clips <game folder> <tools dir> <asset file>` and `--heli ...` write one
+    asset file's clips, or its helicopter, again in a folder already rebuilt (seconds, no full build).
+
+    Cut09 (the helicopter fight's first part, video2 47:06-48:10): its boss path was lost. The
+    rebuilt one (sharedassets109:14) is laid out beat by beat after the cabinet video, on the
+    readable camera clip (whose `Sound/Boss*` events date the attacks): each beat holds one
+    bone (snout, right claw, tail tip) every 0.25 s at a distance on a ray of the camera
+    (offsets in picture widths) horizontally, with a body heading relative to the camera, the
+    body clip posed at its own time. The root's height does not follow the camera: steady
+    poses keep one height for the beat (the street, at most 6 m under it), the attacks whose
+    bone travels 30 m (bites, claws) follow the bone's height smoothed over 1.5 s. A full pin
+    of the bone made the body rise and sink with the helicopter and drop under the picture
+    between beats (it looked like flying); one fixed height per attack lost the claw from the
+    picture. Out of view it stands on the street 140 m behind the camera. The body clips
+    start without cross-fade (0.01 s): their poses lie 100 m apart in the rig's space and a
+    0.3 s blend swept the body across the picture. The helicopter flies at 20-55 m and the
+    150X clips reach 25-40 m: the first bite and the claws need the root 15-35 m over the
+    street.
+    Beats (clip time): claw over the white building 4.6, bite 1 close at the centre 6-12.4,
+    profile 16, tail sweep across the picture 18-20.9, head growing from the left to the
+    centre 22.6-26.2, claw 1 through the bullet time 26.9, the hand raised from below
+    29.8-31.9, head in from the left 32.8 and bite 5 at the centre 34.9-38.6, bite 6 from the
+    upper left 43.6-47.4; out of view between them and gone
+    for the fighter's crash, as on the cabinet. Its six attacks (`cut09_atk01_bite`,
+    `02_tail`, `03_claw`, `04_claw`, `05_bite`, `06_bite` with their `V_cut09_*` attacks)
+    open on those beats, in the camera's slow-downs (`_SetGamePlaySpeed` at 6.48, 19.5, 31.5,
+    35, 44.33 s, the bullet time of `cut09_atk03_claw_slowmotion` at 28.67 s), in clip time.
+    Idle and steady clips hold a pinned head (the bite clip throws it 20-50 m a second: a
+    head pinned on it thrashes the body and leaves the picture). `Path5_09_Helicopter_01`
+    (15) is the players' own helicopter, not a wingman: camera-relative, its scene pose 1.6 m
+    left, 2 m under, 0.75 m ahead of the camera, the cabin whose red seats the cabinet shows
+    at the picture's edge; the helicopter's model was lost and the generated one has no
+    cabin (held there its hull fills the picture), so it stays 600 m under the camera.
+    The fighters' paths (sharedassets109:16-21) are rebuilt (*Stage 5 Cut09's allies*).
     Cut13 (its second part, on the parking tower's block, video 39:52-41:30; its fight redone, see
-    *Cut13's fight, second version*): its nine camera
+    *Cut13's fight, third version*): its nine camera
     clips (sharedassets113:25-33) and boss paths (34-36, 47) were lost, so the cut ended after
     `cam5_13-1`. The rebuilt clips follow the cut's own trigger state machine
     (`CameraChangePathTriggerAction`, `CombatPathSwitchPathTriggerAction`): `cam5_13-2`
@@ -9508,11 +9612,62 @@ is not on the image. The playable copy is rebuilt from what is readable:
     unknown 16-byte blocks is walked along a whole sibling of the same rig; a lost key holds the
     nearest known one (or the sibling's first), so only a few still bones lose detail. Stage 5's
     Bruce in Cut06 (106:6) and the ending's Doctor and Bruce (118:34, 39, 60, 71, 75, 76).
-  - *Cut13's fight, second version*: the boss holds the block from behind, hands on its two side
-    roofs (`copy:` clips with the front legs, neck and jaw held by `^<bone>=`), the head turned to the
-    helicopter. Its paths 34 and 36 repeat their attacks for ten minutes: a path that switched to
-    itself at its end stopped there (no more rings, the camera looped for ever and the stage never
-    ended). A headless run now reaches the finale and the score.
+  - *Cut13's fight, third version, fitted to the cabinet* (`stage5-roof.tsv`, clips
+    sharedassets109:9021, 9023-9025 and sharedassets101:133, 136, 137, 139, 143, 145, 147, 149, paths sharedassets113:34-36, 47, cameras 26-33): the second version
+    held one body pose with the hands planted for the first camera only: from the higher cameras
+    the hands hung in the air and the monster seemed to float over the block. Now cameras and
+    monster both come from the video (42:17-43:06): the cameras from the eight windows of the
+    middle building's top floor (b409d), marked on the frames and solved with FOV 40, the windows'
+    places solved with them; then the monster's landmarks (snout, chin, eyes, horns, shoulders,
+    elbows, wrists, claws) on about 55 frames, the pose solved through those cameras. The path
+    holds the monster still in the left and right phases; only the bones move.
+    - `stage5-roof.tsv` holds one motion per clip, `[left]` to `[down]`: `^<stage5-roof.tsv:<motion>`.
+      A motion only plays the video's frames forward: the first loops played them backwards and
+      forwards, the arms swung and the camera went left and right at the wrong times. Waiting, the
+      cameras 27 and 28 now hover round the cabinet's last frame (1.5 m, 2 deg).
+    - *The body clips the triggers play* (sharedassets101): 133 the left cannon's roar then a throw
+      (T28, every 6.975 s of path 34), 137 and 136 hit in the left and in the right phase (T21; T25,
+      T23), 139 rising, 143 breathing, 145 the spit. `MonsterAudioByAnimation` (level112:6878) names
+      these clips: with them the roars and the hurt cries are heard.
+    - *Planted hands*, each whole on one building: the right one on the front-left edge of the left
+      building's roof, the left one on the right edge of the brick building's (roofs at 56 m), as on
+      the cabinet, except while they throw. The hand is solved first (palm on the roof, the finger
+      bones bent over the edge onto the wall, the skin kept out of it), then the arm that carries it
+      there: 0.1 m off on average, 2 m at worst for a moment. The motions hold the finger bones too:
+      the hands kept one curl before and hung in the air in front of the walls. A shoulder still
+      sinks up to 4.6 m behind the middle building's edge in about 20 frames (the body's place).
+    - *The cut into the fight*: camera 25 goes from the view over the monster straight to camera 27,
+      as in the video (it had an approach of 3.2 s, the monster in another pose, its hand on the
+      middle building). Path 34 is 2.7 s shorter before the fight, so T20a's loop starts at 23.3 s
+      of it, not 26 (`patches.tsv`, level112:7884).
+    - *An event at 0 of a path or camera may never fire*: a trigger with a delay starts the clip at
+      the delay's overshoot (`StartTime + startBias`), past 0. T21 (delay 1 s) starts path 36, whose
+      clip was never played: the monster stayed in the hit clip. Those events are at 0.1 s.
+    - *The screams' effects* were never started: `/Effects/Ef_S5_Cut13_HeatDistort 1` (heat haze and
+      radial blur), `/Ef_S5_Cut13_MouthFire`, `2`, `3`, and for the last scream
+      `/cut13/Trigger/T03_atk04_camshake`, by `_TriggerConditionMeet` on the paths and cameras. They
+      stand still in the world, away from the rebuilt monster's mouth: moved there (`patches.tsv`,
+      level112).
+    - *The hand and the end* are the lost body clips the cut's own triggers play with their camera:
+      sharedassets101:149 (`[hand]`, T10 and T12, camera 32: leaning on the right hand, on the
+      left roof's corner) and 101:147 (`[down]`, T07 and T14, camera 29). Paths 35 and 47 only hold
+      the monster's place, the clips move its `@Root` (`@Root<TAB><time>:x,y,z; ...` in the table):
+      path 47 starts only when the hand was broken, path 35 on its own clock, and both ran out of
+      step with camera 29. The clips' last pose is held long, they are played in a loop.
+    - *The end*: head down, the scream, the open-mouthed lunge that rolls past the camera. The
+      cabinet plays it slowed down (its dust hangs in the air): camera 29's `_SetGamePlaySpeed` 0.3
+      from 0.2 s to 0.98 s of the clip (2.6 s for the player), then 1. T07 and T14 blended into that
+      camera for 1 s of game time, over 3 s with the slow motion: 0.2 s now (`patches.tsv`,
+      level112).
+      The scream also starts the game's own slow motion effect (`_VFX_SlowMotion_On`, 2.6 s: speed
+      lines and blur at the edges), as the original clips do beside every `_SetGamePlaySpeed`.
+    - *Arms outside the buildings*: the solve above knew no walls. The arms are solved against the
+      buildings' height map.
+    - *The sun* (`patches.tsv`, level120:9226): intensity 6 -> 3.5. It burnt the walls that face it
+      to white (the brick house and the pale tower on the right); the cabinet shows tan bricks. It
+      lights Stage 5 from the helicopter chase to the end. Not the cause: the lost specular maps'
+      stand-ins, light maps (none in Stage 5), the effect preset's bloom and tone mapping.
+    - The throws start from the monster's hand, at its throws, and end 4 m before the new cameras.
   - *The Doctor* (sharedassets103: 26 face, 35 `doctor_up`, 39 `doctor_down`, 42 hair, materials 3
     and 4): Stage 5's ending played round an invisible person. She is made as the heroes are
     (`shape=Doctor`): the body and the legs are two meshes (`part=up`, `part=down`), the open lab
