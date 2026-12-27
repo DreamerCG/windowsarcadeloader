@@ -1302,6 +1302,12 @@ cabinet and code base. Profile `nesica/gunslinger-stratos-3`, the same `WAL_NESI
   Output" the second device), else its mastering voice fails (device index 0x100), no output
   device is counted and the system check raises 10000008. The profile's `WAL_PATCHES` empties the
   pattern (+0x27703B8): the first device.
+* **No sound on the default output** (issue #54): the first device is the player's headset, its
+  mastering voice's volume the headset's knob (0-100, +0x5C of the object at +0x359A0A0, read from
+  a board absent here), set every frame: 0, silent (Gunslinger Stratos 2 leaves the volume alone
+  without the board). Only the other active outputs, which the game also plays on, were heard. The
+  profile's patch makes the knob's read (+0x1109C0, used by the sound code only) answer 100.
+  Windows 11, two outputs: the default one's peak 0 before, the same as the other one's after.
 * **Free play** (the common option): the credit control shows FREEPLAY when the settings object
   (pointer +0x310BD08, constructor store +0x3F0903) has +0x100 (free play) or +0xBC set; the
   payload keeps +0x100 as the option says. +0xF0 is no longer free play in this build (a 0-9
