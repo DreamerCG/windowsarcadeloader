@@ -178,7 +178,7 @@ fn parse_args() -> Result<Args> {
     }
     let mut positional = positional.into_iter();
     match positional.next() {
-        Some(c) if ["run", "input-test", "show", "prepare", "gui", "exe-index", "windows-runtimes"].contains(&c.as_str()) => {
+        Some(c) if ["run", "input-test", "show", "prepare", "install-runner", "gui", "exe-index", "windows-runtimes"].contains(&c.as_str()) => {
             args.command = c;
             args.profile = positional.next();
         }
@@ -275,6 +275,12 @@ fn real_main() -> Result<()> {
             // registry written to disk (tools/prefix-archive.sh packs it next)
             wine.wineserver("-w")?;
             eprintln!("prefix ready: {}", wine.prefix.display());
+            Ok(())
+        }
+        // tools/linux/package-prefixes.sh: the full Linux package
+        #[cfg(unix)]
+        "install-runner" => {
+            println!("{}", wine::runner::install_all(&load()?)?.display());
             Ok(())
         }
         "input-test" => {

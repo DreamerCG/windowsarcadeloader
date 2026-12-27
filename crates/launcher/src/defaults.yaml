@@ -32,7 +32,8 @@ runner_install: true
 # One prefix for all the games, with every game's winetricks verbs preinstalled
 # (prefix_tricks). A game that cannot share it sets its own prefix (and prefix_tricks).
 # A new prefix is unpacked from <prefix>.tar.gz when present (tools/prefix-archive.sh: no
-# winetricks downloads on the first start), else created from scratch.
+# winetricks downloads on the first start) or copied from <prefix>.base/ (the full Linux
+# package), else created from scratch.
 prefix: wine-prefix/full
 # Archive of a game's own prefix (<prefix_archive>.tar.gz and .version), empty: the prefix's
 # own (<prefix>.tar.gz). wine-prefix/full: an own prefix starts as a copy of the shared one,

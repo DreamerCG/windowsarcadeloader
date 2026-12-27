@@ -53,6 +53,8 @@ Gaelco...) start from the same launcher, GUI and images, without Wine.
   is downloaded into `wine-runners/` when missing, at the first prefix setup or game start; the
   system's Wine is not used. `runner_install: false` in `launcher.yaml` turns this off. Run the
   loader as your own user, not with `sudo`.
+* Linux full package: `open-arcade-loader-linux-full.tar.zst` in the releases, GE-Proton and the
+  Wine prefixes included, no download at the first start.
 
 ## Usage
 
