@@ -759,6 +759,33 @@ pub fn init() {
     if pads.is_none() && board.is_none() && wheel.is_none() && !std::env::var("WAL_DINPUT_DISABLE").is_ok_and(|v| v.trim() == "1") {
         return;
     }
+    // The hooks once: init runs twice in some payloads (payload-common's start, then the game's
+    // own: Mario Kart). Hooked again over a later hook of the same function (the volume's
+    // CoCreateInstance, which calls ours), that one became our original: each called the other
+    // endlessly, Mario Kart hung on a black screen at its first COM object (issue #49).
+    static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !HOOKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        unsafe { hook_game() };
+    }
+    if let Some(count) = pads {
+        pads::init(count);
+        return;
+    }
+    match (board, wheel) {
+        (Some(name), _) => {
+            board::init(name);
+            log!("dinput: fake DirectInput with a board");
+        }
+        (None, Some(name)) => {
+            wheel::init(name);
+            log!("dinput: fake DirectInput with a wheel");
+        }
+        (None, None) => log!("dinput: disabled (fake DirectInput without devices)"),
+    }
+}
+
+/// The DirectInput creation functions of the game's modules are the fake ones ([`init`], once).
+unsafe fn hook_game() {
     unsafe {
         // the executable and the DLLs of its folder (Justice League: Heroes United's engine,
         // ElementalEngine.dll, imports DirectInput)
@@ -783,27 +810,11 @@ pub fn init() {
             log!("dinput: the game's later DLLs too");
         }
         // games loading DirectInput at run time (Ford Racing: LoadLibrary("dinput8.dll"))
-        // init runs once per hooked module set (Mario Kart: twice): a second hook returns our
-        // own function, which must not become the original (endless recursion).
+        // (a slot already ours must not become the original: endless recursion)
         let ours = get_proc_address as *const () as usize;
         if let Some(o) = iat::hook("kernel32.dll", "GetProcAddress", ours).filter(|&o| o != ours) {
             ORIG_GET_PROC_ADDRESS.store(o, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-    if let Some(count) = pads {
-        pads::init(count);
-        return;
-    }
-    match (board, wheel) {
-        (Some(name), _) => {
-            board::init(name);
-            log!("dinput: fake DirectInput with a board");
-        }
-        (None, Some(name)) => {
-            wheel::init(name);
-            log!("dinput: fake DirectInput with a wheel");
-        }
-        (None, None) => log!("dinput: disabled (fake DirectInput without devices)"),
     }
 }
 
