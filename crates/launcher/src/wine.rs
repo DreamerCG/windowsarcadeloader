@@ -510,6 +510,10 @@ impl Wine {
             .arg("-u")
             // no mono/gecko install dialogs
             .env("WINEDLLOVERRIDES", "winemenubuilder.exe=;mscoree=;mshtml=")
+            // no .NET dialogs: wine.inf registers mscoree.dll, and Microsoft's (dotnet48) said
+            // "This application could not be started" and waited for a click (an unpacked
+            // dotnet48 prefix, updated for another runner: stuck for good without a screen)
+            .env("COMPlus_NoGuiFromShim", "1")
             .status()
             .context("running wineboot")?;
         self.wineserver("-w")?;
