@@ -380,7 +380,7 @@ pub fn init() {
     let secs = std::env::var("WAL_SCREENSHOT").ok().and_then(|v| v.parse::<f64>().ok());
     if let Some(secs) = secs {
         let dir = std::env::var("WAL_SCREENSHOT_DIR").unwrap_or_else(|_| ".".into());
-        *STATE.lock().unwrap() = Some(State { interval: Duration::from_secs_f64(secs.max(0.5)), last: None, count: 0, dir });
+        *STATE.lock().unwrap() = Some(State { interval: Duration::from_secs_f64(secs.max(0.05)), last: None, count: 0, dir });
     }
     let query_fix = std::env::var("WAL_D3D9_QUERY_FIX").is_ok_and(|v| v == "1");
     QUERY_FIX.store(query_fix, Ordering::Relaxed);

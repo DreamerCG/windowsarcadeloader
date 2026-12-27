@@ -299,7 +299,6 @@ pub fn set_mouse_buttons(buttons: fn() -> u8) {
 unsafe extern "system" fn keyboard_state(this: P, size: u32, data: *mut u8) -> i32 {
     let mut keys = [0u8; 256];
     if std::ptr::eq(this.cast_const().cast(), &KEYBOARD_DEVICE)
-        && KEYS_BUFFERED.load(std::sync::atomic::Ordering::Relaxed)
         && let Some(fill) = KEYBOARD.get()
     {
         fill(&mut keys);
@@ -2666,5 +2665,26 @@ mod pads {
         v[11] = set_data_format as *const ();
         v[15] = get_device_info as *const ();
         VTable(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The system keyboard's `GetDeviceState` gives the payload's keys without
+    /// [`buffered_keyboard`], which is for the buffered events only (Contra: Evolution, issue #61).
+    #[test]
+    fn keyboard_states_without_buffered_events() {
+        const DIK_RETURN: usize = 0x1c;
+        set_keyboard(|keys| keys[DIK_RETURN] = 0x80);
+        let device = std::ptr::addr_of!(KEYBOARD_DEVICE).cast_mut().cast();
+        let mut state = [0u8; 256];
+        assert_eq!(unsafe { keyboard_state(device, 256, state.as_mut_ptr()) }, DI_OK);
+        assert_eq!(state[DIK_RETURN], 0x80);
+        assert_eq!(state.iter().filter(|&&k| k != 0).count(), 1);
+        let mut count = 8;
+        assert_eq!(unsafe { keyboard_data(device, 20, std::ptr::null_mut(), &mut count, 0) }, DI_OK);
+        assert_eq!(count, 0, "no buffered events");
     }
 }
