@@ -696,7 +696,7 @@ static). Same dumps, profiles, payloads and run loop; the platform modules are s
 * `win/keyboard.rs`: Raw Input keyboards (`RIDEV_INPUTSINK`, message-only window), scancodes
   translated to the Linux key codes of `keys.rs` (evdev's names, checked against evdev by a test).
 * SquashFS images (`squashfs.rs`, `win::Mount`): `mount.exe` (squashoverlay,
-  github.com/aderumier/mount_squashfs_overlay: WinFsp, the image read in place) next to the
+  github.com/aderumier/mount_squashfs_overlay_rust: WinFsp, the image read in place) next to the
   launcher or in the PATH, on a free letter from Z: down, writes in `<save_dir>/upper` (OCI
   whiteouts, not overlayfs'); killed at the end to unmount. Needs WinFsp >= 1.10. No run
   directory for an image: the game runs in its mount (`RunOptions::in_image`), the payloads

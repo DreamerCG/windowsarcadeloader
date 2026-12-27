@@ -6,7 +6,7 @@
 #   loader in linuxloader/)
 # - open-arcade-loader-win64.zip: Windows 10/11 x64 (arcade-loader.exe, payloads/,
 #   systemprofiles/, tools/windows/launcher.yaml and README.txt, squashoverlay's mount.exe from
-#   github.com/aderumier/mount_squashfs_overlay for the .squashfs images, the Linux loader's
+#   github.com/aderumier/mount_squashfs_overlay_rust for the .squashfs images, the Linux loader's
 #   Windows build in linuxloader/)
 # - open-arcade-loader-win64-full.zip: the same with runtimes/ filled (`arcade-loader
 #   windows-runtimes`: every DirectX / Visual C++ / XACT / XInput / LAV Filters / OpenAL /
@@ -102,20 +102,17 @@ jobs:
       - uses: actions/checkout@v5
         if: env.PACKAGE == 'true'
         with:
-          repository: aderumier/mount_squashfs_overlay
+          repository: aderumier/mount_squashfs_overlay_rust
           path: squashoverlay
-
-      - uses: actions/setup-go@v5
-        if: env.PACKAGE == 'true'
-        with:
-          go-version-file: squashoverlay/go.mod
-          cache: false
 
       - name: Build mount.exe
         if: env.PACKAGE == 'true'
-        working-directory: squashoverlay
-        # the Makefile's build (vendor/ patched and committed, the Windows resources too)
-        run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -tags "xz zstd" -ldflags="-s -w" -trimpath -o mount.exe .
+        # out of the loader's folder: cargo would take it for a member of its workspace
+        run: |
+          mv squashoverlay "$RUNNER_TEMP/squashoverlay"
+          cd "$RUNNER_TEMP/squashoverlay"
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+          cp target/x86_64-pc-windows-gnu/release/mount.exe .
 
       # the Linux loader: its latest release's builds (Batocera/Linux, Windows)
       - name: Linux loader
@@ -236,7 +233,7 @@ jobs:
           # Windows 10/11 x64
           win=staging-windows/openarcadeloader
           mkdir -p "$win/linuxloader"
-          cp dist/arcade-loader.exe squashoverlay/mount.exe tools/windows/launcher.yaml tools/windows/README.txt "$win/"
+          cp dist/arcade-loader.exe "$RUNNER_TEMP/squashoverlay/mount.exe" tools/windows/launcher.yaml tools/windows/README.txt "$win/"
           cp -r dist/payloads "$win/payloads"
           cp -r systemprofiles "$win/systemprofiles"
           # with the Unity games' launchers (mcoc/, nerf/, sb3/): linuxloader.exe runs these on the
