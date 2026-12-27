@@ -1,6 +1,6 @@
 # Real Steel (Play Mechanix / Raw Thrills, 2012) - template, override values in
 # userprofiles/linuxloader/real-steel.yaml.
-# Run by the Linux loader (after v3.18.1), its input through the launcher
+# Run by the Linux loader (v3.18.3 or later), its input through the launcher
 # (docs/LINUXLOADER-INTEGRATION.md). A portrait picture (768x1024).
 system: linuxloader
 name: Real Steel
