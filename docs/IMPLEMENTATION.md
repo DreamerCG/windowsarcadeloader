@@ -1797,6 +1797,11 @@ wal-loader); its NESYS client is `Plugins\NESYSUtil\NESiCAUtilLib.dll` on the pa
   put `UIO_AMIC.dll` in a folder the game does not read: no input (issue #58). The launcher takes
   the root from the executable index (`exe_index::root_above`: the known path, size and MD5), as
   the GUI does when such a folder is chosen.
+* Native Windows: the first start saves a 1280x720 window in `GameUserSettings.ini`; with it the
+  next starts made a second `UnrealWindow` during the loading screen and froze (main and loading
+  threads waiting for the renderer, `UIO_AMIC_Open` never called: no input, issue #58). The
+  payload removes the file at each start (`window_settings`). Light punch and medium kick
+  confirm; "No" to the card registration asks again (the card stays on the reader).
 * Text: Scaleform's font library is `fonts_<culture>`; the US locale's English one has no
   Japanese glyph (empty boxes). `-culture=` is not read: the payload writes `Culture=ja` in the
   saved `Engine.ini` (`%LOCALAPPDATA%\StreetFighterV\Saved\Config\WindowsNoEditor`).

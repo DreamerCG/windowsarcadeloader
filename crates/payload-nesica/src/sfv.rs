@@ -95,6 +95,7 @@ pub(crate) fn init() {
     input_filter::init(exe, |_| false);
     title_pack();
     culture();
+    window_settings();
     crate::sfv_english::init(exe);
     free_play(exe);
     log!("sfv: I/O board emulated");
@@ -231,6 +232,24 @@ fn culture() {
     let _ = std::fs::create_dir_all(&dir);
     match std::fs::write(&path, out) {
         Ok(()) => log!("sfv: culture ja written to {path}"),
+        Err(e) => log!("sfv: {path}: {e}"),
+    }
+}
+
+/// Native Windows: the saved `GameUserSettings.ini` removed, each start as the first one. The
+/// first start saves the cabinet's 1280x720 window; with it the next one makes a second game
+/// window while the loading screen draws, and the game's main thread and its loading thread wait
+/// for the renderer for ever, before the I/O board is opened: black screen, no input (issue
+/// #58). The game writes the file by itself, the cabinet has no menu for it.
+fn window_settings() {
+    if wal_payload_common::registry::under_wine() {
+        return;
+    }
+    let Ok(local) = std::env::var("LOCALAPPDATA") else { return };
+    let path = format!("{local}\\StreetFighterV\\Saved\\Config\\WindowsNoEditor\\GameUserSettings.ini");
+    match std::fs::remove_file(&path) {
+        Ok(()) => log!("sfv: the last start's window settings removed ({path})"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => log!("sfv: {path}: {e}"),
     }
 }
