@@ -9714,7 +9714,11 @@ profile, another `main.vmo`): a Virtools 3.5 player linked into
   + / -, 0x80 a coin, counted once per 100 ms held), X and Y of each gun (bytes 7..14, big
   endian, 0..4095 across the screen from the bottom left), `0D`, the XOR of the 25 bytes before.
   The game maps them through `coin.ini`'s calibration (`Gun1xMin` ... `Gun2yMax`, the operator
-  menu's gun settings). The PC's frames (`40 80 ..` outputs, `50 90 0D`) are ignored.
+  menu's gun settings). Byte 4 is the steering wheel's state (0 left, 1 right) and byte 5 its
+  speed (`UserBB HardWare Wheel`): `main.vmo`'s `方向盘` sets `Steering L` / `Steering R` from
+  them above speed 10 and clears both below, each frame, so its keyboard arrows (`互动按键`) never
+  last with the board on. Left / right of either player turns it (issue #57). Button bit 0x04 is
+  the script's "missile", its result connected to nothing. The PC's frames (`40 80 ..` outputs, `50 90 0D`) are ignored.
 - **HID board (`HID\Vid_0471&Pid_485e`).** The dongle and the guns' vibration, behind an
   encrypted feature-report protocol (the executable's driver: session key, MAC). The payload
   replaces the driver's device object instead: the boards' init (`0x415CA0`, "Init Dongle
@@ -9778,8 +9782,14 @@ profile takes Wine's `winhttp`, the game unmodified.
 - **Input report.** 16 bytes after the report id 0: `AA`; byte 1 the operator's buttons (bit 2
   test, 1 service, 0 reset); byte 2 each gun's buttons (P1 / P2 bits: 7 / 6 coin, 5 / 4 big
   button, 3 / 2 trigger, also the start, 1 / 0 emergency stop); byte 3 bits 7 / 6 the change
-  of weapon (the pump); per gun three bytes (P1 5..7, P2 8..10): x's low byte, y's low byte,
+  of weapon (the pump), bits 5-4 the way the steering wheel turns (1, 2), byte 4 its speed; per gun three bytes (P1 5..7, P2 8..10): x's low byte, y's low byte,
   x's high nibble (bits 4..7) and y's (bits 0..3). The game counts a coin on each press.
+- **Steering wheel.** The prompts to turn left or right (`game_quickly_interact`: one turn in
+  0.33 to 2 s, three the other way fail; `game_delay_interact`: 20 or 40 turns in 4 s, decaying)
+  count speed * `WHEEL_VALUE_BILI` (0.001) turns each 7 ms in the direction asked. Which of the
+  ways 1 and 2 is left comes from the game's `config/config_cehua.txt` (`WHEEL_L_WAY`,
+  `WHEEL_R_WAY`: the dump's are swapped), read by the payload. Natives `left right`, either
+  player's left / right (issue #57).
 - **Guns.** 12 bits, 0..4095 from the picture's bottom left (y up), mapped by the game through
   its calibration `Assets/config/game/excel_data/jiaoqiang.csv` (the dump's: a cabinet's
   guns): the profile's file, every corner at 0 / 4095, the aim unchanged. The game draws its
@@ -9792,7 +9802,7 @@ profile takes Wine's `winhttp`, the game unmodified.
   `Assets/config/game/excel_data/data_info.csv`, beside the bookkeeping): set at start from
   `WAL_UNIS_FREEPLAY` (default on, a profile option), the rest of the file kept.
 - **Play.** The trigger starts a game, the other gun's trigger joins. Natives `trigger big
-  change coin stop` (each gun), `test service reset` (the operator's).
+  change coin stop` (each gun), `left right` (the wheel), `test service reset` (the operator's).
 - **3.0.2** (`night-hunter-after-dark-chapter-ii-3-0-2`). The same executable and board code,
   four missions (scenes 1, 3, 5, 6: Ice Castle, Misty Swamp, Lost Trails, Mission 4; 2.0.6
   has two: its scenes 2 and 4 are unfinished, no level data). The game plays the first
