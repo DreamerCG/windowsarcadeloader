@@ -3099,7 +3099,8 @@ loads the payload at the entry point (profile `payload_loader`, `payload_install
   monitor (LM, client type 2: the shop's server and display PC) on its network, else error
   21-01 LIVEMONITOR DISCONNECT (other loaders need two PCs too). The profile's `background`
   starts the same executable as the LM (`-wal-lm`), without player input, its window unactivated,
-  out of the taskbar and moved off the screen (GNOME keeps it at 0,0, behind the cabinet's). The
+  out of the taskbar and moved off the screen (GNOME keeps it at 0,0, behind the cabinet's),
+  muted (`WAL_VOLUME` 0 for it alone, else its attract music plays over the cabinet's). The
   cabinet is the game played: a borderless screen-sized window (`WAL_WINDOW_POPUP`,
   `WAL_WINDOW_SIZE: screen`; the LM's hooks call user32 itself, not these options), started once
   the LM listens on its P2P port (127.0.0.2:30000 taken; its first boot builds its shader cache,
